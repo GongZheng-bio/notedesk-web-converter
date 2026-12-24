@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.DS_Store
+*.note
+*.goodnotes
+*.freenotes
+*.pdf
+
+# Local development documents and private sample tests
+开发方案.md
+验收清单.md
+test/native-samples.test.mjs
+.env
+.env.*
+*.pem
+*.key

@@ -1,0 +1,219 @@
+import {formats, sourceKind, targets, outputName} from './converter.js';
+
+const $ = id => document.getElementById(id);
+const input = $('file-input'), drop = $('dropzone'), items = $('items');
+const appearanceFiles = $('appearance-files');
+const noteAudio = $('note-audio');
+const noteText = $('note-text');
+const vectorShapes = $('vector-shapes');
+const compressPhotos = $('compress-photos');
+const targetButtons = [...$('targets').querySelectorAll('[data-format]')];
+const queue = [];
+const errors = [];
+let active = null;
+let batchBusy = false;
+let generation = 0;
+let selectedTarget = targetButtons.find(button => button.getAttribute('aria-pressed') === 'true').dataset.format;
+
+const element = (tag, text, className = '') => {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  return node;
+};
+const completed = () => queue.filter(row => row.result);
+const release = row => { if (row.result) URL.revokeObjectURL(row.result.url); row.result = null; };
+const showStatus = message => { $('status').textContent = message; };
+
+input.accept = Object.keys(formats).map(extension => '.' + extension).join(',');
+for (const button of targetButtons) {
+  button.addEventListener('click', () => chooseDestination(button.dataset.format));
+}
+
+function chooseDestination(target) {
+  selectedTarget = target;
+  for (const button of targetButtons) {
+    button.setAttribute('aria-pressed', String(button.dataset.format === target));
+  }
+  for (const row of queue) {
+    if (row.kind) setRowTarget(row, targets(row.kind).includes(target) ? target : '');
+  }
+  showStatus('');
+  updateActions();
+}
+
+function updateActions() {
+  $('queue').hidden = queue.length === 0;
+  $('convert').disabled = batchBusy || !queue.some(row => row.target && !row.result);
+  $('cancel').hidden = !batchBusy;
+  $('download-all').hidden = completed().length < 2;
+  $('download-all').disabled = batchBusy;
+  input.disabled = batchBusy;
+  $('audio-option').hidden=!queue.some(row=>row.target==='note' && row.kind==='freenotes');
+  noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
+  $('note-option').hidden=!queue.some(row=>row.target==='note' && row.kind!=='pdf');
+  $('vector-option').hidden = !queue.some(row=>row.kind==='goodnotes' && row.target==='freenotes');
+  $('photo-option').hidden = !queue.some(row => row.target === 'goodnotes');
+  $('appearance-option').hidden = !queue.some(row => row.kind==='freenotes' && row.target==='goodnotes');
+  appearanceFiles.disabled = $('clear-appearance').disabled = batchBusy;
+  $('clear-appearance').hidden = !appearanceFiles.files.length;
+  compressPhotos.disabled = batchBusy;
+  for (const button of targetButtons) button.disabled = batchBusy;
+  for (const row of queue) {
+    row.select.disabled = batchBusy || !row.kind;
+    row.remove.disabled = batchBusy;
+  }
+}
+function renderErrors() {
+  $('details').replaceChildren(...errors.map(({name, message}) => {
+    const item = element('li', '');
+    item.append(element('strong', name), document.createTextNode(message));
+    return item;
+  }));
+}
+function updateRow(row, message) {
+  row.status.textContent = message;
+  row.download.hidden = !row.result;
+  if (row.result) {
+    row.download.href = row.result.url;
+    row.download.download = row.result.name;
+  } else row.download.removeAttribute('href');
+}
+function setRowTarget(row, target) {
+  if (row.target === target) return;
+  release(row);
+  row.target = row.select.value = target;
+  updateRow(row, target ? formats[row.kind] + ' · 待转换' : '已是目标格式');
+}
+function append(files) {
+  if (batchBusy) return;
+  const available = Math.max(0, 100 - queue.length);
+  const incoming = Array.from(files).slice(0, available);
+  for (const file of incoming) {
+    const kind = sourceKind(file.name), candidates = kind ? targets(kind) : [];
+    const node = element('li', '', 'file-row');
+    const details = element('div', '', 'file-meta');
+    const name = element('strong', file.name);
+    name.title = file.name;
+    const status = element('span', '');
+    details.append(name, status);
+    const select = element('select', '');
+    select.setAttribute('aria-label', file.name + ' 的目标格式');
+    select.replaceChildren(new Option(kind ? '无需转换' : '无可用目标', ''), ...candidates.map(key => new Option(formats[key], key)));
+    select.options[0].disabled = Boolean(kind);
+    const remove = element('button', '移除');
+    remove.type = 'button';
+    const download = element('a', '下载', 'download');
+    select.value = candidates.includes(selectedTarget) ? selectedTarget : '';
+    const row = {file, kind, select, remove, download, status, target:select.value, result:null};
+    queue.push(row);
+    select.addEventListener('change', () => { setRowTarget(row, select.value); updateActions(); });
+    remove.addEventListener('click', () => {
+      release(row);
+      queue.splice(queue.indexOf(row), 1);
+      node.remove();
+      updateActions();
+      showStatus('');
+    });
+    node.append(details, select, download, remove);
+    items.append(node);
+    updateRow(row, kind ? (row.target ? formats[kind] + ' · 待转换' : '已是目标格式') : '格式暂不支持');
+  }
+  showStatus(files.length > available ? '每批最多添加 100 个文件。' : '');
+  updateActions();
+}
+function workerTask(payload) {
+  const worker = new Worker(new URL('./worker.js', import.meta.url), {type:'module'});
+  return new Promise((resolve, reject) => {
+    const finish = (action, value) => {
+      worker.terminate();
+      if (active?.worker === worker) active = null;
+      action(value);
+    };
+    active = {worker, cancel:() => finish(reject, new DOMException('转换已取消', 'AbortError'))};
+    worker.onmessage = ({data}) => data.error ? finish(reject, Error(data.error)) : finish(resolve, data);
+    worker.onerror = () => finish(reject, Error('本地转换模块无法启动'));
+    worker.onmessageerror = () => finish(reject, Error('无法读取转换结果'));
+    try { worker.postMessage(payload); } catch (error) { finish(reject, error); }
+  });
+}
+function stop() {
+  generation++;
+  active?.cancel();
+  batchBusy = false;
+  updateActions();
+  showStatus('已取消。已完成的文件仍可下载。');
+}
+input.addEventListener('change', () => { append(input.files); input.value = ''; });
+$('clear-appearance').addEventListener('click', () => { appearanceFiles.value=''; appearanceFiles.dispatchEvent(new Event('change')); });
+for (const option of [compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio]) option.addEventListener('change', () => {
+  for (const row of completed()) {
+    if (option===noteAudio ? row.kind!=='freenotes' || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
+    release(row);
+    updateRow(row, formats[row.kind] + ' · 待转换');
+  }
+  showStatus('');
+  updateActions();
+});
+for (const type of ['dragenter', 'dragover']) drop.addEventListener(type, event => { event.preventDefault(); drop.classList.add('drag'); });
+for (const type of ['dragleave', 'drop']) drop.addEventListener(type, event => { event.preventDefault(); drop.classList.remove('drag'); });
+drop.addEventListener('drop', event => append(event.dataTransfer.files));
+$('convert').addEventListener('click', async () => {
+  const pending = queue.filter(row => row.target && !row.result), run = ++generation;
+  const used = new Set(completed().map(row => row.result.name.toLowerCase()));
+  let success = 0;
+  errors.length = 0;
+  batchBusy = true;
+  updateActions();
+  for (const [index, row] of pending.entries()) {
+    showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
+    updateRow(row, '转换中…');
+    try {
+      const result = await workerTask({file:row.file, target:row.target, options:{editableText:noteText.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      if (run !== generation) return;
+      const name = outputName(row.file.name, row.target, used);
+      const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});
+      row.result = {name, url:URL.createObjectURL(blob), blob};
+      updateRow(row, result.pages + ' 页 · ' + result.note);
+      success++;
+    } catch (error) {
+      if (run !== generation) return;
+      updateRow(row, '转换失败 · 查看说明');
+      errors.push({name:row.file.name, message:error.message});
+    }
+  }
+  batchBusy = false;
+  updateActions();
+  showStatus('本批完成 ' + success + ' 个，失败 ' + (pending.length - success) + ' 个。');
+  renderErrors();
+  if (errors.length) $('help').setAttribute('aria-label', '查看 ' + errors.length + ' 条转换错误');
+});
+$('cancel').addEventListener('click', () => {
+  for (const row of queue) if (row.status.textContent === '转换中…') updateRow(row, '已取消，可重试');
+  stop();
+});
+$('download-all').addEventListener('click', async () => {
+  const run = ++generation;
+  batchBusy = true;
+  updateActions();
+  showStatus('正在打包…');
+  try {
+    const results = completed().map(({result}) => ({name:result.name, blob:result.blob}));
+    const {zip} = await workerTask({results});
+    if (run !== generation) return;
+    const url = URL.createObjectURL(zip), link = element('a', '');
+    link.href = url;
+    link.download = '笔记转换结果.zip';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    showStatus('已打包 ' + results.length + ' 个文件。');
+  } catch (error) { if (run === generation) showStatus(error.message); }
+  finally { if (run === generation) { batchBusy = false; updateActions(); } }
+});
+const help = $('help-dialog');
+$('help').addEventListener('click', () => help.showModal());
+$('close-help').addEventListener('click', () => help.close());
+help.addEventListener('click', event => { if (event.target === help) help.close(); });
+updateActions();

@@ -1,0 +1,671 @@
+import {applyAppearance} from './appearance.js';
+import {nativePaths} from './freenotes.js';
+import {frame, readRtf, writeRtf} from './objects.js';
+import {concat as join, zipStore} from './archive.js';
+import {empty, field as f, floats, real, packet, records, uuid, Wire} from './wire.js';
+import {displayPaths, documentModel, sheet, stroke, hexColor, partitionNative} from './model.js';
+import {makePdf, readPdf} from './pdf.js';
+
+const triples = 'vA(v)A(u)A(u)A(v)A(v)A(u)A(u)A(u)A(u)A(v)';
+const enc = new TextEncoder(), dec = new TextDecoder();
+const adjacent = (id, delta) => {
+  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) throw Error('Goodnotes 页面 ID 无效');
+  const hex = BigInt.asUintN(128, BigInt('0x'+id.replaceAll('-',''))+BigInt(delta)).toString(16).padStart(32,'0');
+  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-').toUpperCase();
+};
+const little = (bytes, offset, width) => {
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  return width === 2 ? v.getUint16(offset,true) : v.getUint32(offset,true);
+};
+const scalar = (value, width, float = false) => {
+  const out = new Uint8Array(width), v = new DataView(out.buffer);
+  if (float) v.setFloat32(0,value,true);
+  else if (width === 2) v.setUint16(0,value,true);
+  else v.setUint32(0,value,true);
+  return out;
+};
+function decompress(data) {
+  const invalid = () => Error('Goodnotes 笔迹压缩数据无效');
+  let at=0, size=0;
+  const blocks=[];
+  while (at+4 <= data.length) {
+    const tag=dec.decode(data.subarray(at,at+4));
+    at+=4;
+    if (tag==='bv4$' && at===data.length) break;
+    if (!['bv41','bv4-'].includes(tag) || at+8>data.length) throw invalid();
+    const length=little(data,at,4);
+    at+=4;
+    const packed=tag==='bv41' ? little(data,at,4) : length;
+    if (tag==='bv41') at+=4;
+    size+=length;
+    if (!length || size>32*1024**2 || at+packed>data.length) throw invalid();
+    blocks.push({tag,start:at,end:at+packed,limit:size});
+    at+=packed;
+  }
+  if (dec.decode(data.subarray(at-4,at))!=='bv4$' || at!==data.length) throw invalid();
+  const output = new Uint8Array(size);
+  let pos=0;
+  for (const {tag,start,end,limit} of blocks) {
+    at=start;
+    if (tag==='bv4-') { output.set(data.subarray(start,end),pos); pos=limit; continue; }
+    const length = n => {
+      if (n!==15) return n;
+      let next;
+      do { if (at>=end) throw invalid(); next=data[at++]; n+=next; } while (next===255);
+      return n;
+    };
+    while (at<end) {
+      const token=data[at++], literal=length(token>>4);
+      if (at+literal>end || pos+literal>limit) throw invalid();
+      output.set(data.subarray(at,at+literal),pos);
+      pos+=literal; at+=literal;
+      if (at===end) break;
+      if (at+2>end) throw invalid();
+      const distance=little(data,at,2); at+=2;
+      const count=length(token&15)+4;
+      if (!distance || distance>pos || pos+count>limit) throw invalid();
+      for (let i=0;i<count;i++) {output[pos]=output[pos-distance]; pos++;}
+    }
+    if (pos!==limit) throw invalid();
+  }
+  if (!size) throw invalid();
+  return output;
+}
+
+function decodeInk(object, origin) {
+  const data=decompress(object.data(2));
+  if (data.length<9 || dec.decode(data.subarray(0,4))!=='tpl\0' || little(data,4,4)!==data.length) {
+    throw Error('Goodnotes 笔迹压缩数据无效');
+  }
+  const stop=data.indexOf(0,8);
+  if (stop<0) throw Error('Goodnotes 笔迹缺少格式描述');
+  const format=dec.decode(data.subarray(8,stop));
+  let index=stop+3;
+  const view=new DataView(data.buffer);
+  const float=() => {const n=view.getFloat32(index,true); index+=4; return n;};
+  const fixed=format.startsWith('vu'), width=fixed?float():null;
+  const block = unit => {
+    const count=view.getUint32(index,true); index+=4;
+    const end=index+count*unit, start=index;
+    if (end>data.length) throw Error('Goodnotes 笔迹坐标截断');
+    index=end;
+    return {at:start,end};
+  };
+  const point=(r,w) => {
+    const size=w===null?12:8;
+    if (r.at+size>r.end) throw Error('Goodnotes 笔迹坐标截断');
+    const p=[view.getFloat32(r.at,true),view.getFloat32(r.at+4,true),w??view.getFloat32(r.at+8,true)];
+    r.at+=size;
+    return p;
+  };
+  const cmd=block(2), samples=[];
+  const curve=(mid,end) => {
+    const a=samples.at(-1);
+    if (!a) throw Error('Goodnotes 笔迹缺少起点');
+    if (mid.some((v,i)=>Math.abs(v-(a[i]+end[i])/2)>0.0001)) {
+      for (const t of [0.25,0.5,0.75]) samples.push(a.map((v,i)=>(1-t)**2*v+2*t*(1-t)*mid[i]+t*t*end[i]));
+    }
+    samples.push(end);
+  };
+  if (fixed && format.includes('A(S(uuuuu))A(S(uuuuuuuuuuu))')) {
+    const starts = block(20), controls = block(44);
+    while (cmd.at < cmd.end) {
+      const op = view.getUint16(cmd.at, true);
+      cmd.at += 2;
+      if (op === 0 && starts.at + 20 <= starts.end) {
+        samples.push([view.getFloat32(starts.at,true), view.getFloat32(starts.at+4,true), width]);
+        starts.at += 20;
+      } else if (op === 1 && controls.at + 44 <= controls.end) {
+        const at = controls.at;
+        curve([view.getFloat32(at+4,true), view.getFloat32(at+8,true), width],
+          [view.getFloat32(at+24,true), view.getFloat32(at+28,true), width]);
+        controls.at += 44;
+      } else throw Error('Goodnotes 笔迹坐标截断');
+    }
+    if (starts.at !== starts.end || controls.at !== controls.end) throw Error('Goodnotes 笔迹坐标未完整读取');
+  } else if (format.includes('S(uu)') && fixed) {
+    const starts=block(8), controls=block(16);
+    while (starts.at<starts.end) samples.push(point(starts,width));
+    while (controls.at<controls.end) curve(point(controls,width),point(controls,width));
+  } else if (format===triples || format==='vu'+triples.slice(1)) {
+    const starts=block(4), controls=block(4);
+    if (cmd.at===cmd.end) for (const r of [starts,controls]) while (r.at<r.end) samples.push(point(r,null));
+    while (cmd.at<cmd.end) {
+      const op=view.getUint16(cmd.at,true); cmd.at+=2;
+      const w=fixed&&op<2?width:null;
+      if (op&1) curve(point(controls,w),point(controls,w));
+      else samples.push(point(starts,w));
+    }
+  } else throw Error('Goodnotes 笔刷类型暂未支持');
+  if (!samples.length && width>0) {
+    const shape=object.sub(9), key=[...shape.fields.keys()][0], geometry=shape.sub(key);
+    for (const [field] of geometry.fields) for (const raw of geometry.all(field)) {
+      const p=new Wire(raw); samples.push([p.num(1),p.num(2),width]);
+    }
+    if (key===4 && samples.length===2) {
+      const [center,radius]=samples, angle=geometry.num(3); samples.length=0;
+      for(let i=0;i<=48;i++) {
+        const t=i*Math.PI/24, x=radius[0]*Math.cos(t), y=radius[1]*Math.sin(t);
+        samples.push([center[0]+x*Math.cos(angle)-y*Math.sin(angle),center[1]+x*Math.sin(angle)+y*Math.cos(angle),width]);
+      }
+    }
+  }
+  if (!samples.length && !object.data(9).length) return null;
+  if (!samples.length) throw Error('此 Goodnotes 几何对象暂未支持');
+  const rgba=object.sub(4), offset=object.sub(6);
+  const color=[1,2,3].reduce((n,k)=>n*256+Math.round(Math.max(0,Math.min(1,rgba.num(k)))*255),0);
+  const dx = offset.num(1) + origin[0], dy = offset.num(2) + origin[1];
+  const ink = stroke(samples.map(([x,y])=>[x+dx,y+dy]),samples.map(p=>p[2]),hexColor(color),Math.max(0,Math.min(1,rgba.num(4,1))),object.num(5) === 1);
+  if (ink.blend && ink.opacity < 0.99) ink.behindContent = true;
+  if (object.num(3) === 5) ink.brush = 'pencil';
+  if (object.num(3) === 1 && ink.width < 2) ink.brush = 'fine-pen';
+  return ink;
+}
+
+function goodColor(rgba) {
+  const rgb = [1,2,3].reduce((value,key)=>value*256+Math.round(Math.max(0,Math.min(1,rgba.num(key)))*255),0);
+  return hexColor(rgb);
+}
+
+function roundedPolygon(vertices, radii) {
+  const along = (a,b,t) => a.map((x,i)=>x+(b[i]-x)*t);
+  return vertices.flatMap((point,i)=>{
+    const radius = radii[i];
+    if (!radius) return [point];
+    const tangent = neighbor => {
+      const distance = Math.hypot(point[0]-neighbor[0],point[1]-neighbor[1]);
+      return along(point,neighbor,distance ? Math.min(0.5,radius/distance) : 0);
+    };
+    const start = tangent(vertices[(i+vertices.length-1)%vertices.length]);
+    const end = tangent(vertices[(i+1)%vertices.length]);
+    return Array.from({length:9},(_,j)=>{
+      const t = j/8;
+      return along(along(start,point,t),along(point,end,t),t);
+    });
+  });
+}
+
+function decodeTextShape(object, [x,y]) {
+  const size = object.sub(21).sub(2), geometry = object.sub(22);
+  const width = size.num(1), height = size.num(2);
+  if (!(width>0 && height>0) || !geometry.fields.size) return null;
+  const rect = frame(x,y,width,height);
+  let points, shapeType;
+  if (geometry.fields.has(2)) {
+    shapeType = 'ellipse';
+    points = Array.from({length:48},(_,i)=>{
+      const angle = i*Math.PI/24;
+      return [x+width*(1+Math.cos(angle))/2,y+height*(1+Math.sin(angle))/2];
+    });
+  } else if (geometry.fields.has(3)) {
+    shapeType = 'polygon';
+    const corners = geometry.sub(3).sub(1).all(1).map(raw=>new Wire(raw));
+    if (corners.length<3 || corners.length>64) return null;
+    points = roundedPolygon(corners.map(corner=>{
+      const p = corner.sub(1);
+      return [x+width*p.num(1),y+height*p.num(2)];
+    }),corners.map(corner=>Math.max(0,corner.num(3))));
+  } else if (geometry.fields.has(1)) {
+    shapeType = 'polygon';
+    const radius = Math.min(width/2,height/2,Math.max(0,geometry.sub(1).num(1)));
+    const corners = [[x+width-radius,y+radius],[x+width-radius,y+height-radius],[x+radius,y+height-radius],[x+radius,y+radius]];
+    points = corners.flatMap(([cx,cy],i)=>Array.from({length:10},(_,j)=>{
+      const angle = (i-1+j/9)*Math.PI/2;
+      return [cx+radius*Math.cos(angle),cy+radius*Math.sin(angle)];
+    }));
+  } else return null;
+  const border = object.sub(31), borderColor = border.sub(3).sub(1), fill = object.sub(30).sub(1).sub(1);
+  return {kind:'shape',shapeType,rect,points,closed:true,width:border.num(1),
+    color:goodColor(borderColor),opacity:borderColor.num(4),fill:goodColor(fill),fillOpacity:fill.num(4)};
+}
+
+function decodeModernText(kind, object, [left,top], shape) {
+  const textObject = object.sub(kind === 20 ? 31 : 32);
+  const paragraphs = new Wire(decompress(textObject.sub(1).data(2))).all(1);
+  const defaultStyle = textObject.sub(5).sub(1);
+  const defaultSize = defaultStyle.num(40, 24);
+  const measurement = textObject.sub(2);
+  const layout = object.sub(21).sub(kind === 20 ? 2 : 3);
+  let text = '', offset = 0, base, align;
+  const runs = [];
+  for (const paragraph of paragraphs) {
+    const value = new Wire(paragraph);
+    const content = dec.decode(value.data(1));
+    if (!content.length) continue;
+    const attributes = value.sub(2), rgba = attributes.sub(3).fields.size ? attributes.sub(3) : defaultStyle.sub(3);
+    const fontSize = attributes.num(40, defaultSize);
+    const weight = attributes.num(60,-404);
+    const style = {
+      bold:(weight === -404 ? defaultStyle.num(60) : weight) === -30,
+      fontSize:fontSize > 0 ? fontSize : Math.max(1, defaultSize),
+      fontKey:attributes.text(30) || defaultStyle.text(30) || 'Helvetica',
+      color:goodColor(rgba),
+      opacity:Math.max(0, Math.min(1, rgba.num(4, 1))),
+      italic:attributes.num(50,defaultStyle.num(50)) === 1,
+      underline:attributes.num(2,defaultStyle.num(2)) === 1,
+      strikethrough:attributes.num(1,defaultStyle.num(1)) === 1,
+    };
+    const end = offset + Array.from(content).length;
+    base ??= style;
+    align ??= ({1:'left',2:'center',3:'right',4:'justify'})[value.sub(3).num(4)];
+    if (Object.keys(style).some(key => style[key] !== base[key])) runs.push({start:offset, end, ...style});
+    text += content;
+    offset = end;
+  }
+  if (!paragraphs.length) throw Error('Goodnotes 文字记录无效');
+  if (!base) return null;
+  if (kind === 20) {
+    const bg = object.sub(30);
+    const w = layout.num(1), h = layout.num(2);
+    if (w > 0 && h > 0 && bg.fields.size) {
+      return {kind:'text',text,rect:frame(left,top,w,h),...base,align:align??'left',
+        backgroundColor:goodColor(bg),backgroundOpacity:bg.num(4,1),...(runs.length ? {runs} : {})};
+    }
+  }
+  const [x,y,right,bottom] = shape?.rect ?? [];
+  const padding = 8;
+  const wrappingWidth = shape ? right-x-2*padding : kind === 21 ? layout.num(2) : layout.num(1);
+  const width = shape && wrappingWidth>0 ? wrappingWidth : measurement.num(1) || wrappingWidth || base.fontSize;
+  const lineCount = text.split('\n').length;
+  const height = measurement.num(2) || lineCount*base.fontSize*1.25;
+  const minFreeNotesHeight = lineCount > 1 ? Math.max(height,lineCount*base.fontSize*1.5+4) : height;
+  const rect = shape ? frame(x+padding,y+Math.max(0,(bottom-y-height)/2),width,height)
+    : frame(left,top,width,height);
+  return {kind:'text', text, rect, ...base, minFreeNotesHeight, ...(align ? {align} : {}),
+    ...(wrappingWidth > 0 ? {wrappingWidth} : {}), ...(runs.length ? {runs} : {})};
+}
+
+function connectorAnchor(item, angle) {
+  const [x,y,right,bottom] = item.rect;
+  const rx = (right-x)/2, ry = (bottom-y)/2;
+  const dx = Math.cos(angle), dy = -Math.sin(angle);
+  const distance = item.shapeType === 'ellipse'
+    ? 1/Math.hypot(dx/rx,dy/ry)
+    : Math.min(rx/Math.abs(dx),ry/Math.abs(dy));
+  const nx = Math.abs(dx/rx) > Math.abs(dy/ry) ? Math.sign(dx) : 0;
+  const ny = nx ? 0 : Math.sign(dy);
+  return {point:[x+rx+dx*distance,y+ry+dy*distance],normal:[nx,ny]};
+}
+
+function decodeConnector(connector, objects) {
+  const elbow = connector.data(21).length>0;
+  const link = connector.sub(elbow ? 21 : 20);
+  const anchors = [1,3].map(key=>{
+    const end = link.sub(key).sub(2);
+    const object = objects.get(end.sub(1).text(1));
+    if (!object) throw Error('Goodnotes 连接对象缺少可定位的端点');
+    return connectorAnchor(object,end.num(2));
+  });
+  const [start,end] = anchors.map(anchor=>anchor.point);
+  let points;
+  if (elbow) {
+    const middle = link.sub(2);
+    if (anchors.every(anchor=>anchor.normal[1])) {
+      const y = middle.num(2,(start[1]+end[1])/2);
+      points = roundedPolygon([start,[start[0],y],[end[0],y],end],[0,16,16,0]);
+    } else {
+      const x = middle.num(1,(start[0]+end[0])/2);
+      points = roundedPolygon([start,[x,start[1]],[x,end[1]],end],[0,16,16,0]);
+    }
+  } else {
+    const reach = Math.hypot(end[0]-start[0],end[1]-start[1])*0.55;
+    const a = start.map((v,i)=>v+anchors[0].normal[i]*reach);
+    const b = end.map((v,i)=>v+anchors[1].normal[i]*reach);
+    points = Array.from({length:33},(_,i)=>{
+      const t = i/32, s = 1-t;
+      return start.map((v,k)=>s**3*v+3*s*s*t*a[k]+3*s*t*t*b[k]+t**3*end[k]);
+    });
+  }
+  const style = connector.sub(32), color = style.sub(3).sub(1), width = style.num(1,1);
+  if (connector.num(31) === 1) {
+    const [nx,ny] = anchors[1].normal;
+    for (const sign of [-1,1]) {
+      if (sign === 1) points.push(end);
+      points.push([end[0]+width*(4*nx+3*ny*sign),end[1]+width*(4*ny-3*nx*sign)]);
+    }
+  }
+  return {kind:'shape',points,width,color:goodColor(color),opacity:color.num(4,1),fillOpacity:0};
+}
+
+export async function importGoodNotes(files, name) {
+  function read(path) {
+    const data=files.get(path);
+    if (!data) throw Error('Goodnotes 缺少组件 '+path);
+    return data;
+  }
+  read('schema.pb');
+  const templates=new Map(), links=new Map(), paths=new Map(), pdfs=new Map();
+  if (files.has('index.attachments.pb')) for (const bytes of records(read('index.attachments.pb'))) {
+    const row=new Wire(bytes);
+    if (row.text(2).startsWith('attachments/')) paths.set(row.text(1),row.text(2));
+  }
+  for (const bytes of records(read('index.events.pb'))) {
+    const event=new Wire(bytes);
+    for (const key of [2,3,54]) for (const raw of event.all(key)) {
+      const entry=new Wire(raw), id=entry.text(2).toUpperCase();
+      if (key===2) templates.set(id,entry);
+      else links.set(id,entry.sub(3).text(1).toUpperCase());
+    }
+  }
+  const pages=[], entries=records(read('index.notes.pb'));
+  let modernTextCount = 0, approximatedConnectors = 0, separatedShapes = 0;
+  if (!entries.length || entries.length>3000) throw Error('Goodnotes 页数无效');
+  for (const entry of entries) {
+    const row=new Wire(entry), id=adjacent(row.text(1),-1);
+    const template=templates.get(links.get(id));
+    if (!template) throw Error('Goodnotes 缺少页面模板');
+    const size=template.sub(8), asset=template.text(4);
+    let paper=null;
+    if (asset) {
+      if (!pdfs.has(asset)) pdfs.set(asset,await readPdf(read(paths.get(asset)??'attachments/'+asset)));
+      paper={pdf:pdfs.get(asset),index:0};
+    }
+    const path=row.text(2);
+    if (!path.startsWith('notes/')) throw Error('Goodnotes 页面路径无效');
+    const objects=records(read(path)), annotations=[], textById=new Map(), connectors=[];
+    if (objects.length%2) throw Error('Goodnotes 页面对象不完整');
+    const live = new Map();
+    for (let i=1;i<objects.length;i+=2) {
+      const header = new Wire(objects[i-1]);
+      if (header.num(3) === 1) continue;
+      const object=new Wire(objects[i]), key=[...object.fields.keys()][0];
+      const value=object.sub(key);
+      const objectId = header.text(1) || value.text(1) || i;
+      live.set(objectId, {key,value,header});
+    }
+    const visiting = new Set(), origins = new Map();
+    function add(id) {
+      if (origins.has(id)) return;
+      if (visiting.has(id) || visiting.size > 100) throw Error('Goodnotes 对象分组无效');
+      visiting.add(id);
+      const {key,value,header} = live.get(id);
+      // Children of a shape are recorded in its local coordinate system.
+      const parent = header.text(20);
+      if (live.has(parent)) add(parent);
+      const [dx,dy] = origins.get(parent) ?? [0,0];
+      const modern = key === 20 || key === 21;
+      const anchor = modern ? value.sub(20).sub(1) : new Wire();
+      const position = [anchor.num(1)+dx,anchor.num(2)+dy];
+      origins.set(id,position);
+      visiting.delete(id);
+      if ([7,10].includes(key)) {
+        const ink = decodeInk(value,position);
+        if (ink) annotations.push(ink);
+        return;
+      }
+      if (modern) {
+        const shape = key === 21 ? decodeTextShape(value,position) : null;
+        if (shape) {
+          annotations.push(shape);
+          textById.set(value.text(1),shape);
+          separatedShapes++;
+        }
+        const item = decodeModernText(key, value,position,shape);
+        if (!item) return;
+        annotations.push(item);
+        if (!shape) textById.set(value.text(1),item);
+        modernTextCount++;
+        return;
+      }
+      if (key === 22) { connectors.push(value); return; }
+      const box=value.sub(2), pos=box.sub(1), dims=box.sub(2);
+      const w=dims.num(1), h=dims.num(2);
+      const rect=w>0&&h>0 ? frame(pos.num(1)+dx,pos.num(2)+dy,w,h) : frame(50,60+annotations.length*32,Math.max(10,size.num(1)-100),32);
+      if (key===1) {
+        const attachment = [value.text(1000), value.text(4), header.text(4), header.text(7)]
+          .filter(Boolean).map(id => paths.get(id) ?? 'attachments/' + id)
+          .find(path => files.has(path));
+        if (!attachment) throw Error('Goodnotes 图片缺少附件');
+        const nativeFrame = value.sub(3), center = nativeFrame.sub(1), dimensions = nativeFrame.sub(2);
+        const angle = nativeFrame.num(3);
+        const width = dimensions.num(1), height = dimensions.num(2);
+        const imageRect = angle && width > 0 && height > 0
+          ? frame(center.num(1)+dx-width/2,center.num(2)+dy-height/2,width,height) : rect;
+        annotations.push({kind:'image',rect:imageRect,bytes:read(attachment),...(angle ? {rotation:angle*180/Math.PI} : {})});
+      } else if ([8,11,12].includes(key)) {
+        const style=key===11 ? {kind:'text',text:value.text(9),fontSize:Math.min(20,Math.max(1,h/1.25))} : readRtf(value.data(key===8?6:3));
+        const background = key === 8 ? value.sub(7) : new Wire();
+        const opacity = background.num(4);
+        annotations.push({...style,rect,...(opacity > 0 ? {backgroundColor:goodColor(background),backgroundOpacity:opacity} : {})});
+      } else throw Error('此 Goodnotes 笔记含有未知的对象类型 '+key);
+    }
+    for (const id of live.keys()) add(id);
+    annotations.unshift(...connectors.map(connector=>decodeConnector(connector,textById)));
+    approximatedConnectors += connectors.length;
+    pages.push(sheet([size.num(1),size.num(2)],paper,annotations));
+  }
+  const model=documentModel(name,pages);
+  model.warnings = [];
+  if (modernTextCount) model.warnings.push('Goodnotes 新式文字对象的边距和底色可能有差异');
+  if (separatedShapes) model.warnings.push(separatedShapes+' 个 Goodnotes 带文字的形状已拆成形状和文本框');
+  if (approximatedConnectors) model.warnings.push(approximatedConnectors + ' 条对象连线已近似绘制');
+  return model;
+}
+
+function goodNotesStrokePaths(ink) {
+  return displayPaths(ink).flatMap(nativePaths);
+}
+
+function encodeInk(ink, author, i) {
+  const id=uuid(), version=join([f(1,2),f(2,i+1)]);
+  const p=ink.points.map(([x,y],n)=>[x,y,ink.width*(ink.widthFactors?.[n]??1)]);
+  const fixed = p.every(point=>point[2]===p[0][2]);
+  const samples = fixed ? p.map(([x,y])=>[x,y]) : p;
+  if (samples.length===1) {
+    const [x,y,...diameter] = samples[0];
+    samples.push([x+0.001,y,...diameter]);
+  }
+  const sample = values => join(values.map(n=>scalar(n,4,true)));
+  const controls=[];
+  for (let j=1;j<samples.length;j++) {
+    const end = samples[j];
+    controls.push(sample(end.map((v,k)=>(v+samples[j-1][k])/2)),sample(end));
+  }
+  const count = samples.length-1;
+  const commands = [scalar(count+1,4), scalar(0,2), ...samples.slice(1).map(()=>scalar(1,2))];
+  // Goodnotes fixed-width commands count points and segments. The variable
+  // brush counts the individual x, y and diameter scalars instead.
+  const body = fixed ? join([
+    enc.encode('vuA(v)A(S(uu))A(S(uuuu))vA(f)\0'),scalar(2,2),scalar(p[0][2],4,true),
+    ...commands,scalar(1,4),sample(samples[0]),scalar(count,4),...controls,scalar(1,2),scalar(0,4)
+  ]) : join([enc.encode(triples+'\0'),scalar(1,2),...commands,scalar(3,4),
+    sample(p[0]),scalar(6*count,4),...controls,new Uint8Array(28)]);
+  const full=join([enc.encode('tpl\0'),scalar(body.length+8,4),body]);
+  const fragments=[];
+  for (let n=0;n<full.length;n+=32768) {
+    const part=full.subarray(n,n+32768);
+    fragments.push(enc.encode('bv4-'),scalar(part.length,4),part);
+  }
+  fragments.push(enc.encode('bv4$'));
+  const rgb=ink.color.slice(1).match(/../g).map(hex=>parseInt(hex,16)/255);
+  const head=join([f(1,id),f(2,version),f(8,author),f(9,i+10),f(16,24)]);
+  const obj=join([f(1,id),f(2,join(fragments)),ink.brush==='pencil'?f(3,5):ink.brush==='fine-pen'?f(3,1):empty,f(4,floats(...rgb,ink.opacity)),ink.blend||ink.opacity<0.99?f(5,1):empty,f(6,empty),f(7,f(1,join([f(1,i+9),f(2,i+1)]))),f(9,empty),f(15,version),f(21,24)]);
+  return join([packet(head),packet(f(7,obj))]);
+}
+
+function encodeText(item, author, index) {
+  const id=uuid(), version=join([f(1,2),f(2,index+1)]);
+  const head=join([f(1,id),f(2,version),f(8,author),f(9,index+10),f(16,24)]);
+  const [x,y,right,bottom]=item.rect;
+  const box=join([f(1,floats(x,y)),f(2,floats(right-x,bottom-y))]);
+  const rtf = writeRtf(item);
+  const stamp=f(1,join([f(1,index+9),f(2,index+1)]));
+  const background = item.backgroundColor
+    ? [...item.backgroundColor.slice(1).match(/../g).map(value=>parseInt(value,16)/255),item.backgroundOpacity??1]
+    : [1,1,1,0];
+  const text=join([f(1,id),f(2,box),f(3,box),f(4,floats(1,0,0,1,0,0)),f(5,stamp),f(6,rtf),f(7,floats(...background)),f(15,version),f(21,empty),f(27,24)]);
+  return join([packet(head),packet(f(8,text))]);
+}
+
+function encodeImage(item, attachment, author, index) {
+  const id = uuid();
+  const version = join([f(1,2),f(2,index+1)]);
+  const [x,y,right,bottom] = item.rect;
+  const w = right-x, h = bottom-y;
+  const size = f(2,floats(w,h));
+  const cx = x+w/2, cy = y+h/2;
+  const angle = (item.rotation ?? 0)*Math.PI/180;
+  const cos = Math.abs(Math.cos(angle)), sin = Math.abs(Math.sin(angle));
+  const boundsWidth = cos*w+sin*h, boundsHeight = sin*w+cos*h;
+  const frame = join([f(1,floats(cx-boundsWidth/2,cy-boundsHeight/2)),f(2,floats(boundsWidth,boundsHeight))]);
+  const centered = join([f(1,floats(cx,cy)),size,...(angle ? [f(3,angle,5)] : [])]);
+  const stamp = f(1,join([f(1,index+9),f(2,index+1)]));
+  const head = join([f(1,id),f(2,version),f(4,attachment),f(8,author),f(9,index+10),f(16,24)]);
+  const image = join([f(1,id),f(2,frame),f(3,centered),f(4,attachment),f(5,stamp),f(15,version),f(18,24)]);
+  return join([packet(head),packet(f(1,image))]);
+}
+
+const freeNotesFontAliases = new Map([
+  ['墨韵书法体','slideyouran-Regular'],
+  ['素写手书体','pingfangshangshangqian'],
+  ['YRDZST-Regular','YRDZST-Regular'],
+]);
+
+function fitGlyph(item, context, fontKey) {
+  const [left,top,right,bottom] = item.glyphBounds;
+  const width = right-left, height = bottom-top;
+  if (context) context.font = '100px '+JSON.stringify(fontKey)+', sans-serif';
+  const metrics = context?.measureText(item.text);
+  const punctuation = /^\p{P}+$/u.test(item.text);
+  const glyphWidth = (metrics?.actualBoundingBoxLeft??0)+(metrics?.actualBoundingBoxRight??(punctuation?77:92));
+  const glyphAscent = metrics?.actualBoundingBoxAscent??(punctuation?6:82);
+  const glyphHeight = glyphAscent+(metrics?.actualBoundingBoxDescent??(punctuation?7:10));
+  if (!(glyphWidth>0 && glyphHeight>0)) return {...item,fontKey};
+  const size = Math.max(1,Math.floor(2*Math.min(item.fontSize,100*width/glyphWidth,100*height/glyphHeight))/2);
+  const ratio = size/100;
+  const ascent = metrics?.fontBoundingBoxAscent??106;
+  const descent = metrics?.fontBoundingBoxDescent??34;
+  const x = left+(metrics?.actualBoundingBoxLeft??-4)*ratio+(width-glyphWidth*ratio)/2;
+  const y = top-(ascent-glyphAscent)*ratio+(height-glyphHeight*ratio)/2;
+  return {...item,fontKey,fontSize:size,rect:frame(x,y,Math.max(width,(metrics?.width??100)*ratio)+4,(ascent+descent)*ratio+4)};
+}
+
+function largeOpaquePng(bytes) {
+  if (bytes.length < 2 * 1024 ** 2) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a ||
+      view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452) return false;
+  if (![0, 2].includes(bytes[25])) return false;
+  const width = view.getUint32(16), height = view.getUint32(20);
+  if (!width || !height || width > 8192 || height > 8192 || width * height > 24_000_000) return false;
+  for (let offset = 33; offset + 12 <= bytes.length;) {
+    const type = view.getUint32(offset + 4);
+    if (type === 0x74524e53 || type === 0x6163544c) return false; // tRNS, acTL
+    offset += 12 + view.getUint32(offset);
+    if (offset > bytes.length) return false;
+    if (type === 0x49454e44) return offset === bytes.length;
+  }
+  return false;
+}
+
+async function photoAsJpeg(bytes) {
+  if (typeof OffscreenCanvas === 'undefined' || typeof createImageBitmap !== 'function') return bytes;
+  let photo;
+  try {
+    photo = await createImageBitmap(new Blob([bytes], {type:'image/png'}));
+    const canvas = new OffscreenCanvas(photo.width, photo.height);
+    const context = canvas.getContext('2d', {alpha:false});
+    if (!context) return bytes;
+    context.drawImage(photo, 0, 0);
+    const jpeg = await canvas.convertToBlob({type:'image/jpeg', quality:0.94});
+    if (jpeg.type === 'image/jpeg' && jpeg.size > 0 && jpeg.size < bytes.length) {
+      return new Uint8Array(await jpeg.arrayBuffer());
+    }
+  } catch {
+    // Keep the original attachment when this browser cannot re-encode it.
+  } finally {
+    photo?.close();
+  }
+  return bytes;
+}
+
+export async function exportGoodNotes(model, {compressPhotos = false, appearanceFiles = []} = {}) {
+  const doc=uuid(), author=Date.now(), now=Date.now(), files=[], notes=[], assets=[], events=[];
+  const stamp=()=>join([real(10,now),f(11,uuid())]);
+  const version=f(2,join([f(1,1),f(2,1)]));
+  const ver=value=>join([f(1,value),version]);
+  const owner=join([f(13,author),f(14,now),f(15,24)]);
+  const event=(id,key,obj)=>events.push(packet(join([f(1,id),f(key,obj)])));
+  const index=(id,path)=>packet(join([f(1,id),f(2,path)]));
+  let nativeImages = 0, compressedPhotos = 0, retainedPhotos = 0;
+  function encodeObject(item, indexOnPage, bytes) {
+    if (item.kind === 'text') return encodeText(item,author,indexOnPage);
+    if (item.kind === 'stroke') return encodeInk(item,author,indexOnPage);
+    const id = uuid();
+    files.push(['attachments/'+id,bytes]);
+    assets.push(index(id,'attachments/'+id));
+    event(id,6,join([f(1,id),f(2,id),f(5,bytes.length),f(6,doc),stamp(),
+      f(12,join([f(1,1),f(2,1)])),f(14,author),f(15,now),f(16,24)]));
+    nativeImages++;
+    return encodeImage(item,id,author,indexOnPage);
+  }
+  const warnings = [];
+  const appearance = await applyAppearance(model.pages,appearanceFiles,warnings);
+  const hasGlyphs = appearance.pages.some(page=>page.annotations.some(item=>item.glyphBounds));
+  const context = hasGlyphs && typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(1,1).getContext('2d') : null;
+  let convertedShapes = 0, substitutedGlyphs = 0;
+  const prepared = appearance.pages.map(page => {
+    if (page.annotations.some(item=>item.glyphBounds)) {
+      const annotations = page.annotations.map(item => {
+        if (!item.glyphBounds) return item;
+        const alias = freeNotesFontAliases.get(item.fontKey);
+        const fontKey = alias ? 'PingFangSC-Regular' : item.fontKey;
+        if (alias) substitutedGlyphs++;
+        return fitGlyph(item,context,fontKey);
+      });
+      return {...page,annotations};
+    }
+    if (page.paperTemplate !== 'notability-legacy-grid') return page;
+    const annotations = page.annotations.flatMap(item => {
+      const paths = nativePaths(item);
+      if (!paths) return [item];
+      if (item.kind === 'shape') convertedShapes++;
+      return paths.map(path => ({...path,blend:false}));
+    });
+    annotations.sort((a,b) => Number(b.opacity < .99) - Number(a.opacity < .99));
+    return {...page,annotations};
+  });
+  const {native,background}=partitionNative(prepared,item=>{
+    if (item.kind==='image') return item.bytes?.length>0;
+    if (item.kind==='text') return item.text.length>0 && Number.isFinite(item.fontSize) && !item.rotation && (item.opacity??1)===1 &&
+      !item.runs?.some(run => run.opacity !== undefined && run.opacity !== 1);
+    return item.kind==='stroke'&&['solid','dashed','dotted'].includes(item.line);
+  });
+  const flattenedShapes = background.reduce((n,p)=>n+p.annotations.filter(a=>a.kind==='shape').length,0);
+  const nativeStrokes=native.flat().filter(item=>item.kind==='stroke').length;
+  const doubleLines=native.flat().filter(item=>item.parallelSpacing).length;
+  const nativeText=native.flat().filter(item=>item.kind==='text').length;
+  const base={...model,pages:background};
+  for (const [i,n] of model.pageOrder.entries()) {
+    const pid=uuid(), nid=adjacent(pid,1), template=uuid(), asset=uuid();
+    const page=model.pages[n-1];
+    if (!i) event(doc,30,join([f(1,doc),f(2,ver(model.name)),f(3,ver(nid)),f(6,ver('P')),f(7,ver(nid)),f(9,'auto'),stamp(),f(13,author),f(14,now),f(17,empty),f(18,empty),f(19,version),f(20,24)]));
+    // Goodnotes renders template attachments at 11/6 of their PDF size.
+    const paper=await makePdf(base,[n],6/11);
+    const objects = native[n-1].flatMap(item=>item.kind==='stroke' ? goodNotesStrokePaths(item) : [item]);
+    const encoded = [];
+    for (const [j, item] of objects.entries()) {
+      let bytes = item.bytes;
+      if (compressPhotos && item.kind === 'image' && largeOpaquePng(bytes)) {
+        bytes = await photoAsJpeg(bytes);
+        if (bytes === item.bytes) retainedPhotos++;
+        else compressedPhotos++;
+      }
+      encoded.push(encodeObject(item, j, bytes));
+    }
+    files.push(['attachments/'+asset,paper],['notes/'+nid,join(encoded)]);
+    notes.push(index(nid,'notes/'+nid));
+    assets.push(index(asset,'attachments/'+asset));
+    event(asset,6,join([f(1,asset),f(2,asset),f(5,paper.length),f(6,doc),stamp(),f(12,join([f(1,1),f(2,1)])),f(14,author),f(15,now),f(16,24)]));
+    event(template,2,join([f(1,doc),f(2,template),f(4,asset),f(5,1),f(6,1),f(8,floats(...page.size)),f(9,uuid()+'_standard_1_White'),stamp(),f(12,version),f(13,ver(1)),f(15,author),f(16,now),f(17,ver(1)),f(19,version),f(21,24)]));
+    event(pid,54,join([f(1,doc),f(2,pid),f(3,ver(template)),f(4,ver('4'+String(i).padStart(5,'0')+'2')),stamp(),owner]));
+    event(nid,105,join([f(1,1),f(2,doc),f(4,nid),f(6,'auto'),stamp(),owner]));
+  }
+  if (doubleLines) warnings.push(doubleLines+' 条双线各写入两条可编辑笔迹');
+  if (compressedPhotos) warnings.push(compressedPhotos+' 张大图保留像素尺寸并重新编码为高质量 JPEG');
+  if (retainedPhotos) warnings.push(retainedPhotos+' 张符合压缩条件的大图仍保留原始附件');
+  if (convertedShapes) warnings.push(convertedShapes+' 个图形已转换为笔迹路径');
+  if (nativeText) warnings.push('原字体需在目标设备可用，否则 Goodnotes 可能替换字体');
+  if (substitutedGlyphs) warnings.push(substitutedGlyphs+' 个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑');
+  return {bytes:zipStore([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeStrokes,nativeText,nativeImages,flattenedShapes,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes};
+}

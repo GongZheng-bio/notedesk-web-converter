@@ -1,0 +1,1 @@
+{"name":"notedesk-web-converter","private":true,"version":"0.1.0","type":"module","scripts":{"test":"node --test test/*.test.mjs","build":"mkdir -p dist && cp -R index.html src dist/"}}

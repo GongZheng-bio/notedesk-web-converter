@@ -1,0 +1,580 @@
+import {imageSize} from './image-size.js';
+import {frame, keyedValues} from './objects.js';
+import {concat, zipStore} from './archive.js';
+import {readPlist, writePlist, PlistReal, UID} from './plist.js';
+import {displayPaths, documentModel, sheet, stroke, hexColor} from './model.js';
+import {makePdf, readPdf, pageSize} from './pdf.js';
+import {uuid, empty} from './wire.js';
+
+const xmlEscape = value => String(value).replace(/[&<>"']/g, character => ({
+  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&apos;'
+}[character]));
+
+function base64(bytes) {
+  let text = '';
+  for (let i=0; i<bytes.length; i+=0x8000) text += String.fromCharCode(...bytes.subarray(i,i+0x8000));
+  return btoa(text);
+}
+
+async function recordingLibrary(recordings) {
+  const rows = [];
+  for (const [index, recording] of recordings.entries()) {
+    const digest = await crypto.subtle.digest('SHA-512', recording.bytes);
+    const {filepath, title, recordedAt, duration} = recording;
+    const date = new Date(recordedAt).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const row = [
+      '\t\t<key>'+String(index+1)+'</key>', '\t\t<dict>',
+      '\t\t\t<key>assethash</key>', '\t\t\t<data>'+base64(new Uint8Array(digest))+'</data>',
+      '\t\t\t<key>createddate</key>', '\t\t\t<date>'+date+'</date>',
+      '\t\t\t<key>duration</key>', '\t\t\t<real>'+duration+'</real>',
+      '\t\t\t<key>filepath</key>', '\t\t\t<string>'+xmlEscape(filepath)+'</string>',
+      '\t\t\t<key>filesize</key>', '\t\t\t<integer>'+recording.bytes.length+'</integer>',
+      '\t\t\t<key>filetype</key>', '\t\t\t<string>'+filepath.split('.').pop().toLowerCase()+'</string>',
+      '\t\t\t<key>identifier</key>', '\t\t\t<integer>'+String(index+1)+'</integer>',
+      '\t\t\t<key>name</key>', '\t\t\t<string>'+xmlEscape(title)+'</string>',
+      '\t\t\t<key>userFacingName</key>', '\t\t\t<string></string>', '\t\t</dict>',
+    ];
+    rows.push(row.join('\n'));
+  }
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>application version</key>\n\t<string>7284</string>\n\t<key>library-format-version</key>\n\t<string>1.0</string>\n\t<key>recordings</key>\n\t<dict>\n'+rows.join('\n')+'\n\t</dict>\n</dict>\n</plist>\n';
+}
+
+function readShapePath(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 10) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  const magic = view.getUint32(0, true), count = view.getUint32(4, true);
+  if (![0, 0x48e5b325].includes(magic) || count < 2 || count > 20000 || bytes[8] !== 0 || count + 8 > bytes.length) return null;
+  const commands = [];
+  let offset = 8 + count;
+  for (const code of bytes.subarray(8, offset)) {
+    const arity = [1, 1, 2, 3, 0][code];
+    if (arity === undefined || offset + arity * 16 > bytes.length) return null;
+    const points = [];
+    for (let n = 0; n < arity; n++) {
+      const point = [view.getFloat64(offset, true), view.getFloat64(offset + 8, true)];
+      if (!point.every(value => Math.abs(value) < 1e7)) return null;
+      points.push(point);
+      offset += 16;
+    }
+    commands.push({code: 'MLQCZ'[code], points});
+  }
+  return offset === bytes.length ? commands : null;
+}
+
+export async function importNotability(files, name) {
+  const keys = [...files.keys()].filter(path => !path.startsWith('__MACOSX/') && /(^|\/)session\.plist$/i.test(path));
+  if(keys.length!==1) throw Error('Notability 会话文件缺失或重复');
+  const key=keys[0], root=key.slice(0,-'session.plist'.length);
+  const archive=readPlist(files.get(key)), objects=archive.$objects;
+  if(!Array.isArray(objects)||!['NSKeyedArchiver','GLKeyedArchiver'].includes(archive.$archiver)) throw Error('Notability 会话档案无效');
+  const value=v=>{
+    if(!(v instanceof UID)) return v;
+    if(v.index>=objects.length) throw Error('Notability 会话引用无效');
+    return v.index ? objects[v.index] : null;
+  };
+  const dict=v=>value(v)??{};
+  const array=v=>{const raw=value(v); return (Array.isArray(raw)?raw:value(raw?.['NS.objects'])??[]).map(value);};
+  const get=(v,k)=>{
+    const raw=dict(v);
+    if(Object.hasOwn(raw,k)) return value(raw[k]);
+    const keys=array(raw['NS.keys']), index=keys.indexOf(k);
+    if(index>=0) return array(raw)[index];
+    for(const key of Object.keys(raw)) if(key.startsWith('NS.key.')&&value(raw[key])===k) return value(raw['NS.object.'+key.slice(7)]??raw['NS.value.'+key.slice(7)]);
+  };
+  const session=dict(archive.$top?.$0??archive.$top?.root), rich=dict(session.richText);
+  if(!session.richText) throw Error('Notability 会话缺少笔记内容');
+  function attributed(store) {
+    const backing=dict(store.NBAttributedBackingString);
+    for(const item of [backing.NBAttributedBackingStringCodingKey,store.attributedString,backing.NBAttributedLayoutStringCodingKey]) {
+      const text=get(item,'stringKey');
+      const bytes=value(text?.['NS.bytes']);
+      const content=typeof text==='string'?text:value(text?.['NS.string'])??(bytes instanceof Uint8Array?new TextDecoder().decode(bytes):'');
+      if(content) return {text:content, runs:array(get(item,'subRangesKey'))};
+    }
+    return {text:'', runs:[]};
+  }
+  function textColor(raw, crossPlatform) {
+    const color = dict(raw);
+    let rgb = ['UIRed','UIGreen','UIBlue'].map(key => value(color[key]));
+    if (!rgb.every(Number.isFinite)) {
+      const gray = value(color.UIWhite);
+      const bytes = value(color.NSRGB), encoded = value(crossPlatform);
+      if (Number.isFinite(gray)) rgb = [gray,gray,gray];
+      else if (typeof encoded === 'string') rgb = encoded.split(/[:,]/).slice(0,3).map(Number);
+      else if (bytes instanceof Uint8Array) rgb = new TextDecoder().decode(bytes).trim().split(/\s+/).slice(0,3).map(Number);
+    }
+    if (rgb.length === 3 && rgb.every(Number.isFinite)) {
+      return hexColor(rgb.reduce((sum,n) => sum*256+Math.round(Math.min(1,Math.max(0,n))*255),0));
+    }
+  }
+  function captionStyles(item, runs, text, scale) {
+    const style = {fontSize:16*scale, color:textColor(item.captionFontColor,item.captionFontColorCrossPlatform) ?? '#000000'};
+    const size = value(item.captionFontSize), name = value(item.captionFontName);
+    if (Number.isFinite(size) && size > 0) style.fontSize = size*scale;
+    if (typeof name === 'string' && name) style.fontKey = name;
+    if (value(item.captionIsUnderlined)) style.underline = true;
+    const offsets = new Map([[0,0]]);
+    let units = 0, count = 0;
+    for (const character of text) offsets.set(units+=character.length,++count);
+    const spans = [];
+    for (const run of runs) {
+      const range = get(run,'subRangeRangeKey');
+      const [offset,length] = typeof range === 'string' ? (range.match(/\d+/g)??[]).map(Number)
+        : [get(range,'location')??get(range,'offset'),get(range,'length')];
+      const start = offsets.get(offset), end = offsets.get(offset+length);
+      if (start === undefined || end === undefined || end <= start) continue;
+      const span = {start,end};
+      const font = get(run,'subRangeFontKey'), other = get(run,'subRangeOtherAttributesKey');
+      const fontSize = get(font,'NSFontSizeAttribute'), face = get(font,'NSFontNameAttribute');
+      if (Number.isFinite(fontSize) && fontSize > 0) span.fontSize = fontSize*scale;
+      if (typeof face === 'string' && face) span.fontKey = face;
+      const rgb = textColor(get(run,'subRangeColorKey'), get(run,'subRangeColorCrossPlatformKey'));
+      if (rgb) span.color = rgb;
+      for (const [property,key] of [['bold','NSStrokeWidth'],['italic','NSObliqueness'],['underline','NSUnderline'],['strikethrough','NSStrikethrough']]) {
+        const setting = get(other,key);
+        if (Number.isFinite(setting)) span[property] = property === 'bold' ? setting < 0 : Boolean(setting);
+      }
+      if (Object.keys(span).length > 2) spans.push(span);
+    }
+    spans.sort((a,b) => a.start-b.start);
+    if (spans.length === 1 && spans[0].start === 0 && spans[0].end === count) {
+      const {start,end,...fullStyle} = spans[0];
+      Object.assign(style,fullStyle);
+    } else if (spans.length) {
+      let cursor = 0;
+      style.runs = spans.flatMap(span => {
+        const start = Math.max(cursor,span.start);
+        if (span.end <= start) return [];
+        cursor = span.end;
+        return [{...span,start}];
+      });
+    }
+    return style;
+  }
+  const width=value(dict(rich.reflowState).pageWidthInDocumentCoordsKey)??768, height=width*803.25/612;
+  if(!(width>=100&&width<=10000)) throw Error('Notability 页面尺寸无效');
+  const layout=array(rich.pageLayoutArray), pages=[], offsets=[0], papers=new Map();
+  if(layout.length>3000) throw Error('Notability 页数超过限制');
+  const pdfLayout=layout.some(entry=>get(entry,'kPageLayoutPDFFileNameKey'));
+  const makeBlank=()=>sheet(pages.at(-1)?.size??[612,803.25]);
+  for(const entry of layout) {
+    const file=get(entry,'kPageLayoutPDFFileNameKey');
+    if(file) {
+      const raw=files.get(root+'PDFs/'+file)??[...files].find(([key])=>key.endsWith('/PDFs/'+file))?.[1];
+      if(!raw) throw Error('Notability 缺少 PDF 底图');
+      if(!papers.has(file)) papers.set(file,await readPdf(raw));
+      const pdf=papers.get(file), index=get(entry,'kPageLayoutPDFPageNumberKey')-1;
+      if(!Number.isInteger(index)||index<0||index>=pdf.getPageCount()) throw Error('Notability 底图页码无效');
+      pages.push(sheet(pageSize(pdf.getPage(index)),{pdf,index}));
+    } else pages.push(makeBlank());
+    const {size}=pages.at(-1);
+    offsets.push(offsets.at(-1)+size[1]*width/size[0]);
+  }
+  if(!pages.length) pages.push(makeBlank());
+  const metrics = y => {
+    let page=pdfLayout?0:Math.max(0,Math.floor(y/height));
+    if(pdfLayout) while(page+1<pages.length&&offsets[page+1]<=y) page++;
+    if(!(page<3000)) throw Error('Notability 对象页码无效');
+    while(pages.length<=page) pages.push(makeBlank());
+    return {page,scale:pages[page].size[0]/width,top:pdfLayout?offsets[page]:page*height};
+  };
+  const xy=raw=>String(value(raw)??'').match(/[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?/gi)?.map(Number)??[];
+  const textLayout={kind:'text',color:'#000000'};
+  let missingPictures=0;
+  for(const item of array(rich.mediaObjects).sort((a,b)=>(value(a.zIndex)??0)-(value(b.zIndex)??0))) {
+    const [u,v]=xy(item.documentContentOrigin??item.documentOrigin), [w,h]=xy(item.unscaledContentSize);
+    const {page,scale,top}=metrics(v);
+    const angle = value(item.rotationDegrees);
+    const radians = Number.isFinite(angle) ? angle % (2*Math.PI) : 0;
+    const rotation=radians*180/Math.PI;
+    const x=(u+width/38.4)*scale, y=(v-top)*scale;
+    if(item.textStore) {
+      const store=dict(item.textStore);
+      const {text,runs}=attributed(store);
+      const align=['left','center','right','justify'][value(store.formattedStringTextAlignmentKey)];
+      const dx = Math.cos(radians), dy = Math.sin(radians);
+      if(text) pages[page].annotations.push({...textLayout,text,...(align?{align}:{}),notabilityCaption:true,...captionStyles(item,runs,text,scale),
+        rect:frame(x+5*(dx-dy)*scale,y+5*(dy+dx)*scale,w*scale,h*scale),rotation});
+    } else {
+      const figure=dict(item.figure), image=dict(figure.FigureBackgroundObjectKey), snapshot=dict(image.kImageObjectSnapshotKey);
+      const path=value(snapshot.relativePath), raw=files.get(root+path);
+      if(!raw?.length) { missingPictures++; continue; }
+      pages[page].annotations.push({kind:'image',bytes:raw,rect:frame(x,y,w*scale,h*scale),rotation});
+    }
+  }
+  const lines=attributed(rich).text.split('\n');
+  for(const [i,text] of lines.entries()) if(text.trim()) {
+    const y=i*height/36,{page,scale,top}=metrics(y);
+    pages[page].annotations.push({...textLayout,text,fontSize:16*scale,rect:frame(24*scale,(y-top)*scale,(width-48)*scale,height/36*scale)});
+  }
+  let tapeCount = 0;
+  const ink=dict(dict(rich['Handwriting Overlay']).SpatialHash);
+  const decodeMeta = raw => raw instanceof Uint8Array ? (raw.length ? readPlist(raw) : {}) : raw ?? {};
+  function readInk(ink, resolve, transform = [1,0,0,1,0,0], depth = 0) {
+    if (depth>=12) throw Error('笔迹组层级过深');
+    const shapeTable=decodeMeta(resolve(ink.shapes));
+    const review = decodeMeta(resolve(ink.reviewPattern)).reviewPattern ?? {};
+    const dashTable=decodeMeta(resolve(ink.dashStyles)).objectPatterns??{};
+    const slots=new Map();
+    for(const [i,shape] of (shapeTable.shapes??[]).entries()) {
+      const index=shapeTable.indices?.[i]??i;
+      if(!slots.has(index)) slots.set(index,[]);
+      slots.get(index).push([shapeTable.kinds?.[i],shape]);
+    }
+    const [a,b,c,d,tx,ty]=transform;
+    const mapped=([x,y])=>[a*x+c*y+tx,b*x+d*y+ty];
+    const thickness=Math.sqrt(Math.abs(a*d-b*c));
+    const groups=new Map();
+    const container=resolve(ink.groupsArrays);
+    for(const raw of (Array.isArray(container)?container:resolve(container?.['NS.objects'])??[])) {
+      const group=decodeMeta(resolve(raw));
+      if(!Number.isInteger(group.index)||group.index<0||!group.inkGroup) throw Error('笔迹组索引无效');
+      if(!groups.has(group.index)) groups.set(group.index,[]);
+      groups.get(group.index).push(group.inkGroup);
+    }
+    function addGroup(group) {
+      const [e,f,g,h,u,v]=group.transform??[1,0,0,1,0,0];
+      const combined=[a*e+c*f,b*e+d*f,a*g+c*h,b*g+d*h,a*u+c*v+tx,b*u+d*v+ty];
+      if(!combined.every(n=>Math.abs(n)<1e12)) throw Error('笔迹组坐标无效');
+      for(const child of group.inkGroupObjects??[]) {
+        if(child.type===1) {
+          const nested=keyedValues(child.object instanceof Uint8Array?child.object:Uint8Array.from(child.object));
+          readInk(nested.value(nested.root.SpatialHash)??nested.root,nested.value,combined,depth+1);
+        } else if(child.type===2) {
+          readInk({shapes:child.object},v=>v,combined,depth+1);
+        } else throw Error('不支持的笔迹组对象');
+      }
+    }
+    const paint = (raw,fallback) => {
+      const rgba=raw?.rgba;
+      if (!Array.isArray(rgba) || rgba.length!==4) return fallback;
+      return [hexColor(rgba.slice(0,3).reduce((v,c)=>256*v+Math.round(Math.max(0,Math.min(1,c))*255),0)),Math.max(0,Math.min(1,rgba[3]))];
+    };
+    function addShape(kind,shape) {
+      const appearance=shape.appearance??{};
+      let points=shape.startPt&&shape.endPt?[shape.startPt,shape.endPt]:shape.points;
+      // Notability also stores quadratic and cubic Béziers as line objects.
+      if (kind === 'line' && shape.startPt && shape.endPt && shape.controlPoint1) {
+        const controls = [shape.startPt, shape.controlPoint1, shape.controlPoint2, shape.endPt].filter(Boolean);
+        const length = controls.slice(1).reduce((sum,[x,y],i) =>
+          sum + Math.hypot(x-controls[i][0],y-controls[i][1]),0);
+        const steps = Math.min(2048,Math.max(24,Math.ceil(length/2)));
+        points = Array.from({length:steps+1},(_,i) => {
+          const t = i/steps;
+          let row = controls;
+          while (row.length > 1) {
+            row = row.slice(1).map(([x,y],j) => [row[j][0]*(1-t)+x*t,row[j][1]*(1-t)+y*t]);
+          }
+          return row[0];
+        });
+      }
+      let closed=Boolean(shape.isClosed), commands = null, silhouette = false, centerPath = null;
+      if (kind === 'partialshape') {
+        commands = readShapePath(shape.strokePath);
+        silhouette = Boolean(commands);
+        centerPath = readShapePath(shape.outlinePath);
+        commands ??= centerPath;
+        if (commands) points = commands.flatMap(command => command.points);
+      }
+      if (['circle','ellipse'].includes(kind) && shape.rotatedRect?.corners?.length===4) {
+        const [a,b,,d]=shape.rotatedRect.corners;
+        points=Array.from({length:48},(_,i)=>a.map((v,k)=>v+(b[k]-v)*(1+Math.cos(i*Math.PI/24))/2+(d[k]-v)*(1+Math.sin(i*Math.PI/24))/2));
+        closed=true;
+      }
+      if(!points?.length) throw Error('此 Notability 笔记含有暂未支持的形状 '+kind);
+      points=points.map(mapped);
+      const ys=points.map(p=>p[1]);
+      const {page,scale,top}=metrics((Math.min(...ys)+Math.max(...ys))/2);
+      const [sourceColor,sourceOpacity]=paint(appearance.strokeColor,['#000000',1]);
+      const [fill,fillOpacity]=paint(kind === 'line' ? null : appearance.fillColor,['#000000',0]);
+      const color = appearance.strokeColor ? sourceColor : fillOpacity ? fill : sourceColor;
+      const opacity = appearance.strokeColor ? sourceOpacity : fillOpacity || sourceOpacity;
+      const place = ([x,y]) => [(x+width/38.4)*scale,(y-top)*scale];
+      const mapPath = segments => segments?.map(command => ({
+        code:command.code, points:command.points.map(p => place(mapped(p)))
+      }));
+      const path = mapPath(commands);
+      const penWidth = (appearance.strokeWidth ?? 1) * scale * thickness;
+      const dash = appearance.dashStyle?.pattern;
+      const line = dash === 1 ? 'dashed' : dash === 2 ? 'dotted' : 'solid';
+      const partial = kind === 'partialshape' ? {centerPath:mapPath(centerPath), penWidth} : {};
+      pages[page].annotations.push({kind:'shape',shapeType:kind,points:points.map(place),path,closed,color,opacity,
+        fill:silhouette?color:fill,fillOpacity:silhouette?opacity:fillOpacity,
+        ...partial, line, width:silhouette?0:penWidth});
+    }
+    const flushShapes = order => {
+      for (const item of slots.get(order)??[]) addShape(...item);
+      for (const group of groups.get(order)??[]) addGroup(group);
+      slots.delete(order); groups.delete(order);
+    };
+    const bytes=k=>resolve(ink[k])??empty;
+    const data=k=>{const raw=bytes(k);return new DataView(raw.buffer,raw.byteOffset,raw.byteLength);};
+    const lengths=data('curvesnumpoints'), points=data('curvespoints'), widths=data('curveswidth'), weights=data('curvesfractionalwidths');
+    const colors=bytes('curvescolors'), styles=bytes('curvesstyles');
+    let at=0, pressure=0, order=0;
+    for(let i=0;i<lengths.byteLength/4;i++) {
+      while(slots.has(order)||groups.has(order)) flushShapes(order++);
+      order++;
+      const count=lengths.getUint32(i*4,true), step=(count-1)%3===0?3:1;
+      if(!count||count>300000||(at+count)*8>points.byteLength||i*4+4>colors.length) throw Error('Notability 笔迹数据不完整');
+      const samples=[], diameters=[];
+      let low=Infinity, high=-Infinity;
+      const base=widths.getFloat32(i*4,true);
+      for(let n=0;n<count;n+=step) {
+        const [x,y]=mapped([points.getFloat32((at+n)*8,true),points.getFloat32((at+n)*8+4,true)]);
+        low=Math.min(low,y);high=Math.max(high,y);samples.push([x,y]);
+        diameters.push(base*(pressure*4<weights.byteLength?weights.getFloat32(pressure*4,true):1));pressure++;
+      }
+      at+=count;
+      const y=(low+high)/2;
+      const {page,scale,top}=metrics(y);
+      const color=(colors[i*4]<<16)|(colors[i*4+1]<<8)|colors[i*4+2];
+      const item=stroke(samples.map(([x,y])=>[(x+width/38.4)*scale,(y-top)*scale]),diameters.map(d=>d*scale*thickness),hexColor(color),colors[i*4+3]/255,styles[i]===4);
+      if (styles[i] === 6 || Object.hasOwn(review,i)) {
+        item.reviewPattern = review[i] ?? 1;
+        tapeCount++;
+      }
+      item.line=dashTable[i]?.pattern===1?'dashed':dashTable[i]?.pattern===2?'dotted':'solid';
+      pages[page].annotations.push(item);
+    }
+    for (const index of [...new Set([...slots.keys(),...groups.keys()])].sort((a,b)=>a-b)) flushShapes(index);
+    if(at*8!==points.byteLength) throw Error('Notability 笔迹数据不完整');
+  }
+  readInk(ink,value);
+  const model=documentModel(name,pages);
+  model.warnings=[];
+  if(missingPictures) model.warnings.push(missingPictures+' 个图片资源缺失');
+  const paperModel = dict(session.NBNoteTakingSessionDocumentPaperLayoutModelKey);
+  const attributes = dict(paperModel.documentPaperAttributes);
+  const grid = value(attributes.lineStyle2) === 'Grid:true:false:0.5';
+  const oldGrid = value(session.paperIndex) === 12 && value(session.paperLineStyle) === 5;
+  for (const [index,page] of pages.entries()) {
+    const entry = layout[index];
+    if (entry && get(entry,'kPageLayoutPageIsBookmarkedKey')) page.bookmarked = true;
+    if (!page.paper && (grid || oldGrid)) page.paperTemplate = 'notability-legacy-grid';
+  }
+  if (!pdfLayout && !grid && !oldGrid && (value(session.paperLineStyle) || paperModel.documentPaperAttributes)) {
+    model.warnings.push('尚未识别此纸张样式，线格可能缺失');
+  }
+  model.recordings = [...files].filter(([path]) => path.startsWith(root+'Recordings/') &&
+    /[.](m4a|wav|caf|mp3|aac)$/i.test(path)).map(([path,bytes]) => ({name:path.split('/').at(-1),bytes}));
+  if (tapeCount) model.warnings.push(tapeCount+' 条遮字胶带转为普通笔迹，无法点击揭开');
+  if (pages.some(page => page.bookmarked)) model.warnings.push('页面书签未随笔记导出');
+  return model;
+}
+
+const words=(values, floating)=>{
+  const out=new Uint8Array(values.length*4), view=new DataView(out.buffer);
+  values.forEach((n,i)=>floating?view.setFloat32(i*4,n,true):view.setUint32(i*4,n,true));
+  return out;
+};
+function keyedArchive(build,key) {
+  const objects=['$null',{}];
+  const add=value=>{objects.push(value);return new UID(objects.length-1);};
+  const type=(name,...parents)=>add({$classname:name,$classes:[name,...parents,'NSObject']});
+  objects[1]=build(add,type);
+  return writePlist({$archiver:key==='$0'?'GLKeyedArchiver':'NSKeyedArchiver',$version:100000,$top:{[key]:new UID(1)},$objects:objects});
+}
+export async function exportNotability(model, {editableText = false, includeRecordings = false} = {}) {
+  const recordings = includeRecordings ? (model.recordings ?? []).filter(recording =>
+    recording.bytes?.length && /[.]m4a$/i.test(recording.name) && Number.isFinite(recording.duration) &&
+    recording.duration > 0 && recording.recordedAt > 0 && recording.recordedAt <= 8.64e15).map((recording, index) => ({
+      ...recording,
+      filepath:'录音 '+(index+1)+'.m4a',
+      title:(recording.title || '录音 '+(index+1)).replace(/[\x00-\x1f\ufffe\uffff]/g, ''),
+    })) : [];
+  const width=610, points=[], lengths=[], colors=[], widths=[], styles=[], pressures=[];
+  const pictures=[], objects=[];
+  let nativeText=0;
+  let nativeStrokes=0;
+  let top=0;
+  const base={...model,pages:model.pages.map(page=>({...page,annotations:[]}))};
+  for(const n of model.pageOrder) {
+    const page=model.pages[n-1], scale=page.size[0]/width;
+    for(const ink of page.annotations) {
+      if(editableText && ink.kind==='text' && ink.text && !ink.backgroundColor) {
+        // A text box has a rotated five-unit inset. Do not let its origin fall on the previous page.
+        const angle=(ink.rotation??0)*Math.PI/180;
+        const originY=ink.rect[1]-5*scale*(Math.sin(angle)+Math.cos(angle));
+        if(originY>=0 && originY<page.size[1]) {
+          objects.push({ink,scale,top});
+          nativeText++;
+          continue;
+        }
+      }
+      const pixels=ink.kind==='image' && imageSize(ink.bytes);
+      if(pixels && ink.rect[1]>=0 && ink.rect[1]<page.size[1]) {
+        objects.push({ink,pixels,scale,top});
+        continue;
+      }
+      if(ink.kind!=='stroke'||ink.line!=='solid'||ink.blend||ink.points.some(([x,y])=>x<0||x>page.size[0]||y<0||y>=page.size[1])) {
+        base.pages[n-1].annotations.push(ink);
+        continue;
+      }
+      nativeStrokes++;
+      for(const path of displayPaths(ink)) {
+        const xy=path.points.map(([x,y])=>[x/scale-width/38.4,y/scale+top]);
+        points.push(...xy[0]);
+        for(let i=1;i<xy.length;i++) {
+          const a=xy[i-1], b=xy[i];
+          points.push(...a.map((v,k)=>(v*2+b[k])/3),...a.map((v,k)=>(v+b[k]*2)/3),...b);
+        }
+        lengths.push(1+3*(xy.length-1));
+        widths.push(path.width/scale);
+        const alpha=Math.round(ink.opacity*255);
+        colors.push(...ink.color.slice(1).match(/../g).map(hex=>parseInt(hex,16)),alpha);
+        styles.push(alpha===255?3:4);
+        xy.forEach((_,i)=>pressures.push(ink.widthFactors?.[i]??1));
+      }
+    }
+    top+=page.size[1]/scale;
+  }
+  const folder=(model.name.replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').trim().replace(/[. ]+$/,'') || 'Notebook');
+  const root=folder+'/';
+  const pdfName=uuid()+'.pdf';
+  const session=keyedArchive((add,type)=>{
+    const mainText={};
+    const rich=add(mainText);
+    const hashClass=add({$classname:'InkedSpatialHash'});
+    const list=items=>add({$class:type('NSArray'),'NS.objects':items});
+    const array=type('NSMutableArray','NSArray'), dictionary=type('NSMutableDictionary','NSDictionary');
+    const group=items=>add({$class:array,'NS.objects':items});
+    const dict=fields=>add({$class:dictionary,'NS.keys':Object.keys(fields).map(add),'NS.objects':Object.values(fields)});
+    const encode=text=>new TextEncoder().encode(text);
+    const mutable=text=>add({$class:type('NSMutableString','NSString'),'NS.bytes':encode(text)});
+    const layoutState=()=>add({$class:type('NBReflowStateLocked','NBReflowState'),pageWidthInDocumentCoordsKey:new PlistReal(width),nativeLayoutDeviceStringKey:add('信纸')});
+    const real=n=>new PlistReal(n);
+    const colorClass=add({$classname:'UIColor',$classes:['UIColor','NSColor','NSObject'],$classhints:['NSColor']});
+    function nativeColor(rgb,alpha) {
+      const [UIRed,UIGreen,UIBlue]=rgb.map(real);
+      return add({$class:colorClass,UIColorComponentCount:4,UIRed,UIGreen,UIBlue,UIAlpha:real(alpha),
+        NSColorSpace:2,NSRGB:encode((alpha===1?rgb:[...rgb,alpha]).join(' '))});
+    }
+    function textBlock(item,scale) {
+      const {text}=item;
+      const offsets=[0];
+      for(const ch of text) offsets.push(offsets.at(-1)+ch.length);
+      const ranges=[];
+      let cursor=0;
+      function span(end,style) {
+        if(end<=cursor) return;
+        const rgb=(style.color??'#000000').slice(1).match(/../g).map(n=>parseInt(n,16)/255);
+        const UIAlpha=style.opacity??1;
+        const color=nativeColor(rgb,UIAlpha);
+        const font=dict({NSFontNameAttribute:add(style.fontKey||'HelveticaNeue'),NSFontSizeAttribute:add((style.fontSize??16)/scale)});
+        const attributes=dict({NSUnderline:add(+!!style.underline),NSStrikethrough:add(+!!style.strikethrough),
+          NSStrokeWidth:add(style.bold?-3:0),NSObliqueness:add(style.italic?0.2:0)});
+        ranges.push({subRangeRangeKey:add('{'+offsets[cursor]+', '+(offsets[end]-offsets[cursor])+'}'),
+          subRangeFontKey:font,subRangeColorKey:color,subRangeColorCrossPlatformKey:add([...rgb,UIAlpha].join(',')),subRangeOtherAttributesKey:attributes});
+        cursor=end;
+      }
+      for(const run of item.runs??[]) {
+        if(!Number.isInteger(run.start)||!Number.isInteger(run.end)||run.start<cursor||run.end>=offsets.length||run.end<=run.start) continue;
+        span(run.start,item);
+        span(run.end,{...item,...run});
+      }
+      span(offsets.length-1,item);
+      const attributed=stringKey=>dict({stringKey,subRangesKey:group(ranges.map(dict))});
+      const {subRangeRangeKey,...last}=ranges.at(-1);
+      const backing=add({$class:type('NBAttributedString'),NBAttributedBackingStringCodingKey:attributed(mutable(text)),
+        NBAttributedLayoutStringCodingKey:attributed(mutable(text)),NBAttributedStringAttributesBeyondCodingKey:dict(last)});
+      const zero=add(0);
+      const hash=add({$class:hashClass,numpoints:zero,numcurves:zero,numfractionalwidths:zero,
+        groupsArrays:group([]),curvespoints:empty,curvesnumpoints:empty,curvescolors:empty,curveswidth:empty,
+        curvesforces:empty,curvesaltitudeangles:empty,curvesazimuthunitvector:empty,curvesstyles:empty,curvesfractionalwidths:empty,options:empty,curveUUIDs:empty,bezierPathsDataDictionary:dict({})});
+      const textStore=add({$class:type('FormattedString'),formatVersion:5,attributedString:attributed(add(text)),NBAttributedBackingString:backing,
+        'Handwriting Overlay':add({$class:type('HandwritingObject'),SpatialHash:hash}),reflowState:layoutState(),didBecomeReflowable:false,
+        formattedStringTextAlignmentKey:({center:1,right:2,justify:3})[item.align]??0,mediaObjects:group([]),pdfFiles:group([]),pageLayoutArray:group([]),
+        recordingTimestampString:dict({stringKey:mutable(text),subRangesKey:group([dict({subRangeRangeKey:add('{0, '+text.length+'}'),subRangeOtherAttributesKey:dict({})})])})});
+      const paper=add({$class:type('GLModel.PaperAttributes'),paperIdentifier:add('Legacy:0'),lineStyle2:add('No Lines'),
+        paperOrientation:add('portrait'),paperSize:add('letter'),paperSizingBehavior:add('deviceBasedWidth'),alignsTextToLines:false,drawRotatedForOrientation:true});
+      return {$class:type('TextBlockMediaObject','CanvasMediaObject','GenericMediaObject'),textStore,captionFontName:add(item.fontKey||'HelveticaNeue'),
+        captionFontSize:(item.fontSize??16)/scale,captionFontColor:ranges[0].subRangeColorKey,captionFontColorCrossPlatform:ranges[0].subRangeColorCrossPlatformKey,
+        captionIsUnderlined:!!item.underline,kCanvasMediaObjectPaperAttributes:paper,paperIndex:-1,lineStyle:0,textWrapMode:1,cornerMode:0};
+    }
+    const media=list(objects.map(({ink,pixels,scale,top},index)=>{
+      const [x,y,right,bottom]=ink.rect;
+      const angle=(ink.rotation??0)*Math.PI/180;
+      const pad=ink.kind==='text'?5:0;
+      const u=x/scale-width/38.4-pad*(Math.cos(angle)-Math.sin(angle));
+      // An image exactly on a PDF page boundary can be reset to a 200×200 box on page one.
+      const localY=y/scale-pad*(Math.cos(angle)+Math.sin(angle));
+      const v=top+(top>0 && ink.kind==='image' ? Math.max(4,localY) : localY);
+      const origin=add('{'+u+', '+v+'}');
+      const common={documentOrigin:origin,documentContentOrigin:origin,
+        unscaledContentSize:add('{'+((right-x)/scale)+', '+((bottom-y)/scale)+'}'),rotationDegrees:real(angle),
+        zIndex:index,UUID:add({$class:type('NSUUID'),'NS.uuidbytes':crypto.getRandomValues(new Uint8Array(16))}),
+        assetsIdKey:mutable(uuid()),handwritingZIndecesKey:group([]),minDimension:real(8),maxDimension:real(1024),locked:false,indexable:false,textWrapMode:0};
+      if(ink.kind==='text') return add({...common,...textBlock(ink,scale)});
+      const jpg=ink.bytes[0]===255;
+      const path='Images/Image '+(index+1)+(jpg?'.jpg':'.png');
+      pictures.push({ink,path});
+      const snapshot=add({$class:type('GLSnapshot'),relativePath:add(path),saveAsJPEG:jpg,imageIsMissing:false});
+      const black=nativeColor([0,0,0],1), blackString=add('0,0,0,1');
+      const image=add({strokeColor:black,strokeColorCrossPlatform:blackString,
+        fillColor:nativeColor([0,0,0],0),fillColorCrossPlatform:add('0,0,0,0'),$class:type('ImageObject','DrawObject'),kImageObjectSnapshotKey:snapshot,rect:add('{{0, 0}, {0, 0}}'),strokeWidth:real(1),strokeAlpha:real(1),fillAlpha:real(1)});
+      const figure=add({$class:type('Figure'),$0:new UID(0),FigureObjectTypeKey:1,FigureCanvasSizeKey:add('{0, 0}'),
+        FigureCropRectKey:add('{{0, 0}, {'+pixels.join(', ')+'}}'),FigureBackgroundObjectKey:image,kFigurePrimitiveObjectsArrayKey:group([])});
+      return add({...common,$class:type('ImageMediaObject','GenericMediaObject'),figure,cornerMode:1,
+        captionFontName:add('HelveticaNeue'),captionFontSize:real(18),isCaptionEnabled:false,
+        captionFontColor:black,captionFontColorCrossPlatform:blackString,captionIsUnderlined:false,
+        captionFieldText:new UID(0),isFlippedHorizontal:false,isFlippedVertical:false});
+    }));
+    const file=add(pdfName), original=add(true);
+    const pdfFile=add({$class:type('PDFFile'),pdfFileName:file,contentBoxVersion:add(1),version:add(2),highlights:list([]),type:add(0)});
+    const pages=model.pageOrder.map((n,i)=>{
+      const number=add(i+1);
+      return {kPageLayoutDocumentPageNumberKey:number,kPageLayoutPDFPageNumberKey:number,
+        kPageLayoutPageIsBookmarkedKey:add(!!model.pages[n-1].bookmarked),kPageLayoutPDFIsOriginalPageKey:original,kPageLayoutPDFFileNameKey:file};
+    });
+    const layout=group(pages.map(page=>dict({...page,kPageLayoutPDFFileKey:pdfFile})));
+    // The sensor arrays are indexed by fractional width sample, not by curve point.
+    const ids=new Uint8Array(lengths.length*16);
+    for(let i=0;i<ids.length;i+=65536) crypto.getRandomValues(ids.subarray(i,i+65536));
+    for(let i=0;i<ids.length;i+=16){ids[i+6]=(ids[i+6]&15)|64;ids[i+8]=(ids[i+8]&63)|128;}
+    const ink=add({$class:hashClass,groupsArrays:group([]),bezierPathsDataDictionary:dict({}),
+      curvespoints:words(points,true),curvesnumpoints:words(lengths),curvescolors:Uint8Array.from(colors),
+      curveswidth:words(widths,true),curvesstyles:Uint8Array.from(styles),curveUUIDs:ids,
+      curvesforces:words(new Float32Array(pressures.length).fill(1),true),
+      curvesaltitudeangles:words(new Float32Array(pressures.length).fill(Math.PI/2),true),
+      curvesazimuthunitvector:words(new Float32Array(pressures.length*2).fill(1),true),
+      curvesfractionalwidths:words(pressures,true),numcurves:add(lengths.length),numpoints:add(points.length/2),
+      numfractionalwidths:add(pressures.length),options:new Uint8Array(lengths.length*8)});
+    const blank=()=>dict({stringKey:mutable(''),subRangesKey:group([])});
+    const backing=add({$class:type('NBAttributedString'),NBAttributedBackingStringCodingKey:blank(),
+      NBAttributedLayoutStringCodingKey:blank()});
+    Object.assign(mainText,{$class:type('FormattedString'),formatVersion:5,pageLayoutArray:layout,
+      'Handwriting Overlay':add({$class:type('HandwritingObject'),SpatialHash:ink}),mediaObjects:media,pdfFiles:list([pdfFile]),
+      reflowState:layoutState(),didBecomeReflowable:true,formattedStringTextAlignmentKey:0,
+      attributedString:dict({stringKey:add(''),subRangesKey:group([])}),NBAttributedBackingString:backing,recordingTimestampString:blank()});
+    const playback=add({$class:type('NBCPEventManager'),
+      NBCPTimeManagerSOAEventUUIDsKey:empty,NBCPTimeManagerSOATimestampsKey:empty,NBCPTimeManagerSOANumEventsKey:0,
+      NBCPTimeManagerSOARecordingIDsKey:empty,NBCPTimeManagerSOADurationsKey:empty});
+    const paper=add({$class:type('GLModel.PaperAttributes'),paperIdentifier:add('Legacy:13'),lineStyle2:add('No Lines'),
+      paperOrientation:add('portrait'),paperSize:add('letter'),paperSizingBehavior:add('staticWidth'),alignsTextToLines:false,drawRotatedForOrientation:true});
+    const paperModel=add({$class:add({$classname:'Notability.NoteDocumentPaperLayoutModel',$classes:['NoteDocumentPaperLayoutModel','NSObject']}),
+      documentPaperAttributes:paper,pageLayoutArray:group(pages.map(dict))});
+    return {$class:type('NoteTakingSession'),sessionFormatVersion:9,NBNoteTakingSessionBundleVersionNumberKey:add('16.16.1'),NBNoteTakingSessionHandwritingLanguageKey:add('zh_CN'),NBNoteTakingSessionLastUsedFontKey:new UID(0),subject:add('unsortedNotesKey'),packagePath:add(folder),name:add(model.name),
+      richText:rich,contentPlaybackEventManager:playback,creationDate:add({$class:type('NSDate'),'NS.time':Date.now()/1000-978307200}),
+      tags:add(''),isReadOnly:false,NBPaperMajorVersionNumber:3,NBPaperMinorVersionNumber:0,NBNoteTakingSessionMinorVersionNumberKey:0,
+      NBNoteTakingSessionDocumentPaperLayoutModelKey:paperModel,NBNoteTakingSessionIsHighlighterBehindTextKey:true,
+      NBNoteTakingSessionAllowHighlighterConversionKey:false};
+  },'$0');
+  const metadata=keyedArchive((add,type)=>{
+    const title=add(model.name), date=add({$class:type('NSDate'),'NS.time':Date.now()/1000-978307200});
+    const list=add({$class:type('NSArray'),'NS.objects':[]});
+    const dates=add({$class:type('NSMutableDictionary','NSDictionary'),'NS.keys':[1,2,16,8,4].map(add),'NS.objects':Array(5).fill(date)});
+    return {$class:type('SessionInfo'),noteTags:add(''),associatedProductsKey:list,galleryPublishHistoryKey:list,noteLastChangeDatePerTypeKey:dates,noteName:title,noteSubject:add('unsortedNotesKey'),notePackagePath:add(folder),uuidKey:add(uuid()),noteHasRecordingKey:recordings.length>0,noteCreationDateKey:date,noteModifiedDateKey:date};
+  },'root');
+  const files=[[root+'PDFs/',empty],[root+'Images/',empty],[root+'metadata.plist',metadata],[root+'Session.plist',session],[root+'PDFs/'+pdfName,await makePdf(base)]];
+  for(const {ink,path} of pictures) files.push([root+path,ink.bytes]);
+  files.push([root+'Recordings/',empty]);
+  files.push([root+'Recordings/library.plist',new TextEncoder().encode(await recordingLibrary(recordings))]);
+  for (const recording of recordings) files.push([root+'Recordings/'+recording.filepath,recording.bytes]);
+  files.push([root+'Assets/',empty],[root,empty]);
+  const warnings = recordings.length ? [recordings.length+' 段原始录音写入归档，未迁移笔迹同步和转写'] : [];
+  if(nativeText) warnings.push('原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框');
+  warnings.push('Notability 实验导出。长按新建，选择批量导入并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件');
+  return {bytes:zipStore(files,{unix:true}), nativeImages:pictures.length, nativeText, nativeStrokes, nativeCurves:lengths.length, nativeRecordings:recordings.length, warnings};
+}
+
