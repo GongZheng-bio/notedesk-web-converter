@@ -7,7 +7,7 @@ const phrases = new Map(Object.entries({
   '转换失败 · 查看说明':'Conversion failed · Open help for details', '正在打包…':'Creating ZIP…',
   '本地转换模块无法启动':'Could not start the local converter.', '无法读取转换结果':'Could not read the result.',
   '处理失败':'Processing failed.', '暂不支持此转换方向':'Unsupported conversion.',
-  '文件大小须大于 0 且不超过 100 MB':'Choose a non-empty file up to 100 MB.',
+  '文件为空，请选择有内容的文件':'Choose a non-empty file.',
   '文件缺少 PDF 文件头':'Missing PDF header.', '当前版本仅支持无密码 PDF':'Remove the PDF password first.',
   '当前版本仅支持无密码 ZIP':'Password-protected archives are unsupported.',
   'PDF 损坏或无法读取':'The PDF is damaged or unreadable.', 'PDF 页数须在 1 到 3000 之间':'PDFs must have 1–3,000 pages.',

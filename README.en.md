@@ -8,7 +8,7 @@ Convert Goodnotes to Notability, move a Notability notebook to Goodnotes, or exp
 
 ## Supported formats
 
-You can convert any of these formats to any of the other three. Each file can be up to 100 MB.
+You can convert any of these formats to any of the other three. For large files, convert one at a time on a computer and download each result promptly. File capacity depends on available memory and content. Unpacking notebooks and creating ZIP archives are still subject to a 256 MB limit.
 
 | Format | File extension |
 | --- | --- |

@@ -19,7 +19,7 @@ export function targets(kind) { return Object.keys(formats).filter(target => tar
 export async function convert(file, target, options) {
   const source = sourceKind(file.name);
   if (!source || !targets(source).includes(target)) throw Error('暂不支持此转换方向');
-  if (!file.size || file.size > 100*1024**2) throw Error('文件大小须大于 0 且不超过 100 MB');
+  if (!file.size) throw Error('文件为空，请选择有内容的文件');
   const name = file.name.slice(0, -(source.length + 1));
   let model;
   if (source === 'pdf') {

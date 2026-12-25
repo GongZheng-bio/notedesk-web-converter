@@ -264,3 +264,12 @@ test('Notability PDF references, page bookmarks and ink channels match the nativ
   assert.equal(ink.curvesazimuthunitvector.length,16);
   assert.equal((await importNotability(files,'结构')).pages[1].bookmarked,true);
 });
+
+test('empty files are rejected and large inputs reach the format reader', async () => {
+  await assert.rejects(convert(new File([], 'empty.pdf'), 'note'), /文件为空/);
+  for (const kind of Object.keys(formats)) {
+    const reached = new Error('reader reached');
+    const file = {name:'large.' + kind, size:101 * 1024 ** 2, arrayBuffer:async () => { throw reached; }};
+    await assert.rejects(convert(file, targets(kind)[0]), error => error === reached);
+  }
+});
