@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
 const appearanceFiles = $('appearance-files');
 const noteAudio = $('note-audio');
+const editablePdf=$('editable-pdf');
 const noteText = $('note-text');
 const vectorShapes = $('vector-shapes');
 const compressPhotos = $('compress-photos');
@@ -50,7 +51,8 @@ function updateActions() {
   $('download-all').disabled = batchBusy;
   input.disabled = batchBusy;
   $('audio-option').hidden=!queue.some(row=>row.target==='note' && row.kind==='freenotes');
-  noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
+  $('pdf-option').hidden=!queue.some(row=>row.kind==='pdf');
+  editablePdf.disabled=noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
   $('note-option').hidden=!queue.some(row=>row.target==='note' && row.kind!=='pdf');
   $('vector-option').hidden = !queue.some(row=>row.kind==='goodnotes' && row.target==='freenotes');
   $('photo-option').hidden = !queue.some(row => row.target === 'goodnotes');
@@ -146,9 +148,9 @@ function stop() {
 }
 input.addEventListener('change', () => { append(input.files); input.value = ''; });
 $('clear-appearance').addEventListener('click', () => { appearanceFiles.value=''; appearanceFiles.dispatchEvent(new Event('change')); });
-for (const option of [compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio]) option.addEventListener('change', () => {
+for (const option of [editablePdf,compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio]) option.addEventListener('change', () => {
   for (const row of completed()) {
-    if (option===noteAudio ? row.kind!=='freenotes' || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
+    if (option===editablePdf ? row.kind!=='pdf' : option===noteAudio ? row.kind!=='freenotes' || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
     release(row);
     updateRow(row, formats[row.kind] + ' · 待转换');
   }
@@ -169,7 +171,7 @@ $('convert').addEventListener('click', async () => {
     showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
     updateRow(row, '转换中…');
     try {
-      const result = await workerTask({file:row.file, target:row.target, options:{editableText:noteText.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      const result = await workerTask({file:row.file, target:row.target, options:{editablePdf:editablePdf.checked,editableText:noteText.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
       if (run !== generation) return;
       const name = outputName(row.file.name, row.target, used);
       const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});

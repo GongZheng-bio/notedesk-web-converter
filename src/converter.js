@@ -1,3 +1,4 @@
+import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
 import {makePdf, readPdf, pageSize} from './pdf.js';
 import {sheet, documentModel} from './model.js';
@@ -25,16 +26,17 @@ export async function convert(file, target, options) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const pdf = await readPdf(bytes);
     model = documentModel(name, pdf.getPages().map((page, index) => sheet(pageSize(page), {pdf,index})), bytes);
+    if(options?.editablePdf) await liftPdfObjects(model,pdf);
   } else {
     model = await adapters[source][0](await unzip(file), name);
   }
-  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'goodnotes' || (target === 'freenotes' && source === 'goodnotes') ? options : target==='note' ? {editableText:options?.editableText===true,includeRecordings:source==='freenotes' && options?.includeRecordings===true} : undefined);
+  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'goodnotes' || (target === 'freenotes' && source === 'goodnotes') ? options : target==='note' ? {editableText:source==='pdf'?!!options?.editablePdf:options?.editableText===true,includeRecordings:source==='freenotes' && options?.includeRecordings===true} : undefined);
   const ink = model.pages.reduce((sum, page) => sum + page.annotations.filter(item=>item.kind==='stroke').length, 0);
   const editableInk = ink - (output.imageTapes ?? 0);
   const native = output.nativeStrokes ?? ink;
   const summary = target === 'pdf'
     ? (ink ? '笔迹已绘制到 PDF 页面' : '已生成 PDF 页面')
-    : (ink ? native + ' 条写入原生笔迹层' + (editableInk > native ? '，' + (editableInk - native) + ' 条合入 PDF 底图' : '')
+    : (source==='pdf' && (output.nativeText||output.nativeImages) && !ink ? 'PDF 分层导入' : ink ? native + ' 条写入原生笔迹层' + (editableInk > native ? '，' + (editableInk - native) + ' 条合入 PDF 底图' : '')
       : output.customGrid ? '页面使用独立方格纸模板' : '页面以 PDF 底图导入');
   const textCount = model.pages.reduce((sum, page) => sum + page.annotations.filter(item => item.kind === 'text').length, 0);
   const editableText = textCount - (output.imageGlyphs ?? 0);

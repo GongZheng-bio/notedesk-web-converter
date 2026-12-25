@@ -45,6 +45,10 @@
       </label>
       <section id="queue" hidden aria-label="转换队列">
         <ul id="items" class="items"></ul>
+        <label id="pdf-option" class="photo-option" hidden>
+          <input type="checkbox" id="editable-pdf">
+          <span>提取 PDF 可编辑对象（实验）<small>尝试提取标准西文字体的短文本、简单实线和 RGB 图片。复杂页面保留底图，字体、位置和遮挡顺序可能变化。请保留原件。</small></span>
+        </label>
         <label id="note-option" class="photo-option" hidden>
           <input type="checkbox" id="note-text">
           <span>写入 Notability 原生文本框（实验）<small>实测可能出现白底、换行和文字截断。优先还原版面时请保持关闭。带底色或跨越页边界的文字仍绘入底图。关闭时全部文字绘入底图。</small></span>

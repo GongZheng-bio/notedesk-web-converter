@@ -5,7 +5,7 @@ const table = Uint32Array.from({length:256}, (_, n) => {
   for (let i=0; i<8; i++) n = (n >>> 1) ^ (n & 1 ? 0xedb88320 : 0);
   return n;
 });
-const crc32 = (data, previous = 0) => {
+export const crc32 = (data, previous = 0) => {
   let n = previous ^ 0xffffffff;
   for (let i=0;i<data.length;i++) n = (n >>> 8) ^ table[(n ^ data[i]) & 255];
   return (n ^ 0xffffffff) >>> 0;
