@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rich text Canvas and PDF regression</title>
+<pre>Running</pre>
+<script type="module">
+try {
+  const {drawRichText}=await import('../src/text-render.js');
+  const {makePdf}=await import('../src/pdf.js');
+  const {documentModel,sheet}=await import('../src/model.js');
+  const {PDFDocument,PDFName,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
+  const item={kind:'text',text:'AB',fontSize:40,fontKey:'Arial',color:'#0000ff',opacity:.25,rect:[20,20,220,100],runs:[{start:1,end:2,color:'#ff0000',bold:true,opacity:.8}]};
+  const canvas=new OffscreenCanvas(200,80),ctx=canvas.getContext('2d');drawRichText(ctx,item,200,80);
+  const pixels=ctx.getImageData(0,0,200,80).data;let red=0,blue=0,redAlpha=0,blueAlpha=0;
+  for(let i=0;i<pixels.length;i+=4){if(pixels[i]>200&&pixels[i+2]<20&&pixels[i+3]){red++;redAlpha=Math.max(redAlpha,pixels[i+3]);}if(pixels[i+2]>200&&pixels[i]<20&&pixels[i+3]){blue++;blueAlpha=Math.max(blueAlpha,pixels[i+3]);}}
+  const bytes=await makePdf(documentModel('Synthetic',[sheet([300,200],null,[item])]));
+  const pdf=await PDFDocument.load(bytes),p=pdf.getPages()[0],states=p.node.Resources().lookup(PDFName.of('ExtGState'));
+  const alphas=states.entries().map(([,value])=>pdf.context.lookup(value).lookup(PDFName.of('ca')).asNumber());
+  const images=p.node.Resources().lookup(PDFName.of('XObject')).entries().map(([,ref])=>pdf.context.lookup(ref));
+  const mask=pdf.context.lookup(images[0].dict.get(PDFName.of('SMask')));
+  const alphaBytes=decodePDFRawStream(mask).decode();
+  const result={red,blue,redAlpha,blueAlpha,alphas,pdfMaskMax:Math.max(...alphaBytes),bytes:bytes.length};
+  if(!(red>50 && blue>50 && Math.abs(redAlpha-204)<=1 && Math.abs(blueAlpha-64)<=1 &&
+    alphas.length===1 && alphas[0]===1 && result.pdfMaskMax===204)) throw Error(JSON.stringify(result));
+  document.querySelector('pre').textContent='PASS '+JSON.stringify(result);
+} catch(error) {document.querySelector('pre').textContent='FAIL '+error.stack;throw error;}
+</script>

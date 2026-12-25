@@ -85,7 +85,7 @@ export async function applyAppearance(pages, files, warnings) {
           const canvas=new OffscreenCanvas(w,h), ctx=canvas.getContext('2d');
           if (!(font ? drawGlyph(ctx,item,font.family,w,h) : drawTape(ctx,item,tile,rect,w,h))) throw Error();
           const bytes=new Uint8Array(await (await canvas.convertToBlob({type:'image/png'})).arrayBuffer());
-          annotations.push({kind:'image',rect,bytes});
+          annotations.push({kind:'image',rect,bytes,...(item.rotation ? {rotation:item.rotation} : {})});
           if (font) glyphs++; else tapes++;
         } catch { annotations.push(item); }
       }

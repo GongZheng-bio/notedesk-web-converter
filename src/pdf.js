@@ -1,4 +1,5 @@
 import {displayPaths} from './model.js';
+import {drawRichText} from './text-render.js';
 import {PDFDocument, PDFName, PDFDict, PDFOperator, rgb, LineCapStyle, degrees, StandardFonts, drawImage, BlendMode} from './vendor/pdf-lib.mjs';
 
 // Keep dense vector geometry in a single payload instead of allocating PDF
@@ -237,42 +238,46 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
             ctx.textBaseline='alphabetic';
             ctx.fillStyle=color;
             const paragraphs=ink.text.replaceAll('\r','').split('\n');
-            function wrap(fontSize) {
-              const face=String(ink.fontKey??'').replace(/[^\p{L}\p{N} _-]/gu,'');
-              ctx.font=(ink.italic?'italic ':'')+(ink.bold?'bold ':'')+fontSize+'px '+(face?'"'+face+'", ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
-              const lines=[];
-              for (const paragraph of paragraphs) {
-                let line='';
-                for (const ch of paragraph) {
-                  if (line && ctx.measureText(line+ch).width>textWidth) {
-                    lines.push(line.trimEnd());
-                    line='';
+            if(ink.runs?.length) {
+              drawRichText(ctx,ink,textWidth,textHeight);
+            } else {
+              function wrap(fontSize) {
+                const face=String(ink.fontKey??'').replace(/[^\p{L}\p{N} _-]/gu,'');
+                ctx.font=(ink.italic?'italic ':'')+(ink.bold?'bold ':'')+fontSize+'px '+(face?'"'+face+'", ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
+                const lines=[];
+                for (const paragraph of paragraphs) {
+                  let line='';
+                  for (const ch of paragraph) {
+                    if (line && ctx.measureText(line+ch).width>textWidth) {
+                      lines.push(line.trimEnd());
+                      line='';
+                    }
+                    line+=ch;
                   }
-                  line+=ch;
+                  lines.push(line.trimEnd());
                 }
-                lines.push(line.trimEnd());
+                return lines;
               }
-              return lines;
+              let fontSize=Math.min(size,textHeight), lines=wrap(fontSize);
+              for (let attempt=0; attempt<20 && lines.length*fontSize*1.18>textHeight; attempt++) {
+                fontSize*=0.88;
+                lines=wrap(fontSize);
+              }
+              const stride=Math.min(fontSize*1.18,textHeight/lines.length);
+              ctx.textAlign=['center','right'].includes(ink.align)?ink.align:'left';
+              const anchor=ctx.textAlign==='center'?textWidth/2:ctx.textAlign==='right'?textWidth:0;
+              lines.forEach((line,i)=>{
+                const baseline=stride*i+Math.min(fontSize,stride)*0.82;
+                ctx.fillText(line,anchor,baseline,textWidth);
+                const length=Math.min(textWidth,ctx.measureText(line).width);
+                const start=anchor*(1-length/textWidth);
+                if(ink.underline) ctx.fillRect(start,baseline+fontSize*0.07,length,fontSize*0.055);
+                if(ink.strikethrough) ctx.fillRect(start,baseline-fontSize*0.3,length,fontSize*0.055);
+              });
             }
-            let fontSize=Math.min(size,textHeight), lines=wrap(fontSize);
-            for (let attempt=0; attempt<20 && lines.length*fontSize*1.18>textHeight; attempt++) {
-              fontSize*=0.88;
-              lines=wrap(fontSize);
-            }
-            const stride=Math.min(fontSize*1.18,textHeight/lines.length);
-            ctx.textAlign=['center','right'].includes(ink.align)?ink.align:'left';
-            const anchor=ctx.textAlign==='center'?textWidth/2:ctx.textAlign==='right'?textWidth:0;
-            lines.forEach((line,i)=>{
-              const baseline=stride*i+Math.min(fontSize,stride)*0.82;
-              ctx.fillText(line,anchor,baseline,textWidth);
-              const length=Math.min(textWidth,ctx.measureText(line).width);
-              const start=anchor*(1-length/textWidth);
-              if(ink.underline) ctx.fillRect(start,baseline+fontSize*0.07,length,fontSize*0.055);
-              if(ink.strikethrough) ctx.fillRect(start,baseline-fontSize*0.3,length,fontSize*0.055);
-            });
             const image=await pdf.embedPng(await (await canvas.convertToBlob()).arrayBuffer());
             await image.embed();
-            output.drawImage(image,{...position([left,bottom]),width:textWidth*dx,height:textHeight*dy,rotate,opacity:ink.opacity??1});
+            output.drawImage(image,{...position([left,bottom]),width:textWidth*dx,height:textHeight*dy,rotate,opacity:ink.runs?.length ? 1 : ink.opacity??1});
           } else {
             const font=await pdf.embedFont(StandardFonts.Helvetica);
             try { font.encodeText(ink.text.replace(/[\n\r]/g,'')); }
