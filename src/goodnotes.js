@@ -1,7 +1,7 @@
 import {applyAppearance} from './appearance.js';
 import {nativePaths} from './freenotes.js';
 import {frame, readRtf, writeRtf} from './objects.js';
-import {concat as join, zipStore} from './archive.js';
+import {concat as join, zipCompact} from './archive.js';
 import {empty, field as f, floats, real, packet, records, uuid, Wire} from './wire.js';
 import {displayPaths, documentModel, sheet, stroke, hexColor, partitionNative} from './model.js';
 import {makePdf, readPdf} from './pdf.js';
@@ -426,7 +426,12 @@ export async function importGoodNotes(files, name) {
         const style=key===11 ? {kind:'text',text:value.text(9),fontSize:Math.min(20,Math.max(1,h/1.25))} : readRtf(value.data(key===8?6:3));
         const background = key === 8 ? value.sub(7) : new Wire();
         const opacity = background.num(4);
-        annotations.push({...style,rect,...(opacity > 0 ? {backgroundColor:goodColor(background),backgroundOpacity:opacity} : {})});
+        const matrix = key === 8 ? value.sub(4) : new Wire();
+        const rotation = Math.atan2(matrix.num(2),matrix.num(1,1))*180/Math.PI;
+        const sourceBox = value.sub(3), origin = sourceBox.sub(1), dimensions = sourceBox.sub(2);
+        const textRect = rotation && dimensions.num(1)>0 && dimensions.num(2)>0
+          ? frame(origin.num(1)+dx,origin.num(2)+dy,dimensions.num(1),dimensions.num(2)) : rect;
+        annotations.push({...style,rect:textRect,...(rotation ? {rotation} : {}),...(opacity > 0 ? {backgroundColor:goodColor(background),backgroundOpacity:opacity} : {})});
       } else throw Error('此 Goodnotes 笔记含有未知的对象类型 '+key);
     }
     for (const id of live.keys()) add(id);
@@ -446,8 +451,8 @@ function goodNotesStrokePaths(ink) {
   return displayPaths(ink).flatMap(nativePaths);
 }
 
-function encodeInk(ink, author, i) {
-  const id=uuid(), version=join([f(1,2),f(2,i+1)]);
+function encodeInk(ink, author, i, id) {
+  const version=join([f(1,2),f(2,i+1)]);
   const p=ink.points.map(([x,y],n)=>[x,y,ink.width*(ink.widthFactors?.[n]??1)]);
   const fixed = p.every(point=>point[2]===p[0][2]);
   const samples = fixed ? p.map(([x,y])=>[x,y]) : p;
@@ -483,17 +488,23 @@ function encodeInk(ink, author, i) {
   return join([packet(head),packet(f(7,obj))]);
 }
 
-function encodeText(item, author, index) {
-  const id=uuid(), version=join([f(1,2),f(2,index+1)]);
+function encodeText(item, author, index, id) {
+  const version=join([f(1,2),f(2,index+1)]);
   const head=join([f(1,id),f(2,version),f(8,author),f(9,index+10),f(16,24)]);
   const [x,y,right,bottom]=item.rect;
   const box=join([f(1,floats(x,y)),f(2,floats(right-x,bottom-y))]);
+  const angle=(item.rotation??0)*Math.PI/180, cos=Math.cos(angle), sin=Math.sin(angle);
+  const cx=(x+right)/2, cy=(y+bottom)/2;
+  const w=Math.abs(cos)*(right-x)+Math.abs(sin)*(bottom-y);
+  const h=Math.abs(sin)*(right-x)+Math.abs(cos)*(bottom-y);
+  const bounds=angle ? join([f(1,floats(cx-w/2,cy-h/2)),f(2,floats(w,h))]) : box;
+  const matrix=floats(cos,sin,-sin,cos,cx-cos*cx+sin*cy,cy-sin*cx-cos*cy);
   const rtf = writeRtf(item);
   const stamp=f(1,join([f(1,index+9),f(2,index+1)]));
   const background = item.backgroundColor
     ? [...item.backgroundColor.slice(1).match(/../g).map(value=>parseInt(value,16)/255),item.backgroundOpacity??1]
     : [1,1,1,0];
-  const text=join([f(1,id),f(2,box),f(3,box),f(4,floats(1,0,0,1,0,0)),f(5,stamp),f(6,rtf),f(7,floats(...background)),f(15,version),f(21,empty),f(27,24)]);
+  const text=join([f(1,id),f(2,bounds),f(3,box),f(4,matrix),f(5,stamp),f(6,rtf),f(7,floats(...background)),f(15,version),f(21,empty),f(27,24)]);
   return join([packet(head),packet(f(8,text))]);
 }
 
@@ -588,9 +599,13 @@ export async function exportGoodNotes(model, {compressPhotos = false, appearance
   const event=(id,key,obj)=>events.push(packet(join([f(1,id),f(key,obj)])));
   const index=(id,path)=>packet(join([f(1,id),f(2,path)]));
   let nativeImages = 0, compressedPhotos = 0, retainedPhotos = 0;
+  // Share a random document-local prefix so repeated IDs compress well.
+  const objectPrefix=uuid().slice(0,-8);
+  let sequence=0;
+  const nextId=()=>objectPrefix+(++sequence).toString(16).toUpperCase().padStart(8,'0');
   function encodeObject(item, indexOnPage, bytes) {
-    if (item.kind === 'text') return encodeText(item,author,indexOnPage);
-    if (item.kind === 'stroke') return encodeInk(item,author,indexOnPage);
+    if (item.kind === 'text') return encodeText(item,author,indexOnPage,nextId());
+    if (item.kind === 'stroke') return encodeInk(item,author,indexOnPage,nextId());
     const id = uuid();
     files.push(['attachments/'+id,bytes]);
     assets.push(index(id,'attachments/'+id));
@@ -627,7 +642,7 @@ export async function exportGoodNotes(model, {compressPhotos = false, appearance
   });
   const {native,background}=partitionNative(prepared,item=>{
     if (item.kind==='image') return item.bytes?.length>0;
-    if (item.kind==='text') return item.text.length>0 && Number.isFinite(item.fontSize) && !item.rotation && (item.opacity??1)===1 &&
+    if (item.kind==='text') return item.text.length>0 && Number.isFinite(item.fontSize) && (item.opacity??1)===1 &&
       !item.runs?.some(run => run.opacity !== undefined && run.opacity !== 1);
     return item.kind==='stroke'&&['solid','dashed','dotted'].includes(item.line);
   });
@@ -667,5 +682,5 @@ export async function exportGoodNotes(model, {compressPhotos = false, appearance
   if (convertedShapes) warnings.push(convertedShapes+' 个图形已转换为笔迹路径');
   if (nativeText) warnings.push('原字体需在目标设备可用，否则 Goodnotes 可能替换字体');
   if (substitutedGlyphs) warnings.push(substitutedGlyphs+' 个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑');
-  return {bytes:zipStore([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeStrokes,nativeText,nativeImages,flattenedShapes,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes};
+  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeStrokes,nativeText,nativeImages,flattenedShapes,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes};
 }

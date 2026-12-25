@@ -164,24 +164,37 @@ function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01) {
   const tool = ink.blend ? 4 : ink.brush === 'pencil' ? 3 : ink.brush === 'fine-pen' ? 5 : ink.opacity<0.99 ? 2 : 1;
   const style = join([f(1,tool),f(2,rgba)]);
   const variable = Array.isArray(ink.widthFactors);
-  const peak = variable ? Math.max(...ink.widthFactors, 0) : 1;
+  const peak = variable ? ink.widthFactors.reduce((max, factor) => Math.max(max, factor), 0) : 1;
   const width = variable && minDiameter > 0 && peak > 0
     ? Math.max(ink.width * scale, minDiameter / peak) / scale : ink.width;
-  const samples = [];
-  for (let i=0; i<ink.points.length; i++) {
+  // Each point has two fixed-size pairs and a fixed64 timestamp. Write the
+  // 51-byte protobuf record directly instead of allocating per-field buffers.
+  const stepsAt=i=>{
+    if(!i || (variable && !ink.brush)) return 1;
     const current=ink.points[i], previous=ink.points[i-1];
-    const steps = !previous || (variable && !ink.brush) ? 1 : Math.min(512,Math.max(1,Math.ceil(Math.hypot(current[0]-previous[0],current[1]-previous[1])*scale/3)));
-    for (let step=1; step<=steps; step++) {
+    return Math.min(512,Math.max(1,Math.ceil(Math.hypot(current[0]-previous[0],current[1]-previous[1])*scale/3)));
+  };
+  let count=0;
+  for(let i=0;i<ink.points.length;i++) count+=stepsAt(i);
+  if(!Number.isSafeInteger(count)||count*51>256*1024**2) throw Error('自由笔记单笔数据过大或无效');
+  const points=new Uint8Array(count*51), view=new DataView(points.buffer);
+  let at=0;
+  function fixed(tag,value){points[at++]=tag;view.setFloat64(at,value,true);at+=8;}
+  for(let i=0;i<ink.points.length;i++) {
+    const current=ink.points[i], previous=ink.points[i-1], steps=stepsAt(i);
+    for(let step=1;step<=steps;step++) {
       const t=step/steps, x=previous ? previous[0]+(current[0]-previous[0])*t : current[0],
         y=previous ? previous[1]+(current[1]-previous[1])*t : current[1];
       const factor=variable ? (ink.widthFactors[i-1] ?? ink.widthFactors[i] ?? 1)+
         ((ink.widthFactors[i] ?? 1)-(ink.widthFactors[i-1] ?? ink.widthFactors[i] ?? 1))*t : 1;
-      samples.push([x,y,Math.max(minDiameter,width*factor*scale)]);
+      const diameter=Math.max(minDiameter,width*factor*scale), index=at/51;
+      points[at++]=18;points[at++]=49;
+      points[at++]=10;points[at++]=18;fixed(9,x*scale);fixed(17,y*scale);
+      points[at++]=26;points[at++]=18;fixed(9,diameter);fixed(17,diameter);
+      fixed(33,(index-1.1)/120);
     }
   }
-  const points = samples.map(([x,y,diameter],i) =>
-    f(2,join([f(1,pairs(x*scale,y*scale)),f(3,pairs(diameter,diameter)),real(4,(i-1.1)/120)])));
-  const path = join([f(1,uuid()),...points,f(3,join([now,f(2,(order+1)*10000)])),f(6,4)]);
+  const path = join([f(1,uuid()),points,f(3,join([now,f(2,(order+1)*10000)])),f(6,4)]);
   const obj = join([f(1,key),f(2,style),f(3,join([real(1,1),real(4,1)])),f(4,path)]);
   return join([f(1,key),f(2,join([f(1,obj),f(2,id),f(3,id)]))]);
 }

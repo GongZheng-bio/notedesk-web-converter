@@ -1,7 +1,7 @@
 import {imageSize} from './image-size.js';
 import {frame, keyedValues} from './objects.js';
 import {concat, zipStore} from './archive.js';
-import {readPlist, writePlist, PlistReal, UID} from './plist.js';
+import {PlistObjectTable, readPlist, writePlist, PlistReal, UID} from './plist.js';
 import {displayPaths, documentModel, sheet, stroke, hexColor} from './model.js';
 import {makePdf, readPdf, pageSize} from './pdf.js';
 import {uuid, empty} from './wire.js';
@@ -65,12 +65,13 @@ export async function importNotability(files, name) {
   const keys = [...files.keys()].filter(path => !path.startsWith('__MACOSX/') && /(^|\/)session\.plist$/i.test(path));
   if(keys.length!==1) throw Error('Notability 会话文件缺失或重复');
   const key=keys[0], root=key.slice(0,-'session.plist'.length);
-  const archive=readPlist(files.get(key)), objects=archive.$objects;
-  if(!Array.isArray(objects)||!['NSKeyedArchiver','GLKeyedArchiver'].includes(archive.$archiver)) throw Error('Notability 会话档案无效');
+  const archive=readPlist(files.get(key), {lazyObjects:true}), objects=archive.$objects;
+  if((!(objects instanceof PlistObjectTable) && !Array.isArray(objects)) ||!['NSKeyedArchiver','GLKeyedArchiver'].includes(archive.$archiver)) throw Error('Notability 会话档案无效');
+  const objectAt=objects instanceof PlistObjectTable ? objects.get : i=>objects[i];
   const value=v=>{
     if(!(v instanceof UID)) return v;
     if(v.index>=objects.length) throw Error('Notability 会话引用无效');
-    return v.index ? objects[v.index] : null;
+    return v.index ? objectAt(v.index) : null;
   };
   const dict=v=>value(v)??{};
   const array=v=>{const raw=value(v); return (Array.isArray(raw)?raw:value(raw?.['NS.objects'])??[]).map(value);};
@@ -151,12 +152,21 @@ export async function importNotability(files, name) {
     }
     return style;
   }
-  const width=value(dict(rich.reflowState).pageWidthInDocumentCoordsKey)??768, height=width*803.25/612;
+  const paperModel = dict(session.NBNoteTakingSessionDocumentPaperLayoutModelKey);
+  const attributes = dict(paperModel.documentPaperAttributes);
+  const landscape = value(attributes.paperOrientation) === 'landscape';
+  // Blank pages have no PDF MediaBox. Read their orientation from the paper
+  // model before assigning objects to pages in document coordinates.
+  const paperSizes = {letter:[612,792],a4:[595.28,841.89],legal:[612,1008],a3:[841.89,1190.55]};
+  const paperSize = String(value(attributes.paperSize)??'').toLowerCase();
+  const physical = paperSizes[paperSize] ?? [612,803.25];
+  const blankSize = landscape ? [physical[1],physical[0]] : [612,803.25];
+  const width=value(dict(rich.reflowState).pageWidthInDocumentCoordsKey)??768, height=width*blankSize[1]/blankSize[0];
   if(!(width>=100&&width<=10000)) throw Error('Notability 页面尺寸无效');
   const layout=array(rich.pageLayoutArray), pages=[], offsets=[0], papers=new Map();
   if(layout.length>3000) throw Error('Notability 页数超过限制');
   const pdfLayout=layout.some(entry=>get(entry,'kPageLayoutPDFFileNameKey'));
-  const makeBlank=()=>sheet(pages.at(-1)?.size??[612,803.25]);
+  const makeBlank=()=>sheet(pages.at(-1)?.size??blankSize);
   for(const entry of layout) {
     const file=get(entry,'kPageLayoutPDFFileNameKey');
     if(file) {
@@ -344,8 +354,6 @@ export async function importNotability(files, name) {
   const model=documentModel(name,pages);
   model.warnings=[];
   if(missingPictures) model.warnings.push(missingPictures+' 个图片资源缺失');
-  const paperModel = dict(session.NBNoteTakingSessionDocumentPaperLayoutModelKey);
-  const attributes = dict(paperModel.documentPaperAttributes);
   const grid = value(attributes.lineStyle2) === 'Grid:true:false:0.5';
   const oldGrid = value(session.paperIndex) === 12 && value(session.paperLineStyle) === 5;
   for (const [index,page] of pages.entries()) {

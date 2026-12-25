@@ -19,14 +19,14 @@ export async function convert(file, target, options) {
   const source = sourceKind(file.name);
   if (!source || !targets(source).includes(target)) throw Error('暂不支持此转换方向');
   if (!file.size || file.size > 100*1024**2) throw Error('文件大小须大于 0 且不超过 100 MB');
-  const bytes = new Uint8Array(await file.arrayBuffer());
   const name = file.name.slice(0, -(source.length + 1));
   let model;
   if (source === 'pdf') {
+    const bytes = new Uint8Array(await file.arrayBuffer());
     const pdf = await readPdf(bytes);
     model = documentModel(name, pdf.getPages().map((page, index) => sheet(pageSize(page), {pdf,index})), bytes);
   } else {
-    model = await adapters[source][0](await unzip(bytes), name);
+    model = await adapters[source][0](await unzip(file), name);
   }
   const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'goodnotes' || (target === 'freenotes' && source === 'goodnotes') ? options : target==='note' ? {editableText:options?.editableText===true,includeRecordings:source==='freenotes' && options?.includeRecordings===true} : undefined);
   const ink = model.pages.reduce((sum, page) => sum + page.annotations.filter(item=>item.kind==='stroke').length, 0);

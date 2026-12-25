@@ -47,13 +47,21 @@ export function writePlist(root) {
   const offsetWidth=width(end);
   return concat([text.encode('bplist00'),...blocks,...offsets.map(n=>integer(n,offsetWidth)),new Uint8Array(6),tag(offsetWidth),tag(refWidth),integer(objects.length,8),integer(top,8),integer(end,8)]);
 }
-export function readPlist(bytes, {preserveReals = false} = {}) {
+// Keyed archives refer to the root object table by UID. Keep only the offset
+// of each reference until a consumer actually needs that object.
+export class PlistObjectTable {
+  constructor(length, get) { this.length = length; this.get = get; }
+}
+export function readPlist(bytes, {preserveReals = false, lazyObjects = false} = {}) {
   const invalid=()=>Error('Notability 二进制会话格式无效');
   const trailer=bytes.length-32;
   if(trailer<8||ascii.decode(bytes.subarray(0,8))!=='bplist00')throw invalid();
   const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
   const read=(at,n)=>{
     if(!n||n>8||at<0||at+n>bytes.length)throw invalid();
+    if(n===1) return bytes[at];
+    if(n===2) return view.getUint16(at);
+    if(n===4) return view.getUint32(at);
     let out=0n;
     for(let i=0;i<n;i++)out=out*256n+BigInt(bytes[at+i]);
     return out;
@@ -62,11 +70,11 @@ export function readPlist(bytes, {preserveReals = false} = {}) {
   const ow=bytes[trailer+6],rw=bytes[trailer+7];
   const count=number(trailer+8,8),root=number(trailer+16,8),table=number(trailer+24,8);
   if(!ow||ow>8||!rw||rw>8||root>=count||count>1200000||table<8||table+count*ow>trailer)throw invalid();
-  const cache=new Map(),visiting=new Set();
+  const cache=new Array(count),visiting=new Uint8Array(count);
   let links=0;
-  function parse(index,depth=0) {
-    if(index>=count||depth>100||visiting.has(index))throw invalid();
-    if(cache.has(index))return cache.get(index);
+  function parse(index,depth=0,defer=false) {
+    if(index>=count||depth>100||visiting[index])throw invalid();
+    if(cache[index]!==undefined)return cache[index];
     let at=number(table+index*ow,ow);
     if(at<8||at>=table)throw invalid();
     const marker=bytes[at++],type=marker>>4;let size=marker&15;
@@ -75,7 +83,7 @@ export function readPlist(bytes, {preserveReals = false} = {}) {
       bound(1);const code=bytes[at++];if(code>>4!==1)throw invalid();
       const n=2**(code&15);bound(n);size=number(at,n);at+=n;
     }
-    visiting.add(index);
+    visiting[index]=1;
     let result;
     if(type===0&&[0,8,9].includes(size))result=size===0?null:size===9;
     else if(type===1){const n=2**size;bound(n);if(n>16)throw invalid();result=n<=8?Number(read(at,n)):Number(read(at+8,8));}
@@ -85,11 +93,26 @@ export function readPlist(bytes, {preserveReals = false} = {}) {
     else if(type===8){bound(size+1);result=new UID(number(at,size+1));}
     else if([10,11,12,13].includes(type)){
       const total=size*(type===13?2:1);bound(total*rw);links+=total;if(links>4e6)throw invalid();
-      const ref=i=>parse(number(at+i*rw,rw),depth+1);
-      if(type===13){result=Object.create(null);for(let i=0;i<size;i++){const k=ref(i);if(typeof k!=='string')throw invalid();result[k]=ref(i+size);}}
-      else result=Array.from({length:size},(_,i)=>ref(i));
+      const ref=(i,lazy=false)=>parse(number(at+i*rw,rw),depth+1,lazy);
+      if(type===13){result=Object.create(null);for(let i=0;i<size;i++){const k=ref(i);if(typeof k!=='string')throw invalid();result[k]=ref(i+size,lazyObjects && depth===0 && k==="$objects");}}
+      else if(defer) {
+        for(let i=0;i<size;i++) {
+          const child=number(at+i*rw,rw);
+          if(child>=count || visiting[child]) throw invalid();
+        }
+        result=new PlistObjectTable(size,i=>{
+          if(!Number.isInteger(i)||i<0||i>=size) throw invalid();
+          // Preserve ancestor cycle checks when resolving a deferred reference.
+          visiting[root]=visiting[index]=1;
+          try { return ref(i); }
+          finally { visiting[root]=visiting[index]=0; }
+        });
+      } else {
+        result=new Array(size);
+        for(let i=0;i<size;i++) result[i]=ref(i);
+      }
     } else throw invalid();
-    visiting.delete(index);cache.set(index,result);return result;
+    visiting[index]=0;cache[index]=result;return result;
   }
   return parse(root);
 }
