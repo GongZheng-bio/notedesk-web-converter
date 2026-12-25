@@ -17,6 +17,11 @@ button:disabled { cursor: default; opacity: .5; }
 .topbar p { margin: 12px 0 0; color: #586579; font-size: 15px; }
 .help, .close-help { display: grid; place-items: center; flex: 0 0 44px; width: 44px; height: 44px; border: 1px solid #dfe4ec; border-radius: 50%; background: #fff; color: #4a5870; }
 .help[data-details] { border-color: #245ee5; color: #245ee5; }
+.notice { margin: -10px 0 26px; padding: 14px 18px; border-radius: 12px; background: #f3f7ff; color: #40516a; font-size: 14px; line-height: 1.65; }
+.notice div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; }
+.notice strong { color: #172033; }
+.notice a { color: #2454c2; text-underline-offset: 3px; }
+.notice p { margin: 5px 0 0; }
 .section-label { margin: 0 0 12px; font-size: 15px; font-weight: 650; }
 .targets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
 .target {
