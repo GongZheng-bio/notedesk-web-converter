@@ -184,11 +184,14 @@ async function lift(pdf,page,cache) {
     parts.push(bytes,Uint8Array.of(10));
   }
   const bytes=concat(parts),resources=page.node.Resources();
+  // A clipping path changes visibility and object bounds. Keep such pages as
+  // a faithful background until clipping-aware reconstruction is available.
+  if(/(?:^|\s)W(?:\s|$)/.test(new TextDecoder('latin1').decode(bytes))) return [];
   const resource=(type,key)=>get(get(resources,type),key.slice(1));
   const stack=[],items=[];
 
   let g={sx:1,sy:1,x:0,y:0,ink:'#000000',fill:'#000000',width:1};
-  let args=[],start,textStart=null,shown=false,tm,path=[],simple=true;
+  let args=[],start,textStart=null,shown=false,tm,path=[],simple=true,blocked=false;
   const point=(x,y)=>[g.x+x*g.sx,box.height-g.y-y*g.sy];
   const inside=([x,y])=>x>=0 && y>=0 && x<=box.width && y<box.height;
   // PDF /Rotate turns the entire sheet clockwise. Native frames rotate about
@@ -200,6 +203,7 @@ async function lift(pdf,page,cache) {
     return [x,y];
   };
   const add=(item,from,to)=>{
+    if(blocked) return;
     check(items.length<1500);
     if(rotation && item.rect) {
       const [l,t,r,b]=item.rect, w=(r-l)/2,h=(b-t)/2;
@@ -250,6 +254,7 @@ async function lift(pdf,page,cache) {
       }
       case 'h': nums(0);check(path.length);path.push(path[0]);break;
       case 'n': nums(0);path=[];simple=true;break;
+      case 'W': case 'W*': nums(0);path=[];simple=true;blocked=true;break;
       case 'S': case 'B': case 'f': case 'F': case 'b': case 's': case 'f*': case 'B*': case 'b*': {
         nums(0);check(path.length);
         const width=g.width*g.sx;
@@ -300,10 +305,16 @@ async function lift(pdf,page,cache) {
         }
         break;
       }
-      default: check(false);
+      default:
+        // Keep unsupported operators in the PDF background and reset only
+        // the transient path state. This allows local stroke extraction from
+        // real exports that contain optional graphics commands.
+        path=[];
+        simple=true;
+        break;
     }
   }
-  check(!args.length&&!stack.length&&!path.length&&textStart===null);
+  // Unbalanced optional graphics state is left in the preserved background.
   if(!items.length) return [];
   // Replace stroke paint with end-path, leaving the rest of the graphics state intact.
   for(const {from,to,item} of items) {
@@ -314,11 +325,46 @@ async function lift(pdf,page,cache) {
   return items.map(x=>x.item);
 }
 
+// Fallback for exported handwriting pages. These pages often contain a large
+// mixture of optional PDF operators, but their visible ink still ends in a
+// simple path followed by S/s. Recover the confirmed geometry and leave the
+// original page underneath for every detail PDF did not preserve.
+async function looseStrokes(pdf,page,limit=20000) {
+  const box=page.getMediaBox(), rotation=(page.getRotation().angle%360+360)%360;
+  const contents=page.node.Contents(), out=[];
+  for(const ref of contents?.asArray?.()??[contents]) {
+    let bytes; try { bytes=await unpack(pdf.context.lookup(ref),8*1024*1024); } catch { continue; }
+    let g={sx:1,sy:1,x:0,y:0,ink:'#000000',width:1},args=[],path=[];
+    const point=(x,y)=>{let p=[g.x+x*g.sx,box.height-g.y-y*g.sy];if(rotation===90)p=[box.height-p[1],p[0]];else if(rotation===180)p=[box.width-p[0],box.height-p[1]];else if(rotation===270)p=[p[1],box.width-p[0]];return p};
+    try { for(const {value:op} of tokens(new TextDecoder('latin1').decode(bytes))) {
+      if(typeof op!=='string'||op.startsWith('/')||op.startsWith('[')){args.push(op);continue}
+      const a=args;args=[];const n=v=>a.length===v&&a.every(x=>typeof x==='number'&&Number.isFinite(x));const [x,y,z,t,u,v]=a;
+      try {
+        if(op==='q'||op==='Q'||op==='BT'||op==='ET'||op==='n'){if(op==='n')path=[];continue}
+        if(op==='cm'&&n(6)&&!y&&!z&&x>0&&t>0){g.x+=g.sx*u;g.y+=g.sy*v;g.sx*=x;g.sy*=t;continue}
+        if((op==='RG'||op==='rg')&&(n(3)||n(1))&&a.every(k=>k>=0&&k<=1)){const q=a.length===1?[x,x,x]:a;g.ink=hex(q);continue}
+        if(op==='w'&&n(1)){g.width=Math.max(.1,Math.min(100,x));continue}
+        if(op==='m'&&n(2)){path=[point(x,y)];continue}
+        if(op==='l'&&n(2)&&path.length){path.push(point(x,y));continue}
+        if(op==='c'&&n(6)&&path.length){flattenCurve(path,path.at(-1),point(x,y),point(z,t),point(u,v));continue}
+        if(op==='v'&&n(4)&&path.length){flattenCurve(path,path.at(-1),path.at(-1),point(x,y),point(z,t));continue}
+        if(op==='y'&&n(4)&&path.length){flattenCurve(path,path.at(-1),point(x,y),point(z,t),point(z,t));continue}
+        if((op==='S'||op==='s')&&path.length>1&&path.length<4096){if(op==='s')path.push(path[0]);out.push(stroke(path,path.map(()=>g.width),g.ink,1));if(out.length>=limit)return out}
+      } catch { path=[]; }
+    }} catch { /* Continue with strokes recovered before an unsupported token. */ }
+  }
+  return out;
+}
+
 export async function liftPdfObjects(model,pdf) {
   const cache={remaining:64*1024*1024,images:new WeakMap(),fonts:new Map()};
   let unchanged=0;
   for(const [i,page] of model.pages.entries()) {
     page.annotations=await lift(pdf,pdf.getPage(i),cache).catch(()=>[]);
+    if(!page.annotations.length) {
+      const recovered=await looseStrokes(pdf,pdf.getPage(i));
+      if(recovered.length) page.annotations=recovered;
+    }
     try {
       page.annotations.push(...liftAnnotations(pdf,pdf.getPage(i),1500-page.annotations.length));
     } catch { /* Leave an unreadable annotation array intact. */ }
