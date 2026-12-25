@@ -3,27 +3,30 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="跨平台批量转换笔记文件，所有处理都在浏览器本地完成。">
-  <title>笔记格式转换器</title>
-  <link rel="stylesheet" href="./src/styles.css?v=4">
+  <meta name="description" content="在浏览器中免费批量转换 Goodnotes、Notability、自由笔记和 PDF 文件，所有处理都在浏览器本地完成。">
+  <title data-en="NoteDesk | Goodnotes, Notability, FreeNotes &amp; PDF Converter">笔记格式转换器</title>
+  <link rel="stylesheet" href="./src/styles.css?v=5">
 </head>
 <body>
   <main class="shell">
     <header class="topbar">
       <div>
-        <h1>笔记转换</h1>
-        <p>把多个笔记文件转成同一种格式。</p>
+        <h1 data-en="Note converter">笔记转换</h1>
+        <p data-en="Convert multiple notebooks at once.">把多个笔记文件转成同一种格式。</p>
       </div>
-      <button id="help" class="help" type="button" aria-label="查看说明" aria-haspopup="dialog">!</button>
+      <div class="tools">
+        <button id="language" lang="en" type="button">English</button>
+        <button id="help" class="help" type="button" aria-label="查看说明" data-en-label="Help" aria-haspopup="dialog">!</button>
+      </div>
     </header>
-    <aside class="notice" aria-label="官方声明">
-      <div><strong>本工具向所有人免费开放</strong><a href="https://github.com/GongZheng-bio/notedesk-web-converter" target="_blank" rel="noopener noreferrer">查看公开源码 ↗</a></div>
-      <p>如果你在其他平台或通过他人付费获取了本工具或访问链接，请立即向卖家或交易平台申请退款。</p>
-      <p>官方小红书账号：<strong>洋葱</strong> <span>（UID 172337159）</span></p>
+    <aside class="notice" aria-label="官方声明" data-en-label="Official notice">
+      <div><strong data-en="Free for everyone">本工具向所有人免费开放</strong><a href="https://github.com/GongZheng-bio/notedesk-web-converter" target="_blank" rel="noopener noreferrer" data-en="View source on GitHub ↗">查看公开源码 ↗</a></div>
+      <p data-en="If you paid for this tool or its link, please request a refund from the seller or platform right away.">如果你在其他平台或通过他人付费获取了本工具或访问链接，请立即向卖家或交易平台申请退款。</p>
+      <p data-en="Official Xiaohongshu account: ">官方小红书账号：<strong>洋葱</strong> <span>（UID 172337159）</span></p>
     </aside>
-    <section class="workspace" aria-label="批量转换笔记">
-      <h2 class="section-label">转换为</h2>
-      <div id="targets" class="targets" role="group" aria-label="选择目标格式">
+    <section class="workspace" aria-label="批量转换笔记" data-en-label="Batch note conversion">
+      <h2 class="section-label" data-en="Convert to">转换为</h2>
+      <div id="targets" class="targets" role="group" aria-label="选择目标格式" data-en-label="Choose output format">
         <button class="target" type="button" data-format="pdf" aria-pressed="false">
           <span class="format-icon pdf-icon" aria-hidden="true">PDF</span><span>PDF</span>
         </button>
@@ -34,63 +37,63 @@
           <img class="format-icon" src="./src/icons/note.png" width="56" height="56" alt=""><span>Notability</span>
         </button>
         <button class="target" type="button" data-format="freenotes" aria-pressed="false">
-          <img class="format-icon" src="./src/icons/freenotes.png" width="56" height="56" alt=""><span>自由笔记</span>
+          <img class="format-icon" src="./src/icons/freenotes.png" width="56" height="56" alt=""><span data-en="FreeNotes">自由笔记</span>
         </button>
       </div>
       <label class="dropzone" id="dropzone" for="file-input">
         <input id="file-input" type="file" multiple>
         <span class="add-icon" aria-hidden="true">+</span>
-        <strong>选择笔记文件</strong>
-        <span class="drop-hint">支持多选<span class="drag-hint">，也可拖到这里</span></span>
+        <strong data-en="Choose files">选择笔记文件</strong>
+        <span class="drop-hint" data-en="Select multiple files">支持多选<span class="drag-hint" data-en=" or drag them here">，也可拖到这里</span></span>
       </label>
-      <section id="queue" hidden aria-label="转换队列">
+      <section id="queue" hidden aria-label="转换队列" data-en-label="Conversion queue">
         <ul id="items" class="items"></ul>
         <label id="pdf-option" class="photo-option" hidden>
           <input type="checkbox" id="editable-pdf">
-          <span>提取 PDF 可编辑对象（实验）<small>尝试提取标准西文字体的短文本、简单实线和 RGB 图片。复杂页面保留底图，字体、位置和遮挡顺序可能变化。请保留原件。</small></span>
+          <span data-en="Extract editable PDF objects (experimental)">提取 PDF 可编辑对象（实验）<small data-en="Extract short text in standard Latin fonts, simple solid lines and RGB images. Complex pages stay in the background. Fonts, positions and layer order may change. Keep the original.">尝试提取标准西文字体的短文本、简单实线和 RGB 图片。复杂页面保留底图，字体、位置和遮挡顺序可能变化。请保留原件。</small></span>
         </label>
         <label id="note-option" class="photo-option" hidden>
           <input type="checkbox" id="note-text">
-          <span>写入 Notability 原生文本框（实验）<small>实测可能出现白底、换行和文字截断。优先还原版面时请保持关闭。带底色或跨越页边界的文字仍绘入底图。关闭时全部文字绘入底图。</small></span>
+          <span data-en="Use native Notability text boxes (experimental)">写入 Notability 原生文本框（实验）<small data-en="Text may wrap, get cut off or have a white background. Leave this off to preserve the layout by rendering all text into the background. Text with a background color or across page boundaries always stays in the background.">实测可能出现白底、换行和文字截断。优先还原版面时请保持关闭。带底色或跨越页边界的文字仍绘入底图。关闭时全部文字绘入底图。</small></span>
         </label>
         <label id="audio-option" class="photo-option" hidden>
           <input type="checkbox" id="note-audio">
-          <span>将自由笔记录音带入 Notability<small>保留有时长和录制日期的 M4A 原文件。未迁移笔迹同步和转写。分享笔记时也会包含录音。</small></span>
+          <span data-en="Include FreeNotes recordings in Notability">将自由笔记录音带入 Notability<small data-en="Includes original M4A files with duration and date, without handwriting sync or transcripts. Sharing the note also shares the recordings.">保留有时长和录制日期的 M4A 原文件。未迁移笔迹同步和转写。分享笔记时也会包含录音。</small></span>
         </label>
         <label id="vector-option" class="photo-option" hidden>
           <input type="checkbox" id="vector-shapes">
-          <span>保留 Goodnotes 图形的平滑填色和轮廓<small>把形状和连线绘入矢量底图，不能单独移动，始终在笔迹和文字下方。标签文字仍可编辑。</small></span>
+          <span data-en="Preserve smooth fills and outlines in Goodnotes shapes">保留 Goodnotes 图形的平滑填色和轮廓<small data-en="Shapes and connectors become part of the vector background below handwriting and text. You can still edit labels, but cannot move shapes separately.">把形状和连线绘入矢量底图，不能单独移动，始终在笔迹和文字下方。标签文字仍可编辑。</small></span>
         </label>
         <label id="photo-option" class="photo-option" hidden>
           <input id="compress-photos" type="checkbox" aria-describedby="photo-hint">
-          <span>压缩 Goodnotes 的大图附件
-            <small id="photo-hint">Goodnotes 免费版若提示 5 MB 导入限制，可勾选此项。符合条件的大图会转为有损 JPEG，保留像素尺寸和独立图像对象。</small>
+          <span data-en="Compress large images for Goodnotes">压缩 Goodnotes 的大图附件
+            <small id="photo-hint" data-en="Try this if the free version of Goodnotes reports a 5 MB import limit. Eligible images become lossy JPEGs with the same pixel dimensions and remain separate objects.">Goodnotes 免费版若提示 5 MB 导入限制，可勾选此项。符合条件的大图会转为有损 JPEG，保留像素尺寸和独立图像对象。</small>
           </span>
         </label>
         <div id="appearance-option" class="photo-option" hidden>
-          <div><label for="appearance-files">按原样显示专用字和胶带（可选）</label>
-            <small id="appearance-hint">选择与原稿匹配的字体（墨韵书法体、素写手书体、杨任东竹石体等 TTF 或 OTF）或印花（如 tapeTexture1.png）。匹配的字和胶带将转成独立图片，可移动，无法直接改字或擦除笔画。留空保留编辑能力。</small>
+          <div><label for="appearance-files" data-en="Preserve custom lettering and tape patterns (optional)">按原样显示专用字和胶带（可选）</label>
+            <small id="appearance-hint" data-en="Choose matching TTF or OTF fonts or pattern files such as tapeTexture1.png. Matching letters and tapes become movable images. You cannot edit the text or erase individual strokes. Leave empty to keep them editable.">选择与原稿匹配的字体（墨韵书法体、素写手书体、杨任东竹石体等 TTF 或 OTF）或印花（如 tapeTexture1.png）。匹配的字和胶带将转成独立图片，可移动，无法直接改字或擦除笔画。留空保留编辑能力。</small>
             <input type="file" id="appearance-files" multiple accept=".ttf,.otf,.png" aria-describedby="appearance-hint">
-            <button type="button" class="text-button" id="clear-appearance" hidden>清除素材</button>
+            <button type="button" class="text-button" id="clear-appearance" hidden data-en="Clear assets">清除素材</button>
           </div>
         </div>
         <div class="actions">
-          <button class="primary" id="convert" type="button">开始转换</button>
-          <button class="text-button" id="cancel" type="button" hidden>取消</button>
-          <button class="text-button" id="download-all" type="button" hidden>下载全部</button>
+          <button class="primary" id="convert" type="button" data-en="Start conversion">开始转换</button>
+          <button class="text-button" id="cancel" type="button" hidden data-en="Cancel">取消</button>
+          <button class="text-button" id="download-all" type="button" hidden data-en="Download all">下载全部</button>
         </div>
       </section>
       <p id="status" class="status" role="status" aria-live="polite"></p>
     </section>
     <dialog id="help-dialog" aria-labelledby="help-title">
-      <button id="close-help" class="close-help" type="button" aria-label="关闭说明">×</button>
-      <h2 id="help-title">怎么使用</h2>
-      <p>先选目标格式，再添加一个或多个来源文件。想混用不同目标时，改动文件右侧的格式选择即可。</p>
-      <p>将 PDF 转为笔记时，默认保留原页面作为底图。你可以在上面批注，但不能单独编辑底图中的文字和图片。</p>
-      <p>文件在当前设备的浏览器中处理，不会上传。转换失败的详情会显示在这里。</p>
+      <button id="close-help" class="close-help" type="button" aria-label="关闭说明" data-en-label="Close help">×</button>
+      <h2 id="help-title" data-en="How to use NoteDesk">怎么使用</h2>
+      <p data-en="Choose an output format, then add one or more files. Use the menu beside each file to choose a different format.">先选目标格式，再添加一个或多个来源文件。想混用不同目标时，改动文件右侧的格式选择即可。</p>
+      <p data-en="PDF pages become backgrounds by default. You can annotate them, but cannot edit individual words or images in the background.">将 PDF 转为笔记时，默认保留原页面作为底图。你可以在上面批注，但不能单独编辑底图中的文字和图片。</p>
+      <p data-en="Your browser processes files on this device without uploading them. Conversion errors appear here.">文件在当前设备的浏览器中处理，不会上传。转换失败的详情会显示在这里。</p>
       <ul id="details" class="details"></ul>
     </dialog>
   </main>
-  <script type="module" src="./src/main.js?v=3"></script>
+  <script type="module" src="./src/main.js?v=5"></script>
 </body>
 </html>

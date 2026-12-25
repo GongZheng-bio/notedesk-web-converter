@@ -81,3 +81,13 @@ dialog p { color: #586579; font-size: 14px; }
   dialog { margin: 16px 16px auto auto; }
 }
 @media (hover: none) { .drag-hint { display: none; } }
+.tools { display: flex; align-items: center; gap: 10px; }
+#language { padding: 0 14px; height: 44px; border: 1px solid #dfe4ec; border-radius: 22px; background: white; color: #2454c2; font-size: 14px; white-space: nowrap; }
+#language:hover { background: #f3f7ff; }
+:lang(en) .actions { flex-wrap: wrap; }
+@media (max-width: 520px) {
+  .topbar { position: relative; display: block; }
+  .tools { position: absolute; right: 0; top: 0; gap: 6px; }
+  .topbar h1 { padding-right: 134px; min-height: 44px; display: flex; align-items: center; font-size: 27px; }
+  .topbar p { margin-top: 6px; }
+}

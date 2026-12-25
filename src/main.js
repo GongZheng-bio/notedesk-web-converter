@@ -1,3 +1,4 @@
+import {english} from './language.js';
 import {formats, sourceKind, targets, outputName} from './converter.js';
 
 const $ = id => document.getElementById(id);
@@ -24,7 +25,42 @@ const element = (tag, text, className = '') => {
 };
 const completed = () => queue.filter(row => row.result);
 const release = row => { if (row.result) URL.revokeObjectURL(row.result.url); row.result = null; };
-const showStatus = message => { $('status').textContent = message; };
+let en = new URL(location.href).searchParams.get('lang') === 'en';
+let lastStatus = '';
+const localized = value => en ? english(value) : value;
+const showStatus = message => { lastStatus = message; $('status').textContent = localized(message); };
+const labels = [...document.querySelectorAll('[data-en]')].map(node => ({
+  text:node.firstChild, zh:node.firstChild.data, en:node.dataset.en
+}));
+const aria = [...document.querySelectorAll('[data-en-label]')].map(node => ({node, zh:node.getAttribute('aria-label')}));
+function labelRow(row) {
+  row.select.setAttribute('aria-label', en ? 'Output format for ' + row.file.name : row.file.name + ' 的目标格式');
+  for (const option of row.select.options) {
+    option.text = option.value ? (en && option.value==='freenotes' ? 'FreeNotes' : formats[option.value])
+      : row.kind ? (en ? 'Skip' : '无需转换') : (en ? 'Unavailable' : '无可用目标');
+  }
+  row.remove.textContent = en ? 'Remove' : '移除';
+  row.download.textContent = en ? 'Download' : '下载';
+  row.status.textContent = localized(row.message);
+}
+function renderLanguage() {
+  document.documentElement.lang = en ? 'en' : 'zh-CN';
+  $('language').textContent = en ? '简体中文' : 'English';
+  $('language').lang = en ? 'zh-CN' : 'en';
+  for (const label of labels) label.text.data = en ? label.en : label.zh;
+  for (const {node, zh} of aria) node.setAttribute('aria-label', en ? node.dataset.enLabel : zh);
+  queue.forEach(labelRow);
+  showStatus(lastStatus);
+  renderErrors();
+}
+$('language').addEventListener('click', () => {
+  en = !en;
+  renderLanguage();
+  const url = new URL(location.href);
+  if (en) url.searchParams.set('lang', 'en');
+  else url.searchParams.delete('lang');
+  history.replaceState(history.state, '', url);
+});
 
 input.accept = Object.keys(formats).map(extension => '.' + extension).join(',');
 for (const button of targetButtons) {
@@ -67,14 +103,17 @@ function updateActions() {
   }
 }
 function renderErrors() {
+  const count = errors.length;
+  $('help').setAttribute('aria-label', count ? (en ? 'View conversion errors: ' + count : '查看 ' + count + ' 条转换错误') : (en ? 'Help' : '查看说明'));
   $('details').replaceChildren(...errors.map(({name, message}) => {
     const item = element('li', '');
-    item.append(element('strong', name), document.createTextNode(message));
+    item.append(element('strong', name), document.createTextNode(localized(message)));
     return item;
   }));
 }
 function updateRow(row, message) {
-  row.status.textContent = message;
+  row.message = message;
+  row.status.textContent = localized(message);
   row.download.hidden = !row.result;
   if (row.result) {
     row.download.href = row.result.url;
@@ -100,7 +139,6 @@ function append(files) {
     const status = element('span', '');
     details.append(name, status);
     const select = element('select', '');
-    select.setAttribute('aria-label', file.name + ' 的目标格式');
     select.replaceChildren(new Option(kind ? '无需转换' : '无可用目标', ''), ...candidates.map(key => new Option(formats[key], key)));
     select.options[0].disabled = Boolean(kind);
     const remove = element('button', '移除');
@@ -108,6 +146,7 @@ function append(files) {
     const download = element('a', '下载', 'download');
     select.value = candidates.includes(selectedTarget) ? selectedTarget : '';
     const row = {file, kind, select, remove, download, status, target:select.value, result:null};
+    labelRow(row);
     queue.push(row);
     select.addEventListener('change', () => { setRowTarget(row, select.value); updateActions(); });
     remove.addEventListener('click', () => {
@@ -165,6 +204,7 @@ $('convert').addEventListener('click', async () => {
   const used = new Set(completed().map(row => row.result.name.toLowerCase()));
   let success = 0;
   errors.length = 0;
+  renderErrors();
   batchBusy = true;
   updateActions();
   for (const [index, row] of pending.entries()) {
@@ -188,10 +228,9 @@ $('convert').addEventListener('click', async () => {
   updateActions();
   showStatus('本批完成 ' + success + ' 个，失败 ' + (pending.length - success) + ' 个。');
   renderErrors();
-  if (errors.length) $('help').setAttribute('aria-label', '查看 ' + errors.length + ' 条转换错误');
 });
 $('cancel').addEventListener('click', () => {
-  for (const row of queue) if (row.status.textContent === '转换中…') updateRow(row, '已取消，可重试');
+  for (const row of queue) if (row.message === '转换中…') updateRow(row, '已取消，可重试');
   stop();
 });
 $('download-all').addEventListener('click', async () => {
@@ -205,7 +244,7 @@ $('download-all').addEventListener('click', async () => {
     if (run !== generation) return;
     const url = URL.createObjectURL(zip), link = element('a', '');
     link.href = url;
-    link.download = '笔记转换结果.zip';
+    link.download = en ? 'Converted notes.zip' : '笔记转换结果.zip';
     document.body.append(link);
     link.click();
     link.remove();
@@ -219,3 +258,4 @@ $('help').addEventListener('click', () => help.showModal());
 $('close-help').addEventListener('click', () => help.close());
 help.addEventListener('click', event => { if (event.target === help) help.close(); });
 updateActions();
+renderLanguage();

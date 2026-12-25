@@ -1,36 +1,36 @@
-# NoteDesk — Goodnotes, Notability, FreeNotes & PDF Converter
+# NoteDesk 笔记转换器｜Goodnotes、Notability、自由笔记与 PDF 互转
 
-**English** · [简体中文](./README.zh-CN.md)
+**简体中文** · [English](./README.en.md)
 
-[**Open the free note converter**](https://gongzheng-bio.github.io/notedesk-web-converter/)
+[**免费打开笔记转换器**](https://gongzheng-bio.github.io/notedesk-web-converter/)
 
-Convert Goodnotes to Notability, move a Notability notebook to Goodnotes, or export FreeNotes to PDF. NoteDesk converts multiple files in your browser. Your notes stay on your device.
+想把 Goodnotes 笔记迁移到 Notability、把 Notability 笔记转回 Goodnotes，或将自由笔记批量导出为 PDF？NoteDesk 可以在浏览器里直接转换，笔记文件留在你的设备上，不会上传。
 
-## Supported formats
+## 支持的格式
 
-You can convert any of these formats to any of the other three. Each file can be up to 100 MB.
+以下四种格式可以互转，每个文件最大 100 MB。
 
-| Format | File extension |
+| 格式 | 文件扩展名 |
 | --- | --- |
 | Goodnotes | `.goodnotes` |
 | Notability | `.note` |
-| FreeNotes (自由笔记) | `.freenotes` |
+| 自由笔记（FreeNotes） | `.freenotes` |
 | PDF | `.pdf` |
 
-## Convert your first notebook
+## 第一次转换
 
-The web app currently uses Chinese labels.
+网页默认显示简体中文。点击右上角的 **English** 可切换到英文。
 
-1. Under **转换为** (Convert to), choose the format you want.
-2. Click **选择笔记文件** (Choose files) or drag your files into the box. You can change the output format for each file.
-3. Click **开始转换** (Start conversion), then **下载** (Download) or **下载全部** (Download all).
-4. Open the result in the destination app. Keep your original until you’ve checked the pages, handwriting and images.
+1. 在「转换为」下选择目标格式。
+2. 点击「选择笔记文件」，或把文件拖入虚线框。批量添加后，也可以单独调整每个文件的目标格式。
+3. 点击「开始转换」，完成后选择「下载」或「下载全部」。
+4. 在目标应用中打开转换结果，检查页面、笔迹和图片。确认无误前请保留原件。
 
-## What stays editable?
+## 转换后还能编辑吗？
 
-- **Moving between note apps** — Some handwriting remains editable. Text and shapes may become part of the page background. Fonts and overlapping objects can look different.
-- **Converting PDF to Goodnotes, Notability or FreeNotes** — By default, you can write on each page while the original PDF stays in the background. The experimental **提取 PDF 可编辑对象** option can extract some short text, simple lines and RGB images. Complex pages may stay as backgrounds.
+- **笔记应用之间互转**时，部分手写笔迹可以继续编辑。文字和图形可能合入底图，字体和图层遮挡顺序也可能变化。
+- **PDF 转 Goodnotes、Notability 或自由笔记**时，默认将原页面保留为底图，你可以在上面批注。勾选「提取 PDF 可编辑对象（实验）」后，可以尝试提取部分短文本、简单线条和 RGB 图片。复杂页面可能仍以底图保留。
 
-## Free access
+## 免费声明
 
-If you paid someone for this tool or its link, request a refund from the seller or platform. The official Xiaohongshu (RED) account is **洋葱** (UID 172337159).
+如果你付费购买了本工具或访问链接，请立即向卖家或交易平台申请退款。官方小红书账号为 **洋葱**（UID 172337159）。
