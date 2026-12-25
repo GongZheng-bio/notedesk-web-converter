@@ -14,3 +14,13 @@ test/native-samples.test.mjs
 .env.*
 *.pem
 *.key
+
+# Local cleanup and inspection records
+清理笔记-*.json
+清理记录-*.json
+
+# Common private sample and export archives
+*.zip
+*.m4a
+*.mov
+*.mp4
