@@ -19,7 +19,7 @@
     <aside class="notice" aria-label="官方声明">
       <div><strong>本工具向所有人免费开放</strong><a href="https://github.com/GongZheng-bio/notedesk-web-converter" target="_blank" rel="noopener noreferrer">查看公开源码 ↗</a></div>
       <p>如果你在其他平台或通过他人付费获取了本工具或访问链接，请立即向卖家或交易平台申请退款。</p>
-      <p>官方小红书账号：<strong>洋葱</strong></p>
+      <p>官方小红书账号：<strong>洋葱</strong> <span>（UID 172337159）</span></p>
     </aside>
     <section class="workspace" aria-label="批量转换笔记">
       <h2 class="section-label">转换为</h2>
@@ -31,7 +31,7 @@
           <img class="format-icon" src="./src/icons/goodnotes.png" width="56" height="56" alt=""><span>Goodnotes</span>
         </button>
         <button class="target" type="button" data-format="note" aria-pressed="false">
-          <img class="format-icon" src="./src/icons/note.png" width="56" height="56" alt=""><span>Notability（实验）</span>
+          <img class="format-icon" src="./src/icons/note.png" width="56" height="56" alt=""><span>Notability</span>
         </button>
         <button class="target" type="button" data-format="freenotes" aria-pressed="false">
           <img class="format-icon" src="./src/icons/freenotes.png" width="56" height="56" alt=""><span>自由笔记</span>
@@ -47,7 +47,7 @@
         <ul id="items" class="items"></ul>
         <label id="note-option" class="photo-option" hidden>
           <input type="checkbox" id="note-text">
-          <span>尝试写入 Notability 原生文本框<small>实测可能出现白底、换行和文字截断。优先还原版面时请保持关闭。带底色或跨越页边界的文字仍绘入底图。关闭时全部文字绘入底图。</small></span>
+          <span>写入 Notability 原生文本框（实验）<small>实测可能出现白底、换行和文字截断。优先还原版面时请保持关闭。带底色或跨越页边界的文字仍绘入底图。关闭时全部文字绘入底图。</small></span>
         </label>
         <label id="audio-option" class="photo-option" hidden>
           <input type="checkbox" id="note-audio">
@@ -82,6 +82,7 @@
       <button id="close-help" class="close-help" type="button" aria-label="关闭说明">×</button>
       <h2 id="help-title">怎么使用</h2>
       <p>先选目标格式，再添加一个或多个来源文件。想混用不同目标时，改动文件右侧的格式选择即可。</p>
+      <p>将 PDF 转为笔记时，默认保留原页面作为底图。你可以在上面批注，但不能单独编辑底图中的文字和图片。</p>
       <p>文件在当前设备的浏览器中处理，不会上传。转换失败的详情会显示在这里。</p>
       <ul id="details" class="details"></ul>
     </dialog>

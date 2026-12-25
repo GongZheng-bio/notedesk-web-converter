@@ -582,7 +582,7 @@ export async function exportNotability(model, {editableText = false, includeReco
   files.push([root+'Assets/',empty],[root,empty]);
   const warnings = recordings.length ? [recordings.length+' 段原始录音写入归档，未迁移笔迹同步和转写'] : [];
   if(nativeText) warnings.push('原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框');
-  warnings.push('Notability 实验导出。长按新建，选择批量导入并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件');
+  warnings.push('在 Notability 中长按“新建”，选择“批量导入”并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件');
   return {bytes:zipStore(files,{unix:true}), nativeImages:pictures.length, nativeText, nativeStrokes, nativeCurves:lengths.length, nativeRecordings:recordings.length, warnings};
 }
 
