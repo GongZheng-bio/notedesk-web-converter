@@ -6,27 +6,105 @@ import {imageSize} from './image-size.js';
 const name=PDFName.of;
 const get=(dict,key)=>dict?.lookup(name(key));
 function check(ok) { if(!ok) throw Error('Unsupported PDF graphics'); }
-function numbers(array) { return array?.asArray?.().map(v=>v.asNumber()) ?? []; }
-function annotationColor(dict) { const c=numbers(get(dict,'C')); return c.length===3 ? hex(c) : '#000000'; }
-function annotationOpacity(dict) { const n=get(dict,'CA'); return n ? Math.max(0,Math.min(1,n.asNumber())) : 1; }
-function annotationObjects(pdf,page,box,rotation,add) {
-  const annots=page.node.lookup(name('Annots')); if(!annots?.asArray) return; const remaining=[];
-  // Annotation coordinates use the unrotated PDF page space. Convert to the
-  // same top-left origin used by content-stream objects, then let add() apply
-  // the page rotation exactly once.
-  const toPoint=(x,y)=>[x,box.height-y];
-  for(const ref of annots.asArray()) {
-    const d=pdf.context.lookup(ref), subtype=String(get(d,'Subtype')); let item=null;
-    const width=get(d,'BS')?.lookup(name('W'))?.asNumber()??1;
-    if(subtype==='/Ink') { const paths=(get(d,'InkList')?.asArray?.()??[]).map(row=>{const n=numbers(row);check(n.length>=4&&n.length%2===0);return n.reduce((a,v,i)=>{if(i%2===0)a.push(toPoint(v,n[i+1]));return a},[])}); const points=paths.flat(); if(points.length>1)item=stroke(points,points.map(()=>width),annotationColor(d),annotationOpacity(d)); }
-    else if(subtype==='/Line') { const n=numbers(get(d,'L')); if(n.length===4){const points=[toPoint(n[0],n[1]),toPoint(n[2],n[3])];item=stroke(points,points.map(()=>width),annotationColor(d),annotationOpacity(d));} }
-    else if(subtype==='/Square'||subtype==='/Circle') { const r=numbers(get(d,'Rect')); if(r.length===4){const a=toPoint(r[0],r[3]),b=toPoint(r[2],r[1]),l=Math.min(a[0],b[0]),t=Math.min(a[1],b[1]),rr=Math.max(a[0],b[0]),bb=Math.max(a[1],b[1]),points=[]; if(subtype==='/Circle')for(let i=0;i<48;i++){const z=i*Math.PI/24;points.push([(l+rr)/2+(rr-l)/2*Math.cos(z),(t+bb)/2+(bb-t)/2*Math.sin(z)])}else points.push([l,t],[rr,t],[rr,bb],[l,bb]);item={kind:'shape',shapeType:subtype==='/Circle'?'ellipse':'rectangle',rect:[l,t,rr,bb],points,closed:true,width,color:annotationColor(d),opacity:annotationOpacity(d),fill:annotationColor(d),fillOpacity:get(d,'IC')?annotationOpacity(d):0};}}
-    if(item){add(item,0,0);continue} remaining.push(ref);
+function numbers(array) {
+  check(array.size()<=8192);
+  return array.asArray().map((_,i)=>array.lookup(i).asNumber());
+}
+function annotationPaths(d,box,rotation) {
+  const type=String(get(d,'Subtype'));
+  check(['/Ink','/Line','/Square','/Circle','/PolyLine','/Polygon'].includes(type));
+  // Preserve custom appearances, comments, hidden marks and decorated borders.
+  check(!['AP','OC','LE','IC','BE','RD','Popup','Contents','IRT','A','AA','Cap','LL','Measure'].some(k=>get(d,k)));
+  check(!((get(d,'F')?.asNumber()??0)&~4));
+  const bs=get(d,'BS'),border=get(d,'Border');
+  check(!get(bs,'D') && (!get(bs,'S') || String(get(bs,'S'))==='/S'));
+  const legacy=border?numbers(border):[0,0,1];
+  check(legacy.length===3 && !legacy[0] && !legacy[1]);
+  const width=get(bs,'W')?.asNumber()??legacy[2], opacity=get(d,'CA')?.asNumber()??1;
+  check(width>0 && width<=100 && opacity>0 && opacity<=1);
+  const c=get(d,'C')?numbers(get(d,'C')):[0];
+  check([1,3].includes(c.length)&&c.every(n=>n>=0&&n<=1));
+  const color=hex(c.length===1?[c[0],c[0],c[0]]:c);
+  const {width:w,height:h}=box;
+  function point(x,y) {
+    check(x>=0&&x<=w&&y>=0&&y<=h);
+    if(rotation===90) return [y,x];
+    if(rotation===180) return [w-x,y];
+    if(rotation===270) return [h-y,w-x];
+    return [x,h-y];
   }
-  if(remaining.length)page.node.set(name('Annots'),pdf.context.obj(remaining));else page.node.delete(name('Annots'));
+  function path(row) {
+    const n=numbers(row);
+    check(n.length>=4 && n.length%2===0);
+    return Array.from({length:n.length/2},(_,i)=>point(n[2*i],n[2*i+1]));
+  }
+  if(type==='/Ink') {
+    const list=get(d,'InkList');
+    check(list.size()>0&&list.size()<=1500);
+    let total=0;
+    return list.asArray().map((_,i)=>{
+      const row=list.lookup(i);
+      check((total+=row.size())<=200000);
+      return path(row);
+    }).map(ink);
+  }
+  function ink(points) { return stroke(points,points.map(()=>width),color,opacity); }
+  if(type==='/Line') {
+    const points=path(get(d,'L'));
+    check(points.length===2);
+    return [ink(points)];
+  }
+  if(type==='/PolyLine'||type==='/Polygon') {
+    const points=path(get(d,'Vertices'));
+    if(type==='/Polygon') points.push(points[0]);
+    return [ink(points)];
+  }
+  const rect=numbers(get(d,'Rect'));
+  // PDF Rect describes the outer edges. Native strokes straddle the path.
+  const [l,b,r,t]=rect.map((v,i)=>v+(i<2?width:-width)/2);
+  check(rect.length===4&&r>l&&t>b);
+  const points=type==='/Square'?[point(l,b),point(r,b),point(r,t),point(l,t)]:
+    Array.from({length:96},(_,i)=>{
+      const a=i*Math.PI/48;
+      return point((l+r+(r-l)*Math.cos(a))/2,(b+t+(t-b)*Math.sin(a))/2);
+    });
+  return [ink([...points,points[0]])];
 }
 
+// Parse annotations separately. A failed content stream must never consume
+// annotations or use byte offset zero as a placeholder for their paint commands.
+function liftAnnotations(pdf,page,capacity) {
+  const list=page.node.Annots();
+  if(!list?.size()||list.size()>5000) return [];
+  const box=page.getMediaBox(),crop=page.getCropBox(),rotation=(page.getRotation().angle%360+360)%360;
+  check([0,90,180,270].includes(rotation)&&!get(page.node,'UserUnit')&&!box.x&&!box.y&&!crop.x&&!crop.y&&crop.width===box.width&&crop.height===box.height);
+  const items=[],remaining=[];
+  let budget=100000;
+  for(const ref of list.asArray()) {
+    try {
+      check(budget>0&&items.length<capacity);
+      const paths=annotationPaths(pdf.context.lookup(ref),box,rotation);
+      budget-=paths.reduce((sum,p)=>sum+p.points.length,0);
+      check(budget>=0&&items.length+paths.length<=capacity);
+      items.push(...paths);
+    } catch { remaining.push(ref); }
+  }
+  if(items.length) page.node.set(name('Annots'),pdf.context.obj(remaining));
+  return items;
+}
 
+// Subdivide until the control points are within 0.25 pt of the linear cubic.
+function flattenCurve(path,a,b,c,d,depth=0) {
+  check(path.length<4096 && depth<=12);
+  if(a.every((v,i)=>Math.abs(3*b[i]-2*v-d[i])<=.75 && Math.abs(3*c[i]-v-2*d[i])<=.75)) {
+    path.push(d);
+    return;
+  }
+  const mid=(p,q)=>[(p[0]+q[0])/2,(p[1]+q[1])/2];
+  const ab=mid(a,b),bc=mid(b,c),cd=mid(c,d),left=mid(ab,bc),right=mid(bc,cd),center=mid(left,right);
+  flattenCurve(path,a,ab,left,center,depth+1);
+  flattenCurve(path,center,right,cd,d,depth+1);
+}
 async function unpack(stream,limit) {
   check(stream instanceof PDFRawStream && !get(stream.dict,'DecodeParms'));
   const filter=get(stream.dict,'Filter')?.toString();
@@ -108,7 +186,7 @@ async function lift(pdf,page,cache) {
   const bytes=concat(parts),resources=page.node.Resources();
   const resource=(type,key)=>get(get(resources,type),key.slice(1));
   const stack=[],items=[];
-  annotationObjects(pdf,page,box,rotation,(item,from,to)=>items.push({item,from,to}));
+
   let g={sx:1,sy:1,x:0,y:0,ink:'#000000',fill:'#000000',width:1};
   let args=[],start,textStart=null,shown=false,tm,path=[],simple=true;
   const point=(x,y)=>[g.x+x*g.sx,box.height-g.y-y*g.sy];
@@ -160,24 +238,24 @@ async function lift(pdf,page,cache) {
       case 'm': nums(2);if(path.length>1) simple=false;if(simple) path=[];path.push(point(x,y));break;
       case 'l': nums(2);check(path.length);path.push(point(x,y));break;
       case 're':
-        nums(4); check(x>=0&&y>=0&&z>0&&t>0&&z<1e6&&t<1e6);
-        path=[point(x,y),point(x+z,y),point(x+z,y+t),point(x,y+t)]; simple=false; break;
-      case 'c':
-        nums(6); simple=false; path.push(point(x,y),point(z,t),point(u,v)); break;
-      case 'h': nums(0);simple=false;break;
-      case 'S': case 'B': case 'f': case 'F': case 'b': case 's': case 'f*': case 'B*': {
+        nums(4);
+        if(path.length) simple=false;
+        path.push(point(x,y),point(x+z,y),point(x+z,y+t),point(x,y+t),point(x,y));
+        break;
+      case 'c': case 'v': case 'y': {
+        nums(op==='c'?6:4);check(path.length);
+        const p=path.at(-1),q=op==='v'?p:point(x,y),r=op==='v'?point(x,y):point(z,t),last=op==='c'?point(u,v):point(z,t);
+        if(simple) flattenCurve(path,p,q,r,last);
+        break;
+      }
+      case 'h': nums(0);check(path.length);path.push(path[0]);break;
+      case 'n': nums(0);path=[];simple=true;break;
+      case 'S': case 'B': case 'f': case 'F': case 'b': case 's': case 'f*': case 'B*': case 'b*': {
         nums(0);check(path.length);
         const width=g.width*g.sx;
-        if(['B','b','f','F'].includes(op)&&path.length>=9&&path.length<=16&&path.every(inside)&&g.sx===g.sy) {
-          const vertices=path.filter((_,i)=>i%3===2);
-          if(vertices.length>=3) {
-            const xs=vertices.map(p=>p[0]), ys=vertices.map(p=>p[1]);
-            add({kind:'shape',shapeType:'ellipse',rect:[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)],points:vertices,closed:true,width,color:g.ink,opacity:1,fill:g.fill,fillOpacity:1},at,end);
-          }
-        } else if(['B','b'].includes(op)&&path.length===4&&path.every(inside)&&g.sx===g.sy) {
-          const xs=path.map(p=>p[0]), ys=path.map(p=>p[1]);
-          add({kind:'shape',shapeType:'rectangle',rect:[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)],points:path,closed:true,width, color:g.ink,opacity:1,fill:g.fill,fillOpacity:1},at,end);
-        } else if(op==='S'&&simple&&path.length>=2&&path.length<=4096&&path.every(inside)&&g.sx===g.sy&&width>0&&width<=100) {
+        if(op==='s') path.push(path[0]);
+        // Preserve filled paths including compound glyphs and holes.
+        if((op==='S'||op==='s')&&simple&&path.length>=2&&path.length<=4096&&path.every(inside)&&g.sx===g.sy&&width>0&&width<=100) {
           add(stroke(path,path.map(()=>width),g.ink,1),at,end);
         }
         path=[];simple=true;break;
@@ -241,6 +319,9 @@ export async function liftPdfObjects(model,pdf) {
   let unchanged=0;
   for(const [i,page] of model.pages.entries()) {
     page.annotations=await lift(pdf,pdf.getPage(i),cache).catch(()=>[]);
+    try {
+      page.annotations.push(...liftAnnotations(pdf,pdf.getPage(i),1500-page.annotations.length));
+    } catch { /* Leave an unreadable annotation array intact. */ }
     if(!page.annotations.length) unchanged++;
   }
   model.warnings=[];

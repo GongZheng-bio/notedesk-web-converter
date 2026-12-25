@@ -72,26 +72,70 @@ for(const [target,read] of Object.entries({goodnotes:importGoodNotes,note:import
 }
 
 async function annotationSample() {
-  const pdf=await PDFDocument.create();
-  const page=pdf.addPage([400,300]);
-  const c=pdf.context;
-  page.node.set(PDFName.of('Contents'),c.register(c.flateStream(new Uint8Array())));
-  const annots=[
-    c.obj({Type:'Annot',Subtype:'Ink',InkList:[[40,40,80,80,120,40]],C:[1,0,0],BS:{W:3}}),
-    c.obj({Type:'Annot',Subtype:'Line',L:[150,50,250,50],C:[0,0,1],BS:{W:2}}),
-    c.obj({Type:'Annot',Subtype:'Square',Rect:[260,40,320,100],C:[0,1,0],BS:{W:2}}),
-    c.obj({Type:'Annot',Subtype:'Circle',Rect:[330,40,390,100],C:[1,0,1],BS:{W:2}}),
-  ];
-  page.node.set(PDFName.of('Annots'),c.obj(annots.map(x=>c.register(x))));
-  return new File([await pdf.save()],'annots.pdf');
+  const pdf=await PDFDocument.create(),c=pdf.context;
+  for(const angle of [0,90,180,270]) {
+    const page=pdf.addPage([400,300]);
+    page.setRotation(degrees(angle));
+    const marks=[
+      {Subtype:'Ink',Rect:[30,30,130,90],InkList:[[40,40,60,80],[90,80,120,40]]},
+      {Subtype:'Line',L:[150,50,250,50],Rect:[145,45,255,55]},
+      {Subtype:'Square',Rect:[260,40,320,100]},
+      {Subtype:'Circle',Rect:[330,40,390,100]},
+      {Subtype:'PolyLine',Vertices:[40,120,60,150,80,120],Rect:[35,115,85,155]},
+      {Subtype:'Polygon',Vertices:[150,120,170,150,190,120],Rect:[145,115,195,155]},
+      {Subtype:'Square',Rect:[240,120,300,150],IC:[0,1,0]},
+      {Subtype:'Ink',Rect:[10,10,20,20],InkList:[[10,10,20,20],[10]]},
+    ];
+    page.node.set(PDFName.of('Annots'),c.obj(marks.map(mark=>c.register(c.obj({Type:'Annot',C:[1,0,0],BS:{W:3},...mark})))));
+    if(angle!==0) page.node.set(PDFName.of('Contents'),c.register(c.flateStream(angle===90?'q 0 0 100 200 re W n Q':'q 0 0 1 rg 20 200 30 30 re f Q')));
+  }
+  return new File([await pdf.save()],'marks.pdf');
 }
-test('PDF annotation extraction',async()=>{
-  const source=await annotationSample();
-  const bytes=new Uint8Array(await source.arrayBuffer());
+async function extract(file) {
+  const bytes=new Uint8Array(await file.arrayBuffer());
   const pdf=await readPdf(bytes);
-  const model=documentModel('annots',pdf.getPages().map((p,index)=>sheet(pageSize(p),{pdf,index})),bytes);
+  const model=documentModel('marks',pdf.getPages().map((p,index)=>sheet(pageSize(p),{pdf,index})),bytes);
   await liftPdfObjects(model,pdf);
-  assert.deepEqual(model.pages[0].annotations.map(x=>x.kind),['stroke','stroke','shape','shape']);
-  assert.equal(model.pages[0].annotations[2].shapeType,'rectangle');
-  assert.equal(model.pages[0].annotations[3].shapeType,'ellipse');
+  return model.pages;
+}
+test('marks on blank and clipped pages preserve unrelated content and malformed annotations',async()=>{
+  const pages=await extract(await annotationSample());
+  for(const p of pages) {
+    const node=p.paper.pdf.getPage(p.paper.index).node;
+    assert.equal(node.Annots().size(),2);
+    assert.ok(node.Annots().lookup(0).has(PDFName.of('IC')));
+    assert.equal(p.annotations.length,7);
+  }
+  assert.equal(streamText(pages[1].paper),'q 0 0 100 200 re W n Q');
+  assert.equal(streamText(pages[2].paper),'q 0 0 1 rg 20 200 30 30 re f Q');
+});
+for(const [target,read] of Object.entries({goodnotes:importGoodNotes,note:importNotability,freenotes:importFreeNotes})) {
+  test('independent annotation strokes on four rotations: '+target,async()=>{
+    const file=await annotationSample(),expected=await extract(file);
+    const out=await convert(file,target,{editablePdf:true});
+    const {pages}=await read(await unzip(out.bytes),'marks');
+    assert.equal(pages.length,4);
+    for(const [i,p] of pages.entries()) {
+      assert.equal(p.annotations.length,7);
+      assert.deepEqual(p.annotations[0].points[0].map(Math.round),[[40,260],[40,40],[360,40],[260,360]][i]);
+      for(const [j,obj] of p.annotations.entries()) {
+        assert.equal(obj.kind,'stroke');
+        assert.equal(obj.color,'#ff0000');
+        const actual=obj.points, reference=expected[i].annotations[j].points;
+        assert.equal(actual.length,reference.length);
+        actual.forEach((pt,k)=>pt.forEach((v,n)=>assert.ok(Math.abs(v-reference[k][n])<2.1)));
+      }
+    }
+  });
+}
+test('curved outlines and rectangles become strokes while arbitrary fills are preserved',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([400,300]);
+  const fill='20 20 m 40 30 l 80 20 l 90 40 l 50 60 l 40 70 l 20 80 l 10 70 l 15 50 l f';
+  page.node.set(PDFName.of('Contents'),pdf.context.register(pdf.context.flateStream(
+    '10 100 m 10 200 110 200 110 100 c S 120 100 m 140 180 170 100 v S 210 100 m 210 150 280 100 y S 300 100 50 70 re S '+fill)));
+  const [p]=await extract(new File([await pdf.save()],'paths.pdf'));
+  assert.equal(p.annotations.length,4);
+  assert.ok(p.annotations[0].points.some(([x,y])=>x===60&&y===125));
+  assert.deepEqual(p.annotations[3].points.at(-1),[300,200]);
+  assert.ok(streamText(p.paper).includes(fill));
 });
