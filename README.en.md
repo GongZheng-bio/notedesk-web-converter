@@ -1,14 +1,14 @@
-# NoteDesk — Goodnotes, Notability, FreeNotes, Huawei Notes & PDF Converter
+# NoteDesk — MarginNote, Goodnotes, Notability, FreeNotes, Huawei Notes & PDF Converter
 
 **English** · [简体中文](./README.md)
 
 [**Open the free note converter**](https://gongzheng-bio.github.io/notedesk-web-converter/?lang=en)
 
-Move Huawei Notes notebooks to Goodnotes, Notability or FreeNotes, or export them to PDF. NoteDesk converts multiple files in your browser. Your notes stay on your device.
+Move MarginNote, Huawei Notes, Goodnotes, Notability or FreeNotes notebooks between formats, or export them to PDF. NoteDesk converts multiple files in your browser. Your notes stay on your device.
 
 ## Supported formats
 
-Each of these five formats can be used as input or output. Huawei Notes export is experimental. For large files, convert one at a time on a computer and download each result promptly. File capacity depends on available memory and content. Unpacking notebooks and creating ZIP archives are still subject to a 256 MB limit.
+Each of these six formats can be used as input or output. Huawei Notes and MarginNote export are experimental. For large files, convert one at a time on a computer and download each result promptly. File capacity depends on available memory and content. Unpacking notebooks and creating ZIP archives are still subject to a 256 MB limit.
 
 | Format | File extension |
 | --- | --- |
@@ -17,6 +17,7 @@ Each of these five formats can be used as input or output. Huawei Notes export i
 | FreeNotes (自由笔记) | `.freenotes` |
 | <img src="./src/icons/hinote.png" width="20" alt=""> Huawei Notes (华为笔记) | `.hinote` |
 | PDF | `.pdf` |
+| MarginNote (experimental) | `.marginpkg` |
 
 ## Huawei Notes (.hinote)
 
@@ -24,6 +25,15 @@ Each of these five formats can be used as input or output. Huawei Notes export i
 - **To Huawei Notes** — Choose **Huawei Notes (beta)**. By default, NoteDesk preserves layer order by merging some strokes into the background. Enable **Prefer editable Huawei ink (experimental)** to keep more strokes editable. They may cover text or images.
 
 **Importing the generated files on Huawei devices remains unverified.** Keep the originals and test a small notebook before migrating a collection.
+
+## MarginNote (.marginpkg, experimental)
+
+- **From MarginNote** — Add a `.marginpkg` Study Set backup and choose PDF, Goodnotes, Notability, FreeNotes or Huawei Notes. Source PDFs become page backgrounds. Card text, some handwriting, mind map nodes and connectors are reconstructed where the source data can be read.
+- **To MarginNote** — NoteDesk creates an experimental single document `.marginpkg` package. Text boxes are written as MarginNote cards. Handwriting and images remain on the PDF pages.
+- Multi document Study Sets, independent media cards, recordings, native mind map objects and every database relationship are not fully preserved. Mind maps are rebuilt visually, so node positions can change and destination apps do not receive native MarginNote nodes.
+- Browsers cannot reproduce the 64 bit document identifier created by MarginNote's native PDF importer. The first open may require **Relink source file** in MarginNote to choose the matching PDF.
+
+**MarginNote conversion is for experiments and small migrations.** Keep the original `.marginpkg` and source notes. Check pages, text, handwriting, mind map connectors and editability in the destination app before migrating a collection.
 
 ## Convert your first notebook
 
@@ -41,4 +51,4 @@ The default language is Simplified Chinese. Select **English** at the top right 
 
 ## Free access
 
-If you paid someone for this tool or its link, request a refund from the seller or platform. The official Xiaohongshu (RED) account is **洋葱** (UID 172337159).
+NoteDesk is a free project. Use the public version linked from this repository.

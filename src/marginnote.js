@@ -1,0 +1,153 @@
+import {findBlanks,insertBlanks,mindPage} from './margin-layout.js';
+import initSqlJs from './vendor/sql-wasm-inline.js';
+import {documentModel, sheet, stroke} from './model.js';
+import {keyedValues} from './objects.js';
+import {Wire} from './wire.js';
+import {liftPdfObjects} from './pdf-objects.js';
+import {readPdf, pageSize} from './pdf.js';
+export {exportMarginNote} from './marginnote-export.js';
+
+const view = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+// PencilKit wrd v1. Each point starts with two little-endian floats.
+export function pencilPaths(bytes) {
+  if (bytes[4]!==1 || bytes[5]!==0) throw Error('未知绘图版本');
+  const drawing=new Wire(bytes.subarray(6));
+  const inks=drawing.all(4).map(raw=>new Wire(raw).sub(1));
+  let remaining=1000000;
+  return drawing.all(5).map(raw=>{
+    const s=new Wire(raw), path=s.sub(5), matrix=s.sub(7), ink=inks[s.num(4)];
+    const n=path.num(3), data=view(path.data(7)), stride=data.byteLength/n;
+    if(!Number.isInteger(n)||n<1||n>100000||(remaining-=n)<0||![12,14,16,18,20].includes(stride)||!ink) throw Error('未知笔画格式');
+    const a=matrix.num(1,1), b=matrix.num(2), c=matrix.num(3), d=matrix.num(4,1);
+    const width=view(path.data(6)).getFloat32(0,true)*Math.hypot(a,b);
+    const points=Array.from({length:n},(_,i)=>{
+      const x=data.getFloat32(i*stride,true), y=data.getFloat32(i*stride+4,true);
+      return [a*x+c*y+matrix.num(5), b*x+d*y+matrix.num(6)];
+    });
+    const color='#'+[1,2,3].map(k=>Math.round(Math.max(0,Math.min(1,ink.num(k)))*255).toString(16).padStart(2,'0')).join('');
+    return stroke(points,points.map(()=>width),color,Math.max(0,Math.min(1,ink.num(4,1))));
+  });
+}
+
+// Preserve relative placement inside each drawing, including negative margins.
+function drawingPage(paths) {
+  let l=Infinity,t=Infinity,r=-Infinity,b=-Infinity;
+  for(const line of paths) for(const [x,y] of line.points) {
+    l=Math.min(l,x); t=Math.min(t,y); r=Math.max(r,x); b=Math.max(b,y);
+  }
+  const scale=Math.min(2,535/Math.max(1,r-l),780/Math.max(1,b-t));
+  for(const line of paths) {
+    line.points=line.points.map(([x,y])=>[30+(x-l)*scale,30+(y-t)*scale]);
+    line.width*=scale;
+  }
+  return sheet([595,842],null,paths);
+}
+
+function bounds(lines) {
+  let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+  for(const line of lines) for(const [x,y] of line.points) {
+    left=Math.min(left,x);top=Math.min(top,y);right=Math.max(right,x);bottom=Math.max(bottom,y);
+  }
+  return {left,top,right,bottom};
+}
+
+async function appendNotes(db,pages,warnings,documents) {
+  const query=sql=>db.exec(sql)[0]?.values??[];
+  const books=new Map();
+  for(const [short,long,title] of query('SELECT ZMD5,ZMD5LONG,ZTITLE FROM ZBOOKCONFIG')) {
+    const matches=documents.filter(d=>d.name===title);
+    if(!matches.length) matches.push(...documents.filter(d=>d.name===title?.replace(/ \d+$/,'')));
+    if(matches.length===1) for(const key of [short,long]) if(key) books.set(key,matches[0]);
+  }
+  const blanks=findBlanks(query,books),groups=new Map(),nodes=new Map(),seen=new Set();
+  for(const [type,topic,id,book,no,end,title,quote,note,links,parent,pos] of query('SELECT ZTYPE,ZTOPICID,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZNOTETITLE,ZHIGHLIGHT_TEXT,ZNOTES_TEXT,ZMINDLINKS,ZGROUPNOTEID,ZSTARTPOS FROM ZBOOKNOTE WHERE ZTYPE IN (7,256) ORDER BY ZTYPE DESC,CASE WHEN length(ZGROUPNOTEID)>0 THEN 1 ELSE 0 END,Z_PK')) {
+    const parts=[...new Set([title,quote,note].map(s=>s?.trim()).filter(Boolean))];
+    const key=JSON.stringify([book,no,parts]);
+    if((!parts.length&&!links)||(type===7&&seen.has(key))) continue;
+    seen.add(key);
+    if(parent&&nodes.has(parent)&&parts.every(s=>nodes.get(parent).body.includes(s))) continue;
+    const doc=books.get(book);
+    const ref=doc?.pages[no-1]?'文档 '+doc.number+' · 第 '+no+(end>no?'–'+end:'')+' 页 · 合订第 '+(doc.start+no)+' 页':no?'原文第 '+no+' 页':'独立节点';
+    const node={id,source:doc?.pages[no-1],sourceY:Number(pos?.split(',')[1]),title:parts.shift(),body:parts.join('\n'),ref,links:links?.split('|').filter(Boolean)??[],drawings:[]};
+    nodes.set(id,node);
+    if(!groups.has(topic)) groups.set(topic,[]);
+    groups.get(topic).push(node);
+  }
+  let failed=0,placed=0,attached=0;
+  const pending=new Map(),fallback=[];
+  for(const [type,book,no,parent,raw] of query('SELECT n.ZTYPE,n.ZBOOKMD5,n.ZSTARTPAGE,n.ZGROUPNOTEID,(SELECT ZDATA FROM ZMEDIA WHERE ZMD5=substr(n.ZMEDIA_LIST,1,32) LIMIT 1) FROM ZBOOKNOTE n WHERE ZTYPE IN (3,4) AND length(ZMEDIA_LIST)>0')) {
+    let lines;
+    try {
+      const root=keyedValues(raw).root,data=root?.['NS.data']??root;
+      if(!(data instanceof Uint8Array)||data[0]!==119||data[1]!==114||data[2]!==100||data[3]!==240) throw Error();
+      lines=pencilPaths(data);
+    } catch {failed++;continue;}
+    if(!lines.length) continue;
+    const {left,top,right,bottom}=bounds(lines);
+    const blank=blanks.get(book+'/'+no);
+    if(type===3&&blank&&bottom<=0&&left>=0) {
+      const page=blank.page;
+      if(!pending.has(page)) pending.set(page,new Map());
+      const gaps=pending.get(page);
+      if(!gaps.has(no)) gaps.set(no,{...blank,scale:1,lines:[]});
+      const gap=gaps.get(no);
+      gap.scale=Math.min(gap.scale,(page.size[0]-5)/right,blank.height/-top);
+      gap.lines.push(...lines);
+    } else if(type===4&&nodes.has(parent)) {
+      const scale=Math.min(1,300/Math.max(1,right-left),500/Math.max(1,bottom-top));
+      nodes.get(parent).drawings.push({lines,left,top,scale,h:(bottom-top)*scale});attached++;
+    } else fallback.push(lines);
+  }
+  for(const [page,map] of pending) {
+    const gaps=[...map.values()];
+    if(await insertBlanks(page,gaps)) placed+=gaps.length;
+    else fallback.push(...gaps.map(g=>g.lines));
+  }
+  if(placed) warnings.push(placed+' 段手写回填原文留白，超宽内容等比缩小');
+  if(attached) warnings.push(attached+' 组手写随脑图节点排版');
+  if(failed) warnings.push(failed+' 组绘图未能提取');
+  for(const group of groups.values()) {
+    const map=await mindPage(group);
+    for(const n of group) if(n.source) {
+      const p=n.source;
+      const y=Number.isFinite(n.sourceY)?p.originalHeight-n.sourceY:30;
+      const anchor=y+(pending.get(p)?[...pending.get(p).values()].reduce((a,g)=>a+(g.at<=y?g.height:0),0):0);
+      const tags=p.links??=[];
+      let top=Math.min(p.size[1]-22,Math.max(4,anchor));
+      while(tags.some(t=>Math.abs(t.rect[1]-top)<20)) top+=20;
+      if(top>p.size[1]-20) top=4;
+      const rect=[8,top,68,top+18];
+      p.annotations.push({kind:'text',text:'M'+(pages.length+1)+'·'+n.number,rect,fontKey:'Helvetica',fontSize:10,color:'#146482',opacity:1});
+      tags.push({rect,target:pages.length,area:n.card});
+      (map.links??=[]).push({rect:n.card,target:pages.indexOf(p),area:[0,Math.max(0,top-80),p.size[0],Math.min(p.size[1],top+240)]});
+    }
+    pages.push(map);
+    warnings.push(group.length+' 张卡片、'+map.mindLinks.length+' 条连线按层级重排，页码对应原文，PDF 跳转取决于阅读器，连线不会随节点移动');
+  }
+  for(const lines of fallback) pages.push(drawingPage(lines));
+  if(fallback.length) warnings.push(fallback.length+' 组手写无法定位，保留为附页');
+}
+
+export async function importMarginNote(files,name,{editable=false,linkedPdf=false}={}) {
+  const pdfs=[...files].filter(([path,b])=>path.toLowerCase().endsWith('.pdf')&&b?.length).sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}));
+  if(!pdfs.length) throw Error('MarginNote 备份中没有可读取的 PDF 文档');
+  const pages=[], warnings=[], documents=[];
+  for(const [path,bytes] of pdfs) {
+    const pdf=await readPdf(bytes);
+    const local=pdf.getPages().map((p,index)=>sheet(pageSize(p),{pdf,index}));
+    if(editable) await liftPdfObjects({pages:local},pdf,{trimFonts:true});
+    for(const p of local) p.originalHeight=p.size[1];
+    documents.push({name:path.split('/').pop().slice(0,-4),pages:local,start:pages.length,number:documents.length+1});
+    pages.push(...local);
+  }
+  const sourcePages=pages.length;
+  if(editable||linkedPdf) {
+    if(editable) warnings.push('未能提取的正文保留在底图，字体和排版可能变化');
+    const SQL=globalThis.process?.versions?.node ? await (await import('sql.js/dist/sql-wasm-inline.js')).default() : await initSqlJs();
+    for(const [path,bytes] of files) if(path.toLowerCase().endsWith('.marginnotes')) {
+      const db=new SQL.Database(bytes);
+      try {db.run('PRAGMA query_only=ON');await appendNotes(db,pages,warnings,documents);} finally {db.close();}
+    }
+  } else warnings.push('仅导入源 PDF，未提取数据库批注');
+  return {...documentModel(name,pages),sourceFormat:'marginpkg',sourcePages,warnings};
+}

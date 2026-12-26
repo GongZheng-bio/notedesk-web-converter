@@ -17,7 +17,7 @@ const readers = {note:importNotability,goodnotes:importGoodNotes,freenotes:impor
 
 test('HiNote conversion directions, pages sorted by number, deleted pages ignored',async()=>{
   assert.equal(sourceKind('文档.HINOTE'),'hinote');
-  assert.deepEqual(targets('hinote'),['pdf','goodnotes','note','freenotes']);
+  assert.deepEqual(targets('hinote'),['pdf','goodnotes','note','freenotes','marginpkg']);
   for (const kind of targets('hinote')) assert.ok(targets(kind).includes('hinote'));
   const bytes=zipStore([root,['pages/a.jhinote',record(2)],['pages/b.jhinote',record(1,{pageRatio:1})],['pages/c.jhinote',record(3,{isDelete:1})]]);
   const pdf=await readPdf((await convert(new File([bytes],'x.hinote'),'pdf')).bytes);

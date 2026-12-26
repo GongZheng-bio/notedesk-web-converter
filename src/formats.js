@@ -1,6 +1,6 @@
-export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', freenotes: '自由笔记'};
+export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', freenotes: '自由笔记', marginpkg: 'MarginNote（实验）'};
 export const inputFormats = {...formats, hinote:'华为笔记'};
-export const preferredTarget = {hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes'};
+export const preferredTarget = {hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes', marginpkg:'goodnotes'};
 export function sourceKind(name) {
   const extension = name.split('.').pop().toLowerCase();
   return name.includes('.') && Object.hasOwn(inputFormats, extension) ? extension : null;

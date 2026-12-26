@@ -152,11 +152,11 @@ async function picture(obj) {
 // Only accept a small graphics language. Any unknown command aborts the page
 // before replacing Contents. Each token's byte offset maps to the original stream.
 function* tokens(s) {
-  const token=/%[^\r\n]*|[\x00\t\n\f\r ]+|<([0-9a-fA-F\s]*)>|\((?:[^()\\]|\\[()\\])*\)|\[\s*\]|\/?[a-zA-Z0-9_.+*-]+/y;
+  const token=/%[^\r\n]*|[\x00\t\n\f\r ]+|<([0-9a-fA-F\s]*)>|\((?:[^()\\]|\\[()\\])*\)|\[(?:\s*<[0-9a-fA-F\s]*>(?:[+-]?[0-9.]+)?)*\s*\]|\/?[a-zA-Z0-9_.+*-]+/y;
   let pos=0,count=0;
   while(pos<s.length) {
     const match=token.exec(s);
-    check(match && ++count<=120000);
+    check(match && ++count<=1600000);
     const raw=match[0],start=pos;
     pos=token.lastIndex;
     if(raw.startsWith('%')||!raw.trim()||raw.startsWith('\0')) continue;
@@ -171,13 +171,93 @@ function* tokens(s) {
   }
 }
 const hex=values=>'#'+values.map(v=>Math.round(v*255).toString(16).padStart(2,'0')).join('');
+// Identity-H uses two-byte character IDs. Only lift complete mappings with
+// known advances, so undecodable runs keep their embedded PDF font.
+// Read the PostScript name from the embedded sfnt name table. PDF BaseFont
+// names may have subset prefixes, escaped spaces or lossy non-ASCII names.
+function rangesRaw(cmap) { return [...cmap.matchAll(/<([\da-f]{4})>\s*<([\da-f]{4})>\s*<([\da-f]{4,})>/gi)].map(m=>[parseInt(m[1],16),parseInt(m[2],16),parseInt(m[3],16)]); }
+function sfntPostScriptName(bytes) {
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  check(bytes.length>=12);
+  const count=view.getUint16(4);check(count<=256 && 12+16*count<=bytes.length);
+  for(let i=0;i<count;i++) {
+    const at=12+16*i;
+    if(new TextDecoder().decode(bytes.subarray(at,at+4))!=='name') continue;
+    const offset=view.getUint32(at+8),length=view.getUint32(at+12);
+    check(offset+length<=bytes.length && length>=6);
+    const records=view.getUint16(offset+2),base=offset+view.getUint16(offset+4);
+    check(6+records*12<=length);
+    let candidate;
+    for(let j=0;j<records;j++) {
+      const pos=offset+6+12*j,platform=view.getUint16(pos),id=view.getUint16(pos+6);
+      if(id!==6 || ![0,1,3].includes(platform)) continue;
+      const size=view.getUint16(pos+8),start=base+view.getUint16(pos+10);
+      check(start>=offset && start+size<=offset+length && size<=512);
+      const name=new TextDecoder(platform===1?'latin1':'utf-16be').decode(bytes.subarray(start,start+size));
+      if(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}$/.test(name)) {
+        if(platform===3) return name;
+        candidate=name;
+      }
+    }
+    if(candidate) return candidate;
+  }
+}
+async function pdfFontName(font,descendant) {
+  const descriptor=get(descendant,'FontDescriptor');
+  const stream=get(descriptor,'FontFile2');
+  if(stream) {
+    const embedded=await unpack(stream,16*1024*1024);
+    const actual=sfntPostScriptName(embedded);
+    if(actual) return actual;
+  }
+  const raw=String(get(descriptor,'FontName')??get(descendant,'BaseFont')??get(font,'BaseFont')).replace(/^\//,'').replace(/#[0-9a-f]{2}/gi,x=>String.fromCharCode(parseInt(x.slice(1),16))).replace(/^[A-Z]{6}\+/, '');
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}$/.test(raw)?raw:undefined;
+}
+async function cidMetrics(font) {
+  check(String(get(font,'Encoding'))==='/Identity-H');
+  const cmap=new TextDecoder().decode(await unpack(get(font,'ToUnicode'),2**20));
+  const chars=new Map(), charFonts=new Map(), widths=new Map(), cidFonts=new Map();
+  let budget=65536;
+  for(const [,kind,body] of cmap.matchAll(/beginbf(char|range)([\s\S]*?)endbf\1/g)) {
+    const pattern=kind==='char'?/<([\da-f]{4})>\s*<([\da-f]{4})>/gi:/<([\da-f]{4})>\s*<([\da-f]{4})>\s*<([\da-f]{4})>/gi;
+    const fonts=kind==='range'?/<([\da-f]{4})>[\s\S]*?<([\da-f]{4})>[\s\S]*?<([0-9a-fA-F]{4,})>/g:null;
+    if(kind==='char') for(const m of body.matchAll(/<([\da-f]{4})>\s*<([\da-f]{4})>/gi)) { const cp=parseInt(m[2],16); if(cp<0xd800||cp>0xdfff) charFonts.set(parseInt(m[1],16),String.fromCharCode(cp)); }
+    check(!body.includes('['));
+    for(const match of body.matchAll(pattern)) {
+      const first=parseInt(match[1],16),last=kind==='char'?first:parseInt(match[2],16);
+      let code=parseInt(match.at(-1),16);
+      for(let id=first;id<=last;id++,code++) {
+        check(--budget>=0);
+        if(code>=32 && code<65534 && (code<0xd800||code>0xdfff)) chars.set(id,String.fromCharCode(code));
+      }
+    }
+  }
+  const descendant=get(font,'DescendantFonts').lookup(0), w=get(descendant,'W');
+  budget=65536;
+  for(let i=0;i<(w?.size()??0);) {
+    let id=w.lookup(i++).asNumber();
+    const entry=w.lookup(i++);
+    if(entry.asArray) {
+      for(const advance of numbers(entry)) { check(--budget>=0); widths.set(id++,advance); }
+    } else {
+      const last=entry.asNumber(),advance=w.lookup(i++).asNumber();
+      for(;id<=last;id++) { check(--budget>=0); widths.set(id,advance); }
+    }
+  }
+  const fontKey=await pdfFontName(font,descendant).catch(()=>undefined);
+  for(const [start,end,base] of rangesRaw(cmap)) for(let cid=start;cid<=end;cid++) cidFonts.set(cid,String.fromCharCode(base+cid-start));
+  const ranges=[...cmap.matchAll(/<([\da-f]{4})>\s*<([\da-f]{4})>\s*<([\da-f]{4,})>/gi)].map(m=>[parseInt(m[1],16),parseInt(m[2],16),parseInt(m[3],16)]);
+  const fontFor=new Map();for(const [cid,text] of chars){const code=[...text].map(c=>c.codePointAt(0));if(code.length===1)fontFor.set(cid,fontKey);}
+  return {chars,widths,charFonts,cidFonts,fontKey,fontFor,ranges,fallback:get(descendant,'DW')?.asNumber()??1000};
+}
+
 async function lift(pdf,page,cache) {
   const box=page.getMediaBox(),crop=page.getCropBox();
   const rotation=(page.getRotation().angle%360+360)%360;
   check([0,90,180,270].includes(rotation) && !box.x && !box.y && !crop.x && !crop.y && crop.width===box.width && crop.height===box.height);
   check(!get(page.node,'Group') && !get(page.node,'UserUnit'));
   const contents=page.node.Contents(),parts=[];
-  let limit=1024*1024;
+  let limit=8*1024*1024;
   for(const ref of contents?.asArray?.()??[contents]) {
     const bytes=await unpack(pdf.context.lookup(ref),limit);
     limit-=bytes.length+1;
@@ -188,11 +268,11 @@ async function lift(pdf,page,cache) {
   // a faithful background until clipping-aware reconstruction is available.
   if(/(?:^|\s)W(?:\s|$)/.test(new TextDecoder('latin1').decode(bytes))) return [];
   const resource=(type,key)=>get(get(resources,type),key.slice(1));
-  const stack=[],items=[];
+  const stack=[],items=[],shows=[],fontOps=[];
 
-  let g={sx:1,sy:1,x:0,y:0,ink:'#000000',fill:'#000000',width:1};
+  let g={sx:1,sy:1,b:0,c:0,x:0,y:0,alpha:1,fillAlpha:1,ink:'#000000',fill:'#000000',width:1};
   let args=[],start,textStart=null,shown=false,tm,path=[],simple=true,blocked=false;
-  const point=(x,y)=>[g.x+x*g.sx,box.height-g.y-y*g.sy];
+  const point=(x,y)=>[g.x+x*g.sx+y*g.c,box.height-g.y-y*g.sy-x*g.b];
   const inside=([x,y])=>x>=0 && y>=0 && x<=box.width && y<box.height;
   // PDF /Rotate turns the entire sheet clockwise. Native frames rotate about
   // their own center, so transform that center but retain the local dimensions.
@@ -203,8 +283,8 @@ async function lift(pdf,page,cache) {
     return [x,y];
   };
   const add=(item,from,to)=>{
-    if(blocked) return;
-    check(items.length<1500);
+    if(blocked || (cache.preservePdfText && item.kind==='text')) return;
+    check(items.length<20000);
     if(rotation && item.rect) {
       const [l,t,r,b]=item.rect, w=(r-l)/2,h=(b-t)/2;
       const [cx,cy]=display([l+w,t+h]);
@@ -228,11 +308,21 @@ async function lift(pdf,page,cache) {
     const nums=n=>check(a.length===n && a.every(x=>Number.isFinite(x)&&Math.abs(x)<1e7));
     const [x,y,z,t,u,v]=a;
     switch(op) {
-      case 'q': nums(0);check(stack.length<100);stack.push({...g});break;
-      case 'Q': nums(0);check(stack.length);g=stack.pop();break;
+      case 'q': nums(0);check(stack.length<100);stack.push({...g,blocked});break;
+      case 'Q': nums(0);check(stack.length);g=stack.pop();blocked=g.blocked;break;
       case 'cm':
-        nums(6);check(!y&&!z&&x>0&&t>0&&!path.length);
-        g.x+=g.sx*u;g.y+=g.sy*v;g.sx*=x;g.sy*=t;break;
+        nums(6);check(!path.length);
+        g={...g,x:g.x+g.sx*u+g.c*v,y:g.y+g.b*u+g.sy*v,
+          sx:g.sx*x+g.c*y,b:g.b*x+g.sy*y,c:g.sx*z+g.c*t,sy:g.b*z+g.sy*t};
+        break;
+      case 'gs': {
+        const state=resource('ExtGState',x);
+        check(state && state.keys().every(k=>['/Type','/CA','/ca'].includes(String(k))));
+        g.alpha=get(state,'CA')?.asNumber()??g.alpha;
+        g.fillAlpha=get(state,'ca')?.asNumber()??g.fillAlpha;
+        break;
+      }
+      case 'scn': case 'SCN':
       case 'rg': case 'RG': case 'g': case 'G':
         nums(op.length===1?1:3);check(a.every(n=>n>=0&&n<=1));
         g[op===op.toLowerCase()?'fill':'ink']=hex(a.length===1?[x,x,x]:a);break;
@@ -257,24 +347,51 @@ async function lift(pdf,page,cache) {
       case 'W': case 'W*': nums(0);path=[];simple=true;blocked=true;break;
       case 'S': case 'B': case 'f': case 'F': case 'b': case 's': case 'f*': case 'B*': case 'b*': {
         nums(0);check(path.length);
-        const width=g.width*g.sx;
+        const scale=Math.hypot(g.sx,g.b),width=g.width*scale;
+        const uniform=Math.abs(scale-Math.hypot(g.c,g.sy))<scale*1e-4 && Math.abs(g.sx*g.c+g.b*g.sy)<scale*scale*1e-4;
         if(op==='s') path.push(path[0]);
         // Preserve filled paths including compound glyphs and holes.
-        if((op==='S'||op==='s')&&simple&&path.length>=2&&path.length<=4096&&path.every(inside)&&g.sx===g.sy&&width>0&&width<=100) {
-          add(stroke(path,path.map(()=>width),g.ink,1),at,end);
+        if((op==='S'||op==='s')&&simple&&path.length>=2&&path.length<=4096&&path.every(inside)&&uniform&&g.alpha>0&&g.alpha<=1&&width>0&&width<=100) {
+          add(stroke(path,path.map(()=>width),g.ink,g.alpha),at,end);
         }
         path=[];simple=true;break;
       }
       case 'BT': nums(0);check(textStart===null);textStart=at;shown=false;tm=null;break;
-      case 'Tf': check(a.length===2&&x.startsWith('/')&&y>0);g.font=resource('Font',x);g.size=y;break;
+      case 'Tf': check(a.length===2&&x.startsWith('/')&&y>0);g.font=resource('Font',x);g.fontOp={key:x,start,end};fontOps.push(g.fontOp);g.size=y;break;
       case 'TL': nums(1);break;
       case 'Tm': nums(6);tm=a;break;
       case 'T*': nums(0);tm=null;break;
-      case 'Tj': {
-        check(!shown && textStart!==null && a.length===1 && typeof x.text==='string');
+      case 'TJ': case 'Tj': {
+        shows.push({start,font:g.fontOp});
+        if(cache.preservePdfText) break;
+        if(g.font && String(get(g.font,'Encoding'))==='/Identity-H') {
+          if(op==='TJ' && (typeof x!=='string'||!x.startsWith('['))) break;
+          check(textStart!==null && a.length===1); if(shown && !tm) break;
+          shown=true;
+          const raw=op==='TJ'?x.replace(/>[+-]?[0-9.]+/g,'>').replace(/[\[\]<>\s]/g,''):Array.from(x.text,c=>c.charCodeAt(0).toString(16).padStart(2,'0')).join('');
+          if(!tm || tm[0]!==1||tm[1]||tm[2]||Math.abs(tm[3])!==1||g.b||g.c||g.sx!==g.sy*tm[3]||g.fillAlpha!==1||!raw.length||raw.length%4||raw.length>8192) break;
+          if(!cache.fonts.has(g.font)) cache.fonts.set(g.font,await cidMetrics(g.font).catch(()=>null));
+          const metrics=cache.fonts.get(g.font);
+          if(!metrics) break;
+          const ids=raw.match(/.{4}/g).map(h=>parseInt(h,16));
+          if(!ids.every(id=>metrics.chars.has(id))) break;
+          const fontSize=g.size*g.sx,[left,baseline]=point(tm[4],tm[5]),top=baseline-.88*fontSize;
+          let run=[],cursor=left;
+          const flush=()=>{if(!run.length)return;const text=run.map(x=>x.text).join(''),right=cursor;
+            if(text.trim()&&right>run[0].x&&fontSize>=2&&fontSize<=200&&run[0].x>=0&&right<=box.width&&top>=box.width/100&&baseline+.3*fontSize<=box.height)
+              add({kind:'text',text,fontSize,fontKey:run[0].font,pdfCid:true,pdfFontMatched:!!run[0].font,color:g.fill,opacity:1,rect:[run[0].x,top,right+.12*fontSize,top+1.25*fontSize]},start,end);
+            run=[];};
+          for(const id of ids){const width=(metrics.widths.get(id)??metrics.fallback)*fontSize/1000,unicode=metrics.chars.get(id),font=metrics.fontFor?.get(id)??metrics.fontKey??'PingFangSC-Regular';
+            if(!unicode||!Number.isFinite(width)||width<=0||width>fontSize*4){flush();cursor+=Math.max(0,width);continue;}
+            if(run.length&&font!==run[0].font)flush();if(!run.length)run.push({x:cursor,font,text:unicode});else run.push({font,text:unicode});cursor+=width;}
+          flush(); tm=null;
+          break;
+        }
+        if(op==='TJ' || shown) { shown=true;break; }
+        check(textStart!==null && a.length===1 && typeof x.text==='string');
         shown=true;
         const family=String(get(g.font,'BaseFont')).slice(1);
-        if(tm && tm.slice(0,4).join() === '1,0,0,1' && g.sx===g.sy && /^[ -~]{1,2048}$/.test(x.text) &&
+        if(!g.b&&!g.c&&g.fillAlpha===1&&tm && tm.slice(0,4).join() === '1,0,0,1' && g.sx===g.sy && /^[ -~]{1,2048}$/.test(x.text) &&
           String(get(g.font,'Subtype'))==='/Type1' && String(get(g.font,'Encoding'))==='/WinAnsiEncoding' &&
           /^(Helvetica|Courier)(-Bold|-Oblique|-BoldOblique)?$/.test(family) && !get(g.font,'FontDescriptor')) {
           const fontSize=g.size*g.sx,[left,baseline]=point(tm[4],tm[5]);
@@ -291,7 +408,7 @@ async function lift(pdf,page,cache) {
       case 'Do': {
         check(a.length===1&&x.startsWith('/'));
         const obj=resource('XObject',x);
-        if(String(get(obj.dict,'Subtype'))==='/Image' && inside(point(0,1)) && g.x+g.sx<=box.width && g.y>=0) {
+        if(!g.b&&!g.c&&g.sx>0&&g.sy>0&&g.fillAlpha===1&&String(get(obj.dict,'Subtype'))==='/Image' && inside(point(0,1)) && g.x+g.sx<=box.width && g.y>=0) {
           check(cache.remaining>0);
           if(!cache.images.has(obj)) {
             const data=await picture(obj).catch(()=>null);
@@ -306,72 +423,45 @@ async function lift(pdf,page,cache) {
         break;
       }
       default:
-        // Keep unsupported operators in the PDF background and reset only
-        // the transient path state. This allows local stroke extraction from
-        // real exports that contain optional graphics commands.
-        path=[];
-        simple=true;
-        break;
+        check(false);
     }
   }
-  // Unbalanced optional graphics state is left in the preserved background.
+  check(!stack.length && !args.length && textStart===null);
   if(!items.length) return [];
   // Replace stroke paint with end-path, leaving the rest of the graphics state intact.
   for(const {from,to,item} of items) {
     bytes.fill(32,from,to);
     if(item.kind==='stroke') bytes[from]=110;
   }
+  // Localize inherited resources before pruning unused font subsets.
+  if(cache.trimFonts && !page.node.Annots()?.size() && !get(resources,'XObject')?.keys().length && !get(resources,'Pattern')?.keys().length) {
+    const lifted=new Set(items.filter(e=>e.item.kind==='text').map(e=>e.from));
+    const used=new Set(shows.filter(e=>!lifted.has(e.start)).map(e=>e.font?.key));
+    const local=resources.clone(), fonts=get(resources,'Font')?.clone();
+    if(fonts && !used.has(undefined)) {
+      for(const op of fontOps) if(!used.has(op.key)) bytes.fill(32,op.start,op.end);
+      for(const key of fonts.keys()) if(!used.has(String(key))) fonts.delete(key);
+      local.set(name('Font'),fonts);
+      page.node.set(name('Resources'),local);
+    }
+  }
   page.node.set(name('Contents'),pdf.context.register(pdf.context.flateStream(bytes)));
   return items.map(x=>x.item);
 }
 
-// Fallback for exported handwriting pages. These pages often contain a large
-// mixture of optional PDF operators, but their visible ink still ends in a
-// simple path followed by S/s. Recover the confirmed geometry and leave the
-// original page underneath for every detail PDF did not preserve.
-async function looseStrokes(pdf,page,limit=20000) {
-  const box=page.getMediaBox(), rotation=(page.getRotation().angle%360+360)%360;
-  const contents=page.node.Contents(), out=[];
-  for(const ref of contents?.asArray?.()??[contents]) {
-    let bytes; try { bytes=await unpack(pdf.context.lookup(ref),8*1024*1024); } catch { continue; }
-    let g={sx:1,sy:1,x:0,y:0,ink:'#000000',width:1},args=[],path=[];
-    const point=(x,y)=>{let p=[g.x+x*g.sx,box.height-g.y-y*g.sy];if(rotation===90)p=[box.height-p[1],p[0]];else if(rotation===180)p=[box.width-p[0],box.height-p[1]];else if(rotation===270)p=[p[1],box.width-p[0]];return p};
-    try { for(const {value:op} of tokens(new TextDecoder('latin1').decode(bytes))) {
-      if(typeof op!=='string'||op.startsWith('/')||op.startsWith('[')){args.push(op);continue}
-      const a=args;args=[];const n=v=>a.length===v&&a.every(x=>typeof x==='number'&&Number.isFinite(x));const [x,y,z,t,u,v]=a;
-      try {
-        if(op==='q'||op==='Q'||op==='BT'||op==='ET'||op==='n'){if(op==='n')path=[];continue}
-        if(op==='cm'&&n(6)&&!y&&!z&&x>0&&t>0){g.x+=g.sx*u;g.y+=g.sy*v;g.sx*=x;g.sy*=t;continue}
-        if((op==='RG'||op==='rg')&&(n(3)||n(1))&&a.every(k=>k>=0&&k<=1)){const q=a.length===1?[x,x,x]:a;g.ink=hex(q);continue}
-        if(op==='w'&&n(1)){g.width=Math.max(.1,Math.min(100,x));continue}
-        if(op==='m'&&n(2)){path=[point(x,y)];continue}
-        if(op==='l'&&n(2)&&path.length){path.push(point(x,y));continue}
-        if(op==='c'&&n(6)&&path.length){flattenCurve(path,path.at(-1),point(x,y),point(z,t),point(u,v));continue}
-        if(op==='v'&&n(4)&&path.length){flattenCurve(path,path.at(-1),path.at(-1),point(x,y),point(z,t));continue}
-        if(op==='y'&&n(4)&&path.length){flattenCurve(path,path.at(-1),point(x,y),point(z,t),point(z,t));continue}
-        if((op==='S'||op==='s')&&path.length>1&&path.length<4096){if(op==='s')path.push(path[0]);out.push(stroke(path,path.map(()=>g.width),g.ink,1));if(out.length>=limit)return out}
-      } catch { path=[]; }
-    }} catch { /* Continue with strokes recovered before an unsupported token. */ }
-  }
-  return out;
-}
-
-export async function liftPdfObjects(model,pdf) {
-  const cache={remaining:64*1024*1024,images:new WeakMap(),fonts:new Map()};
+export async function liftPdfObjects(model,pdf,{preservePdfText=false,trimFonts=false}={}) {
+  const cache={trimFonts,preservePdfText,remaining:64*1024*1024,images:new WeakMap(),fonts:new Map()};
   let unchanged=0;
   for(const [i,page] of model.pages.entries()) {
     page.annotations=await lift(pdf,pdf.getPage(i),cache).catch(()=>[]);
-    if(!page.annotations.length) {
-      const recovered=await looseStrokes(pdf,pdf.getPage(i));
-      if(recovered.length) page.annotations=recovered;
-    }
     try {
-      page.annotations.push(...liftAnnotations(pdf,pdf.getPage(i),1500-page.annotations.length));
+      page.annotations.push(...liftAnnotations(pdf,pdf.getPage(i),20000-page.annotations.length));
     } catch { /* Leave an unreadable annotation array intact. */ }
     if(!page.annotations.length) unchanged++;
   }
   model.warnings=[];
   if(unchanged<model.pages.length) {
+    model.extractedPdf=true;
     model.originalPdf=null;
     model.warnings.push('已提取部分 PDF 对象，其他内容保留在底图。字体、位置和遮挡顺序可能变化');
   }

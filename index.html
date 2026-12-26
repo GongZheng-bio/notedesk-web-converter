@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="在浏览器中免费批量转换华为笔记、Goodnotes、Notability、自由笔记和 PDF 文件，所有处理都在浏览器本地完成。">
-  <title data-en="NoteDesk | Huawei Notes, Goodnotes, Notability, FreeNotes &amp; PDF Converter">笔记格式转换器</title>
+  <meta name="description" content="在浏览器中免费批量转换 MarginNote、华为笔记、Goodnotes、Notability、自由笔记和 PDF 文件，所有处理都在浏览器本地完成。">
+  <title data-en="NoteDesk | MarginNote, Huawei Notes, Goodnotes, Notability, FreeNotes &amp; PDF Converter">笔记格式转换器</title>
   <link rel="stylesheet" href="./src/styles.css?v=7">
 </head>
 <body>
@@ -22,7 +22,6 @@
     <aside class="notice" aria-label="官方声明" data-en-label="Official notice">
       <div><strong data-en="Free for everyone">本工具向所有人免费开放</strong><a href="https://github.com/GongZheng-bio/notedesk-web-converter" target="_blank" rel="noopener noreferrer" data-en="View source on GitHub ↗">查看公开源码 ↗</a></div>
       <p data-en="If you paid for this tool or its link, please request a refund from the seller or platform right away.">如果你在其他平台或通过他人付费获取了本工具或访问链接，请立即向卖家或交易平台申请退款。</p>
-      <p data-en="Official Xiaohongshu account: ">官方小红书账号：<strong>洋葱</strong> <span>（UID 172337159）</span></p>
     </aside>
     <section class="workspace" aria-label="批量转换笔记" data-en-label="Batch note conversion">
       <h2 class="section-label" data-en="Convert to">转换为</h2>
@@ -42,6 +41,9 @@
         <button class="target" type="button" data-format="hinote" aria-pressed="false">
           <img class="format-icon hinote-icon" src="./src/icons/hinote.png" width="56" height="56" alt=""><span data-en="Huawei Notes (beta)">华为笔记（实验）</span>
         </button>
+        <button class="target" type="button" data-format="marginpkg" aria-pressed="false">
+          <span class="format-icon pdf-icon" aria-hidden="true">MN</span><span data-en="MarginNote (experimental)">MarginNote（实验）</span>
+        </button>
       </div>
       <label class="dropzone" id="dropzone" for="file-input">
         <input id="file-input" type="file" multiple>
@@ -57,7 +59,11 @@
         </label>
         <label id="pdf-option" class="photo-option" hidden>
           <input type="checkbox" id="editable-pdf">
-          <span data-en="Extract editable PDF objects (experimental)">提取 PDF 可编辑对象（实验）<small data-en="Extract short text in standard Latin fonts, simple solid lines and RGB images. Complex pages stay in the background. Fonts, positions and layer order may change. Keep the original.">尝试提取标准西文字体的短文本、简单实线和 RGB 图片。复杂页面保留底图，字体、位置和遮挡顺序可能变化。请保留原件。</small></span>
+          <span data-en="Extract editable PDF objects (experimental)">提取 PDF 可编辑对象（实验）<small data-en="Extract strokes, annotations, mapped Chinese and Latin text, and compatible RGB images. Complex pages stay in the background. Fonts, positions and layer order may change. Keep the original.">尝试提取笔迹、批注、有字符映射的中西文和兼容的 RGB 图片。复杂页面保留底图，字体、位置和遮挡顺序可能变化。请保留原件。</small></span>
+        </label>
+        <label id="pdf-layout-option" class="photo-option" hidden>
+          <input type="checkbox" id="preserve-pdf-text">
+          <span data-en="Keep original PDF text layout">保留 PDF 原字体和排版<small data-en="Text stays in the PDF background. Compatible strokes and images remain editable.">文字保留在底图中，避免字体替换和截字。可提取的笔迹与图片仍可编辑。</small></span>
         </label>
         <label id="note-option" class="photo-option" hidden>
           <input type="checkbox" id="note-text">
@@ -97,6 +103,7 @@
       <h2 id="help-title" data-en="How to use NoteDesk">怎么使用</h2>
       <p data-en="Choose an output format, then add one or more files. Use the menu beside each file to choose a different format.">先选目标格式，再添加一个或多个来源文件。想混用不同目标时，改动文件右侧的格式选择即可。</p>
       <p data-en="Huawei Notes (.hinote) export is experimental and has not been verified on Huawei devices. Keep the original.">华为笔记（.hinote）导出为实验功能，尚未在华为设备上验证，请保留原件。</p>
+      <p data-en="MarginNote (.marginpkg) import and export are experimental. Source PDFs become page backgrounds, mind maps are rebuilt visually, and the native MarginNote database is not preserved in full. Keep the original and check the result in the destination app.">MarginNote（.marginpkg）导入和导出为实验功能。源 PDF 会成为页面底图，脑图会按视觉节点和连线重建，MarginNote 原生数据库不会完整保留。请保留原件，并在目标软件中检查结果。</p>
       <p data-en="PDF pages become backgrounds by default. You can annotate them, but cannot edit individual words or images in the background.">将 PDF 转为笔记时，默认保留原页面作为底图。你可以在上面批注，但不能单独编辑底图中的文字和图片。</p>
       <p data-en="Your browser processes files on this device without uploading them. Conversion errors appear here.">文件在当前设备的浏览器中处理，不会上传。转换失败的详情会显示在这里。</p>
       <ul id="details" class="details"></ul>

@@ -12,7 +12,7 @@ import {exportNotability,importNotability} from '../src/notability.js';
 import {PlistReal, readPlist} from '../src/plist.js';
 import {Wire} from '../src/wire.js';
 import {inflateSync} from 'node:zlib';
-const readers={hinote:importHiNote,freenotes:importFreeNotes,goodnotes:importGoodNotes,note:importNotability};
+import {importMarginNote} from '../src/marginnote.js'; const readers={marginpkg:importMarginNote,hinote:importHiNote,freenotes:importFreeNotes,goodnotes:importGoodNotes,note:importNotability};
 
 test('all advertised directions preserve page order and rotated physical sizes', async () => {
   const pdf=await PDFDocument.create();

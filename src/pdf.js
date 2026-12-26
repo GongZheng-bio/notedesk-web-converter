@@ -330,5 +330,19 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
     if (page.edits.length) throw Error('此页面含有尚未支持的文字对象');
     if (outputScale !== 1) scalePage(output,outputScale,outputScale);
   }
+  // Page destinations only survive when both ends share a PDF asset.
+  const outputs=pdf.getPages();
+  const indices=new Map(pages.map((n,i)=>[n-1,i]));
+  for(const [i,no] of pages.entries()) for(const link of model.pages[no-1].links??[]) {
+    const dest=outputs[indices.get(link.target)];
+    if(!dest) continue;
+    const box=(page,[l,t,r,b])=>{
+      const {x,y,height}=page.getMediaBox();
+      return [x+l*outputScale,y+height-b*outputScale,x+r*outputScale,y+height-t*outputScale];
+    };
+    const annot=pdf.context.obj({Type:'Annot',Subtype:'Link',Border:[0,0,0],
+      Rect:box(outputs[i],link.rect),Dest:[dest.ref,'FitR',...box(dest,link.area)]});
+    outputs[i].node.addAnnot(pdf.context.register(annot));
+  }
   return pdf.save();
 }

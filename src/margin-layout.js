@@ -1,0 +1,147 @@
+import {PDFDocument,rgb,clip,endPath,pushGraphicsState,popGraphicsState,rectangle} from './vendor/pdf-lib.mjs';
+import {sheet} from './model.js';
+import {keyedValues} from './objects.js';
+
+function blankRecords(raw) {
+  if(!raw) return [];
+  try {
+    const {value,root}=keyedValues(raw);
+    return root['NS.objects'].map(ref=>{
+      const dict=value(ref);
+      return Object.fromEntries(dict['NS.keys'].map((key,i)=>[value(key),value(dict['NS.objects'][i])]));
+    }).filter(row=>Number.isInteger(row.blankPageNo)&&row.blankHeight>0&&row.blankHeight<10000);
+  } catch {return [];}
+}
+
+// Draw the same PDF form through disjoint clips. Text and ink stay separate.
+export async function insertBlanks(page,gaps) {
+  const [w,h]=page.size,source=page.paper.pdf.getPage(page.paper.index);
+  const box=source.getMediaBox();
+  if(source.getRotation().angle||box.x||box.y||gaps.length>100) return false;
+  gaps.sort((a,b)=>a.at-b.at);
+  const height=gaps.reduce((sum,g)=>sum+g.height,h);
+  if(height>14000||gaps.some(g=>!(g.at>=0&&g.at<=h))) return false;
+  const pdf=await PDFDocument.create(),dest=pdf.addPage([w,height]);
+  if(source.node.Contents()) {
+    const form=await pdf.embedPage(source);
+    let top=0,offset=0;
+    for(const {at,height:space} of [...gaps,{at:h,height:0}]) {
+      if(at>top) {
+        dest.pushOperators(pushGraphicsState(),rectangle(0,height-offset-at,w,at-top),clip(),endPath());
+        dest.drawPage(form,{x:0,y:height-offset-h});
+        dest.pushOperators(popGraphicsState());
+      }
+      top=at;offset+=space;
+    }
+  }
+  // Resolve the form before an exporter copies this page into another PDF.
+  await pdf.flush();
+  for(const item of page.annotations) {
+    const mid=item.rect?(item.rect[1]+item.rect[3])/2:item.points?.[0]?.[1];
+    const dy=gaps.reduce((n,g)=>n+(mid>=g.at?g.height:0),0);
+    if(item.rect) {item.rect[1]+=dy;item.rect[3]+=dy;}
+    if(item.points) item.points=item.points.map(([x,y])=>[x,y+dy]);
+  }
+  let offset=0;
+  for(const g of gaps) {
+    for(const line of g.lines) {
+      line.points=line.points.map(([x,y])=>[x*g.scale,g.at+offset-y*g.scale]);
+      line.width*=g.scale;
+      page.annotations.push(line);
+    }
+    offset+=g.height;
+  }
+  page.paper={pdf,index:0};page.size=[w,height];return true;
+}
+
+export function findBlanks(query,books) {
+  const blanks=new Map();
+  for(const [book,no,pos,raw] of query('SELECT ZBOOKMD5,ZSTARTPAGE,ZSTARTPOS,ZHIGHLIGHTS FROM ZBOOKNOTE WHERE ZTYPE=7 AND ZHIGHLIGHTS IS NOT NULL')) {
+    const page=books.get(book)?.pages[no-1];
+    if(!page||!pos) continue;
+    for(const row of blankRecords(raw)) {
+      const at=page.size[1]-Number(pos.split(',')[1]);
+      blanks.set(book+'/'+row.blankPageNo,{page,at,height:row.blankHeight});
+    }
+  }
+  return blanks;
+}
+
+const label=(text,x,y,w,h,size,color)=>({kind:'text',text,fontKey:'PingFangSC-Regular',fontSize:size,color,opacity:1,rect:[x,y,x+w,y+h]});
+// Keep the frame and routing geometry independent of native pen smoothing.
+function wrap(text,limit=22) {
+  const rows=[];
+  for(const paragraph of text.replace(/\*\*([^*]+)\*\*/g,'$1').split(/\r\n?|\n/)) {
+    let row='',width=0;
+    for(const token of paragraph.match(/[a-zA-Z0-9_]{1,16}|./gu)??[]) {
+      const w=/^[ -~]+$/.test(token)?token.length*.62:1;
+      if(width+w>limit&&row&&!/^[。，、！？：；）]/.test(token)) {
+        rows.push(row.trimEnd());row='';width=0;
+      }
+      if(!row&&!token.trim()) continue;
+      row+=token;width+=w;
+    }
+    rows.push(row);
+  }
+  return rows.join('\n');
+}
+export async function mindPage(nodes) {
+  nodes.forEach((node,i)=>{node.number=i+1;});
+  const byId=new Map(nodes.map(n=>[n.id,n]));
+  const incoming=new Set(nodes.flatMap(n=>n.links));
+  const placed=new Set(),edges=[],items=[];
+  let bottom=30,right=0;
+  function place(node,depth) {
+    if(placed.has(node)) return;
+    if(depth>100) throw Error('脑图层数超出限制');
+    placed.add(node);
+    node.x=30+depth*390;right=Math.max(right,node.x+360);
+    const start=bottom;
+    for(const id of node.links) {
+      const child=byId.get(id);
+      if(!child) continue;
+      edges.push([node,child]);place(child,depth+1);
+    }
+    const title=wrap(node.title||'摘录',16),body=wrap(node.body);
+    const th=title.split('\n').length*24+6,bh=body?body.split('\n').length*20+8:0;
+    const h=th+bh+40+node.drawings.reduce((n,d)=>n+d.h+12,0);
+    bottom=Math.max(bottom,start+h+22);
+    const x=node.x,y=(start+bottom-h-22)/2;
+    node.mid=y+h/2;node.card=[x,y,x+330,y+h];
+    node.depth=depth;
+    items.push(label(title,x+12,y+9,306,th,16,'#144C6B'));
+    if(body) items.push(label(body,x+12,y+9+th,306,bh,12,'#233645'));
+    let dy=y+12+th+bh;
+    for(const d of node.drawings) {
+      for(const line of d.lines) {
+        line.points=line.points.map(([u,v])=>[x+14+(u-d.left)*d.scale,dy+(v-d.top)*d.scale]);
+        line.width*=d.scale;items.push(line);
+      }
+      dy+=d.h+12;
+    }
+    items.push(label('M'+node.number+'   '+node.ref,x+12,y+h-22,306,20,11,'#406C78'));
+  }
+  for(const n of nodes) if(!incoming.has(n.id)) place(n,0);
+  for(const n of nodes) place(n,0);
+  const page=sheet([right,bottom+10],null,items);
+  const pdf=await PDFDocument.create(),paper=pdf.addPage(page.size);
+  const point=(x,y)=>({x,y:page.size[1]-y});
+  const color=rgb(.24,.46,.56);
+  for(const [a,b] of edges) {
+    const x=a.x+330,r=b.x,m=x+30;
+    const path=[point(x,a.mid),point(m,a.mid),point(m,b.mid),point(r,b.mid)];
+    for(let i=1;i<path.length;i++) paper.drawLine({start:path[i-1],end:path[i],color,thickness:1.6});
+    for(const dir of [-1,1]) paper.drawLine({start:point(r-8,b.mid+dir*5),end:path[3],color,thickness:1.6});
+  }
+  for(const node of nodes) {
+    const [x,t,,b]=node.card;
+    const origin=point(x,b);
+    paper.drawRectangle({...origin,width:330,height:b-t,borderColor:rgb(.62,.74,.79),borderWidth:1,
+      color:node.depth<2?rgb(.94,.98,.99):rgb(1,1,1)});
+    paper.drawRectangle({...origin,width:4,height:b-t,color:node.depth<2?rgb(.06,.42,.5):rgb(.41,.64,.72)});
+  }
+  await pdf.flush();
+  page.paper={pdf,index:0};
+  page.mindLinks=edges.map(([a,b])=>[a.id,b.id]);
+  return page;
+}

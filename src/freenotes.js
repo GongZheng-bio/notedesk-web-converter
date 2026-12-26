@@ -700,7 +700,8 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
           adjustedStrokes++;
         }
       }
-      const minimum = 0.01;
+      // Below this canvas diameter FreeNotes can omit whole PDF paths.
+      const minimum = model.sourceFormat==='marginpkg' && pen ? 2.85 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER : 0.01;
       entries.push(f(3,freeStrokeObject(ink,scale,id,now,entries.length,minimum)));
       strokeCount++;
     }
@@ -721,13 +722,15 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
         continue;
       }
       if (item.kind === 'text' && item.text?.length) {
-        entries.push(f(4,freeTextArchive(item,scale,id,seconds,order)));
+        // Allow space for fallback glyphs without moving the label anchor.
+        const caption=item.pdfCid ? {...item,wrappingWidth:item.rect[2]-item.rect[0]+item.fontSize+6/scale} : item;
+        entries.push(f(4,freeTextArchive(caption,scale,id,seconds,order)));
         nativeText++;
         boxCount++;
       } else if (item.kind === 'stroke' && item.line === 'solid') {
         // The FreeNotes highlighter renders over text even if stored first.
         // Translucent pen strokes follow object order and retain their paths.
-        if (item.behindContent) {
+        if (item.behindContent || (model.extractedPdf && item.opacity<.99)) {
           // On the FreeNotes canvas, a broad translucent stroke paints close
           // to twice its stored diameter, minus roughly four canvas units.
           const encoded = diameter => Math.min(diameter,(diameter+4/scale)/2);

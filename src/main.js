@@ -5,6 +5,7 @@ const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
 const appearanceFiles = $('appearance-files');
 const noteAudio = $('note-audio');
+const preservePdfText=$('preserve-pdf-text');
 const editableHiNote=$('editable-hinote');
 const editablePdf=$('editable-pdf');
 const noteText = $('note-text');
@@ -37,7 +38,7 @@ const aria = [...document.querySelectorAll('[data-en-label]')].map(node => ({nod
 function labelRow(row) {
   row.select.setAttribute('aria-label', en ? 'Output format for ' + row.file.name : row.file.name + ' 的目标格式');
   for (const option of row.select.options) {
-    option.text = option.value ? (en && option.value==='hinote' ? 'Huawei Notes (beta)' : en && option.value==='freenotes' ? 'FreeNotes' : formats[option.value])
+      option.text = option.value ? (en && option.value==='hinote' ? 'Huawei Notes (beta)' : en && option.value==='freenotes' ? 'FreeNotes' : en && option.value==='marginpkg' ? 'MarginNote (experimental)' : en && option.value==='note' ? 'Notability' : formats[option.value])
       : row.kind ? (en ? 'Skip' : '无需转换') : (en ? 'Unavailable' : '无可用目标');
   }
   row.remove.textContent = en ? 'Remove' : '移除';
@@ -89,8 +90,9 @@ function updateActions() {
   input.disabled = batchBusy;
   $('audio-option').hidden=!queue.some(row=>row.target==='note' && ['freenotes','hinote'].includes(row.kind));
   $('pdf-option').hidden=!queue.some(row=>row.kind==='pdf');
+  $('pdf-layout-option').hidden=$('pdf-option').hidden || !editablePdf.checked;
   $('hinote-option').hidden=!queue.some(row=>row.target==='hinote');
-  editableHiNote.disabled=editablePdf.disabled=noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
+  editableHiNote.disabled=preservePdfText.disabled=editablePdf.disabled=noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
   $('note-option').hidden=!queue.some(row=>row.target==='note' && row.kind!=='pdf');
   $('vector-option').hidden = !queue.some(row=>row.kind==='goodnotes' && row.target==='freenotes');
   $('photo-option').hidden = !queue.some(row => row.target === 'goodnotes');
@@ -141,12 +143,13 @@ function append(files) {
     const status = element('span', '');
     details.append(name, status);
     const select = element('select', '');
-    select.replaceChildren(new Option(kind ? '无需转换' : '无可用目标', ''), ...candidates.map(key => new Option(formats[key], key)));
+    const outputCandidates = candidates;
+    select.replaceChildren(new Option(kind ? '无需转换' : '无可用目标', ''), ...outputCandidates.map(key => new Option(formats[key], key)));
     select.options[0].disabled = Boolean(kind);
     const remove = element('button', '移除');
     remove.type = 'button';
     const download = element('a', '下载', 'download');
-    select.value = candidates.includes(selectedTarget) ? selectedTarget : '';
+    select.value = outputCandidates.includes(selectedTarget) ? selectedTarget : '';
     const row = {file, kind, select, remove, download, status, target:select.value, result:null};
     labelRow(row);
     queue.push(row);
@@ -189,9 +192,9 @@ function stop() {
 }
 input.addEventListener('change', () => { append(input.files); input.value = ''; });
 $('clear-appearance').addEventListener('click', () => { appearanceFiles.value=''; appearanceFiles.dispatchEvent(new Event('change')); });
-for (const option of [editableHiNote,editablePdf,compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio]) option.addEventListener('change', () => {
+for (const option of [editableHiNote,editablePdf,preservePdfText,compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio]) option.addEventListener('change', () => {
   for (const row of completed()) {
-    if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf ? row.kind!=='pdf' : option===noteAudio ? !['freenotes','hinote'].includes(row.kind) || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
+    if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf || option===preservePdfText ? row.kind!=='pdf' : option===noteAudio ? !['freenotes','hinote'].includes(row.kind) || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
     release(row);
     updateRow(row, formats[row.kind] + ' · 待转换');
   }
@@ -213,7 +216,7 @@ $('convert').addEventListener('click', async () => {
     showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
     updateRow(row, '转换中…');
     try {
-      const result = await workerTask({file:row.file, target:row.target, options:{editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,editableText:noteText.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      const result = await workerTask({file:row.file, target:row.target, options:{editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
       if (run !== generation) return;
       const name = outputName(row.file.name, row.target, used);
       const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});
@@ -222,7 +225,7 @@ $('convert').addEventListener('click', async () => {
       success++;
     } catch (error) {
       if (run !== generation) return;
-      updateRow(row, '转换失败 · 查看说明');
+      updateRow(row, (en ? 'Conversion failed · ' : '转换失败 · ') + error.message);
       errors.push({name:row.file.name, message:error.message});
     }
   }

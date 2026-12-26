@@ -139,3 +139,40 @@ test('curved outlines and rectangles become strokes while arbitrary fills are pr
   assert.deepEqual(p.annotations[3].points.at(-1),[300,200]);
   assert.ok(streamText(p.paper).includes(fill));
 });
+
+test('flipped PDF ink restores state across streams and removes paint exactly once',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([612,803.25]);
+  const streams=['q 1 0 0 -1 0 803.25 cm 0.8 w 133.5 97 m 160 98 l S q 0 2 -2 0 100 50 cm',
+    '10 10 m 20 10 l S Q 20 30 m 40 50 l S Q 10 20 m 30 40 l S'];
+  page.node.set(PDFName.of('Contents'),pdf.context.obj(streams.map(s=>pdf.context.register(pdf.context.flateStream(s)))));
+  const [p]=await extract(new File([await pdf.save()],'flip.pdf'));
+  assert.deepEqual(p.annotations.map(x=>x.points[0]),[[133.5,97],[80,70],[20,30],[10,783.25]]);
+  assert.deepEqual(p.annotations.map(x=>x.width),[.8,1.6,.8,1]);
+  assert.doesNotMatch(streamText(p.paper),/\bS\b/);
+});
+
+test('Identity-H maps complete runs only and original layout keeps text operators',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([400,300]),ctx=pdf.context;
+  const cmap=ctx.register(ctx.flateStream('1 beginbfrange <0001> <0002> <4e00> endbfrange 1 beginbfchar <0003> <7cd6> endbfchar'));
+  const font=ctx.register(ctx.obj({Type:'Font',Subtype:'Type0',Encoding:'Identity-H',ToUnicode:cmap,DescendantFonts:[{DW:1000,W:[1,[900,900]]}]}));
+  page.node.set(PDFName.of('Resources'),ctx.obj({Font:{F:font},ExtGState:{A:{CA:.42}}}));
+  page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream('q /A gs 10 20 m 30 40 l S Q BT /F 10 Tf 1 0 0 1 40 230 Tm [<000100020003>]TJ ET BT /F 10 Tf 1 0 0 1 40 130 Tm [<0004>]TJ ET')));
+  const file=new File([await pdf.save()],'cid.pdf');
+  const [p]=await extract(file);
+  assert.equal(p.annotations[0].opacity,.42);
+  assert.equal(p.annotations[1].text,'一丁糖');
+  assert.equal(p.annotations[1].fontSize,10);
+  assert.doesNotMatch(streamText(p.paper),/000100020003/);
+  assert.match(streamText(p.paper),/0004/);
+  const out=await convert(file,'freenotes',{editablePdf:true,preservePdfText:true});
+  const {pages}=await importFreeNotes(await unzip(out.bytes),'cid');
+  assert.deepEqual(pages[0].annotations.map(x=>x.kind),['stroke']);
+  assert.match(streamText(pages[0].paper),/000100020003/);
+});
+
+test('Notability editable PDF text is not duplicated over its original vector text',async()=>{
+ const pdf=await PDFDocument.create(),page=pdf.addPage([300,200]);page.drawText('font sample',{x:30,y:150,size:14});const file=new File([await pdf.save()],'text.pdf');
+ const out=await convert(file,'note',{editablePdf:true});const files=await unzip(out.bytes),{pages}=await importNotability(files,'text');assert.ok(pages[0].annotations.some(x=>x.kind==='text'));
+ const paper=pages[0].paper, ref=paper.pdf.getPage(0).node.Contents();let all='';for(const r of ref.asArray?.()??[ref])all+=streamText({pdf:paper.pdf,index:paper.index});assert.doesNotMatch(all,/font sample/);
+ assert.equal([...files.keys()].filter(k=>k.endsWith('.pdf')).length,1);
+});

@@ -16,7 +16,13 @@ const int=n=>concat([tag(16+Math.log2(width(n))),integer(n,width(n))]);
 const header=(type,n)=>n<15?tag(type+n):concat([tag(type+15),int(n)]);
 export function writePlist(root) {
   const objects=[];
+  // Reuse immutable scalars across thousands of attributed text boxes.
+  const scalars=new Map(),uids=new Map();
   function add(value) {
+    const pool=value instanceof UID?uids:typeof value==='object'?null:scalars;
+    const key=value instanceof UID?value.index:value;
+    if(pool?.has(key)) return pool.get(key);
+    pool?.set(key,objects.length);
     const index = objects.length;
     objects.push(null);
     if (Array.isArray(value)) objects[index] = {kind:'array',refs:value.map(add)};
