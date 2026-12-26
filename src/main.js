@@ -1,5 +1,5 @@
 import {english} from './language.js';
-import {inputFormats as formats, sourceKind, targets, outputName} from './converter.js';
+import {inputFormats as formats, sourceKind, targets, outputName} from './formats.js';
 
 const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
@@ -166,7 +166,7 @@ function append(files) {
   updateActions();
 }
 function workerTask(payload) {
-  const worker = new Worker(new URL('./worker.js', import.meta.url), {type:'module'});
+  const worker = new Worker(new URL('./worker.js?v=7', import.meta.url), {type:'module'});
   return new Promise((resolve, reject) => {
     const finish = (action, value) => {
       worker.terminate();

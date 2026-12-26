@@ -1,0 +1,16 @@
+export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', freenotes: '自由笔记'};
+export const inputFormats = {...formats, hinote:'华为笔记'};
+export const preferredTarget = {hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes'};
+export function sourceKind(name) {
+  const extension = name.split('.').pop().toLowerCase();
+  return name.includes('.') && Object.hasOwn(inputFormats, extension) ? extension : null;
+}
+export function targets(kind) { return Object.keys(inputFormats).filter(target => target !== kind); }
+
+export function outputName(name, target, used) {
+  const base = (name.slice(0,name.lastIndexOf('.')).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').trim().replace(/[. ]+$/,'') || '笔记');
+  let output = base + '.' + target;
+  for (let n=2; used.has(output.toLowerCase()); n++) output = base + ' (' + n + ').' + target;
+  used.add(output.toLowerCase());
+  return output;
+}
