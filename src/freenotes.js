@@ -103,7 +103,7 @@ function writeTextStyles(objects, item, scale) {
   objects[1].NSAttributeInfo = add({$class:dataClass, 'NS.data':join(info)});
 }
 
-function freeTextArchive(item, scale, page, seconds, order) {
+function freeTextArchive(item, scale, page, seconds, order, anchorTop=false) {
   const archive=readPlist(templateBytes(), {preserveReals:true}), objects=archive.$objects;
   const [left,top,right,bottom]=item.rect, size=Math.max(0.1,(item.fontSize??16)*scale);
   const text = String(item.text ?? '');
@@ -116,7 +116,8 @@ function freeTextArchive(item, scale, page, seconds, order) {
   const insetCorrection = item.notabilityCaption ? 3 : 0;
   const extraWidth = (contentWidth-(right-left))*scale/2;
   const cx = (left+right)*scale/2 + (extraWidth-insetCorrection)*dx;
-  const extraHeight = item.minFreeNotesHeight ? (height-(bottom-top)*scale)/2 : 0;
+  // Grow short PDF text boxes downwards to keep their original top edge.
+  const extraHeight = item.minFreeNotesHeight || anchorTop ? (height-(bottom-top)*scale)/2 : 0;
   const cy = (top+bottom)*scale/2 + (extraWidth-insetCorrection)*dy + extraHeight*dx;
   objects[2]=text;
   writeTextStyles(objects, item, scale);
@@ -671,7 +672,7 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
   const gridTemplate = customGrid ? join([f(2,2),f(5,join([f(2,1),f(4,ref),f(5,asset),f(7,templateName),f(8,0xffffffff)]))]) : empty;
   let offset=0, nativeStrokes=0, nativeText=0, nativeImages=0, stackingChanged=false;
   let splitStrokes=0, outlineShapes=0, imageShapes=0, flattenedShapes=0, mappedBrushes=0;
-  let adjustedStrokes = 0;
+  let adjustedStrokes = 0, calibratedMarginStrokes = 0;
   const isUnderlay = item =>
     (item.kind === 'stroke' && (item.blend || item.opacity < 0.99)) ||
     (item.kind === 'shape' && (item.fillOpacity || item.opacity) < 0.99);
@@ -700,8 +701,17 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
           adjustedStrokes++;
         }
       }
-      // Below this canvas diameter FreeNotes can omit whole PDF paths.
-      const minimum = model.sourceFormat==='marginpkg' && pen ? 2.85 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER : 0.01;
+      // FreeNotes 4.1 pen swatches: 2.5, 2.85 and 3.5 canvas units
+      // render near 1, 1.7 and 3. Below 2 the samples can disappear.
+      const marginPen=model.sourceFormat==='marginpkg' && pen && !ink.brush;
+      const minimum=marginPen ? 2.3 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER : 0.01;
+      if(marginPen) {
+        const encode=d=>Math.max(minimum,d,2+d/2);
+        const peak=ink.width*scale, encoded=encode(peak);
+        const factors=ink.widthFactors?.map(f=>encode(peak*f)/encoded);
+        if(encoded!==peak || factors?.some((f,i)=>Math.abs(f-ink.widthFactors[i])>1e-9)) calibratedMarginStrokes++;
+        ink={...ink,width:encoded/scale,widthFactors:factors};
+      }
       entries.push(f(3,freeStrokeObject(ink,scale,id,now,entries.length,minimum)));
       strokeCount++;
     }
@@ -723,8 +733,10 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
       }
       if (item.kind === 'text' && item.text?.length) {
         // Allow space for fallback glyphs without moving the label anchor.
-        const caption=item.pdfCid ? {...item,wrappingWidth:item.rect[2]-item.rect[0]+item.fontSize+6/scale} : item;
-        entries.push(f(4,freeTextArchive(caption,scale,id,seconds,order)));
+        const caption=model.sourceFormat==='starnote' ? {...item,
+          wrappingWidth:item.rect[2]-item.rect[0]+(item.sourceType===45 ? 0 : item.fontSize*(item.sourceGroup ? .36 : .75)),
+          minFreeNotesHeight:item.sourceGroup ? item.rect[3]-item.rect[1]+item.fontSize*.65 : item.fontSize*1.5} : item.pdfCid ? {...item,wrappingWidth:item.rect[2]-item.rect[0]+item.fontSize+6/scale} : item;
+        entries.push(f(4,freeTextArchive(caption,scale,id,seconds,order,model.sourceFormat==='marginpkg'&&item.pdfCid)));
         nativeText++;
         boxCount++;
       } else if (item.kind === 'stroke' && item.line === 'solid') {
@@ -803,6 +815,7 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
   include('AssetState/imageObjectState.dat',join(imageState));
   for (const name of ['Records/record.dat','WebVideos/webVideo.dat','AssetState/imageState.dat','AssetState/assetState.dat','Objects/Images/','Images/','FNPages/','FNPagesObject/']) include(name,empty);
   const warnings = [];
+  if (calibratedMarginStrokes) warnings.push(calibratedMarginStrokes + ' 条笔迹按自由笔记的显示效果调整了笔宽，极细线可能偏粗');
   if (adjustedStrokes) warnings.push(adjustedStrokes + ' 个笔迹对象按自由笔记 4.1 的显示效果校准了笔宽');
   if (mappedBrushes) warnings.push(mappedBrushes + ' 条铅笔或细线使用自由笔记的对应笔刷，笔宽和深浅可能有差异');
   if (nativeText) warnings.push('原字体需在目标设备可用，否则自由笔记可能替换字体');

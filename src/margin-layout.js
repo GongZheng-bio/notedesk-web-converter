@@ -85,8 +85,26 @@ function wrap(text,limit=22) {
   }
   return rows.join('\n');
 }
-export async function mindPage(nodes) {
-  nodes.forEach((node,i)=>{node.number=i+1;});
+// Only the first field holds canvas coordinates. The trailing pair describes style.
+function anchor(raw) {
+  const xy=typeof raw==='string'?raw.split(';',1)[0].split(','):[];
+  return xy.length===2&&xy.every(n=>n.trim()&&Number.isFinite(Number(n)))?xy.map(Number):null;
+}
+
+// Keep unpositioned siblings in their original slots. Only compare anchors
+// from one column, where the vertical ordering is unambiguous.
+function orderColumn(nodes) {
+  const fixed=nodes.filter(n=>n.anchor);
+  if(fixed.length<2) return nodes;
+  const x=fixed[0].anchor[0];
+  if(fixed.some(n=>Math.abs(n.anchor[0]-x)>1)) return nodes;
+  fixed.sort((a,b)=>a.anchor[1]-b.anchor[1]);
+  let i=0;
+  return nodes.map(n=>n.anchor?fixed[i++]:n);
+}
+
+export async function mindPage(nodes,{gallery=false}={}) {
+  nodes.forEach((node,i)=>{node.number=i+1;node.anchor=anchor(node.mindPos);});
   const byId=new Map(nodes.map(n=>[n.id,n]));
   const incoming=new Set(nodes.flatMap(n=>n.links));
   const placed=new Set(),edges=[],items=[];
@@ -97,14 +115,13 @@ export async function mindPage(nodes) {
     placed.add(node);
     node.x=30+depth*390;right=Math.max(right,node.x+360);
     const start=bottom;
-    for(const id of node.links) {
-      const child=byId.get(id);
-      if(!child) continue;
+    const children=[...new Set(node.links)].map(id=>byId.get(id)).filter(child=>child&&child!==node);
+    for(const child of orderColumn(children)) {
       edges.push([node,child]);place(child,depth+1);
     }
     const title=wrap(node.title||'摘录',16),body=wrap(node.body);
     const th=title.split('\n').length*24+6,bh=body?body.split('\n').length*20+8:0;
-    const h=th+bh+40+node.drawings.reduce((n,d)=>n+d.h+12,0);
+    const h=th+bh+40+(node.pictures??[]).reduce((n,p)=>n+p.h+12,0)+node.drawings.reduce((n,d)=>n+d.h+12,0);
     bottom=Math.max(bottom,start+h+22);
     const x=node.x,y=(start+bottom-h-22)/2;
     node.mid=y+h/2;node.card=[x,y,x+330,y+h];
@@ -112,6 +129,10 @@ export async function mindPage(nodes) {
     items.push(label(title,x+12,y+9,306,th,16,'#144C6B'));
     if(body) items.push(label(body,x+12,y+9+th,306,bh,12,'#233645'));
     let dy=y+12+th+bh;
+    for(const {bytes,w,h} of node.pictures??[]) {
+      items.push({kind:'image',bytes,rect:[x+14,dy,x+14+w,dy+h],opacity:1});
+      dy+=h+12;
+    }
     for(const d of node.drawings) {
       for(const line of d.lines) {
         line.points=line.points.map(([u,v])=>[x+14+(u-d.left)*d.scale,dy+(v-d.top)*d.scale]);
@@ -121,7 +142,18 @@ export async function mindPage(nodes) {
     }
     items.push(label('M'+node.number+'   '+node.ref,x+12,y+h-22,306,20,11,'#406C78'));
   }
-  for(const n of nodes) if(!incoming.has(n.id)) place(n,0);
+  if(gallery) {
+    for(let i=0;i<nodes.length;i+=2) {
+      const start=bottom;
+      place(nodes[i],0);
+      if(nodes[i+1]) {
+        const end=bottom;
+        bottom=start;
+        place(nodes[i+1],1);
+        bottom=Math.max(end,bottom);
+      }
+    }
+  } else for(const n of orderColumn(nodes.filter(n=>!incoming.has(n.id)))) place(n,0);
   for(const n of nodes) place(n,0);
   const page=sheet([right,bottom+10],null,items);
   const pdf=await PDFDocument.create(),paper=pdf.addPage(page.size);
@@ -142,6 +174,7 @@ export async function mindPage(nodes) {
   }
   await pdf.flush();
   page.paper={pdf,index:0};
+  page.cards=nodes.map(n=>({rect:n.card,anchor:n.anchor,number:n.number}));
   page.mindLinks=edges.map(([a,b])=>[a.id,b.id]);
   return page;
 }

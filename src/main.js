@@ -1,3 +1,5 @@
+import {wellnoteStatus} from './wellnote.js';
+import {identifyNoteArchive} from './note-kind.js';
 import {english} from './language.js';
 import {inputFormats as formats, sourceKind, targets, outputName} from './formats.js';
 
@@ -64,7 +66,7 @@ $('language').addEventListener('click', () => {
   history.replaceState(history.state, '', url);
 });
 
-input.accept = Object.keys(formats).map(extension => '.' + extension).join(',');
+input.accept = [...Object.keys(formats),'wellnote'].map(extension => '.' + extension).join(',');
 for (const button of targetButtons) {
   button.addEventListener('click', () => chooseDestination(button.dataset.format));
 }
@@ -130,12 +132,14 @@ function setRowTarget(row, target) {
   row.target = row.select.value = target;
   updateRow(row, target ? formats[row.kind] + ' · 待转换' : '已是目标格式');
 }
-function append(files) {
+async function append(files) {
   if (batchBusy) return;
   const available = Math.max(0, 100 - queue.length);
   const incoming = Array.from(files).slice(0, available);
   for (const file of incoming) {
-    const kind = sourceKind(file.name), candidates = kind ? targets(kind) : [];
+    let kind=sourceKind(file.name),candidates=kind?targets(kind):[];
+    if(file.name.toLowerCase().endsWith('.note')){try{kind=await identifyNoteArchive(file);candidates=targets(kind)}catch{kind=null}}
+    const notice = file.name.toLowerCase().endsWith('.wellnote') ? await wellnoteStatus(file) : '';
     const node = element('li', '', 'file-row');
     const details = element('div', '', 'file-meta');
     const name = element('strong', file.name);
@@ -163,7 +167,7 @@ function append(files) {
     });
     node.append(details, select, download, remove);
     items.append(node);
-    updateRow(row, kind ? (row.target ? formats[kind] + ' · 待转换' : '已是目标格式') : '格式暂不支持');
+    updateRow(row, notice || (kind ? (row.target ? formats[kind] + ' · 待转换' : '已是目标格式') : '格式暂不支持'));
   }
   showStatus(files.length > available ? '每批最多添加 100 个文件。' : '');
   updateActions();

@@ -50,6 +50,7 @@
         <span class="add-icon" aria-hidden="true">+</span>
         <strong data-en="Choose files">选择笔记文件</strong>
         <span class="drop-hint" data-en="Select multiple files">支持多选<span class="drag-hint" data-en=" or drag them here">，也可拖到这里</span></span>
+        <small data-en="StarNote import (experimental) · .note files are identified by content. Layout and editing may differ.">StarNote 导入（实验）· 自动区分两种 .note 文件，排版和编辑功能可能有差异</small>
       </label>
       <section id="queue" hidden aria-label="转换队列" data-en-label="Conversion queue">
         <ul id="items" class="items"></ul>
@@ -102,6 +103,7 @@
       <button id="close-help" class="close-help" type="button" aria-label="关闭说明" data-en-label="Close help">×</button>
       <h2 id="help-title" data-en="How to use NoteDesk">怎么使用</h2>
       <p data-en="Choose an output format, then add one or more files. Use the menu beside each file to choose a different format.">先选目标格式，再添加一个或多个来源文件。想混用不同目标时，改动文件右侧的格式选择即可。</p>
+      <p data-en="NoteDesk can identify .wellnote files only. To convert, export a PDF with annotations from Wellnote. Keep the original for recordings and layers. Flattened handwriting may stay in the page background.">目前仅识别 .wellnote 文件。转换时请从 Wellnote 导出含批注的 PDF。合并到页面的手写内容可能只保留在底图中，请保留原件以使用录音和图层。</p>
       <p data-en="For Goodnotes, export each notebook as a separate .goodnotes file. You can add several files at once.">从 Goodnotes 导出时，请将每本笔记单独保存为 .goodnotes 文件。可以一次添加多个文件批量转换。</p>
       <p data-en="Huawei Notes (.hinote) export is experimental and has not been verified on Huawei devices. Keep the original.">华为笔记（.hinote）导出为实验功能，尚未在华为设备上验证，请保留原件。</p>
       <p data-en="MarginNote (.marginpkg) import and export are experimental. Source PDFs become page backgrounds, mind maps are rebuilt visually, and the native MarginNote database is not preserved in full. Keep the original and check the result in the destination app.">MarginNote（.marginpkg）导入和导出为实验功能。源 PDF 会成为页面底图，脑图会按视觉节点和连线重建，MarginNote 原生数据库不会完整保留。请保留原件，并在目标软件中检查结果。</p>

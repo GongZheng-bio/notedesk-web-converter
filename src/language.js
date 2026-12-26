@@ -1,5 +1,9 @@
 // Translate only application messages. Never run replacements over the DOM or user filenames.
 const phrases = new Map(Object.entries({
+  '无法读取 Wellnote 目录，请检查文件或重新导出。':'Cannot read the Wellnote archive. Check the file or export it again.',
+  '未识别出 Wellnote 笔记结构，请检查文件。':'Unrecognized Wellnote archive. Check the file.',
+  'Wellnote 笔记已加密，无法直接转换。请从 Wellnote 导出含批注的 PDF，再添加 PDF。':'This Wellnote file is encrypted. Export a PDF with annotations from Wellnote and add the PDF here.',
+  '已识别 Wellnote，暂不支持直接转换。请从 Wellnote 导出含批注的 PDF，再添加 PDF。':'Wellnote detected. Direct conversion is unavailable. Export a PDF with annotations from Wellnote and add the PDF here.',
   '检测到多个 Goodnotes 笔记目录，请分别导出每本笔记后再转换。':'Multiple Goodnotes folders found. Export each notebook separately and try again.',
   '未找到完整的 Goodnotes 页面索引，请从 Goodnotes 重新导出单本 .goodnotes 文件。':'Missing Goodnotes page indexes. Export a single notebook from Goodnotes as a .goodnotes file and try again.',
   '华为笔记 · 待转换':'Huawei Notes · Ready',
@@ -44,6 +48,10 @@ const counts = new Map(Object.entries({
   '段录音未随笔记导出':'recordings omitted', '页未提取对象，保留原页':'pages kept as backgrounds',
   '个图片资源缺失':'missing images', '条遮字胶带转为普通笔迹，无法点击揭开':'tapes converted to static strokes',
   '条自由笔记胶带无法点击揭开，未提供印花的胶带按纯色显示':'static tapes (solid color if no pattern provided)',
+  '条笔迹按自由笔记的显示效果调整了笔宽，极细线可能偏粗':'stroke widths calibrated for FreeNotes. Very fine lines may appear thicker.',
+  '张图片摘录已恢复':'picture excerpts recovered',
+  '项图片摘录未能读取':'picture excerpts could not be read',
+  '张独立图片摘录按来源页排序':'standalone picture excerpts sorted by source page',
   '个笔迹对象按自由笔记 4.1 的显示效果校准了笔宽':'stroke widths adjusted for FreeNotes 4.1',
   '条铅笔或细线使用自由笔记的对应笔刷，笔宽和深浅可能有差异':'strokes mapped to FreeNotes brushes (width and tone may vary)',
   '条虚线或点线已拆成笔迹段':'dashed or dotted lines split into segments', '个轮廓图形已转为笔迹':'outlines converted to strokes',

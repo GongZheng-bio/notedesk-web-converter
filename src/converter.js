@@ -9,16 +9,18 @@ import {importFreeNotes, exportFreeNotes} from './freenotes.js';
 import {importGoodNotes, exportGoodNotes} from './goodnotes.js';
 import {importNotability, exportNotability} from './notability.js';
 import {importMarginNote, exportMarginNote} from './marginnote.js';
+import {importStarNote,identifyNoteArchive} from './starnote.js';
+import {sourceKind, targets} from './formats.js';
 
 const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote]};
-import {sourceKind, targets} from './formats.js';
 export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName} from './formats.js';
 
 export async function convert(file, target, options) {
-  const source = sourceKind(file.name);
+  let source=sourceKind(file.name);
+  if(file.name.toLowerCase().endsWith('.note')) source=await identifyNoteArchive(file);
   if (!source || !targets(source).includes(target)) throw Error('暂不支持此转换方向');
   if (!file.size) throw Error('文件为空，请选择有内容的文件');
-  const name = file.name.slice(0, -(source.length + 1));
+  const name = file.name.slice(0,file.name.lastIndexOf('.'));
   let model;
   if (source === 'pdf') {
     const bytes = new Uint8Array(await file.arrayBuffer());
@@ -26,9 +28,10 @@ export async function convert(file, target, options) {
     model = documentModel(name, pdf.getPages().map((page, index) => sheet(pageSize(page), {pdf,index})), bytes);
     if(options?.editablePdf) await liftPdfObjects(model,pdf,options);
   } else {
-    model = source==='marginpkg' ? await importMarginNote(await unzip(file), name, {linkedPdf:target==='pdf'&&typeof OffscreenCanvas!=='undefined',editable:['freenotes','note','goodnotes'].includes(target)}) : await adapters[source][0](await unzip(file), name);
+    const archive=await unzip(file);
+    model = source==='starnote' ? await importStarNote(archive,name) : source==='marginpkg' ? await importMarginNote(archive, name, {linkedPdf:target==='pdf'&&typeof OffscreenCanvas!=='undefined',editable:['freenotes','note','goodnotes'].includes(target)}) : await adapters[source][0](archive, name);
   }
-  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'marginpkg' ? {title:name} : target === 'hinote' ? options : target === 'goodnotes' || (target === 'freenotes' && source === 'goodnotes') ? options : target==='note' ? {editablePdf:source==='pdf'&&!!options?.editablePdf,editableText:source==='pdf'?!!options?.editablePdf:(source==='marginpkg'||options?.editableText===true),includeRecordings:['freenotes','hinote'].includes(source) && options?.includeRecordings===true} : undefined);
+  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'marginpkg' ? {title:name} : target === 'hinote' ? options : target === 'goodnotes' || (target === 'freenotes' && source === 'goodnotes') ? options : target==='note' ? {editablePdf:source==='pdf'&&!!options?.editablePdf,editableText:source==='pdf'?!!options?.editablePdf:(source==='marginpkg'||(source==='starnote'?options?.editableText!==false:options?.editableText===true)),includeRecordings:['freenotes','hinote'].includes(source) && options?.includeRecordings===true} : undefined);
   const ink = model.pages.reduce((sum, page) => sum + page.annotations.filter(item=>item.kind==='stroke').length, 0);
   const editableInk = ink - (output.imageTapes ?? 0);
   const native = output.nativeStrokes ?? ink;

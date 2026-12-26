@@ -72,6 +72,26 @@ function decompress(data) {
   return output;
 }
 
+// Snapped outlines and their separate fill objects share the same geometry.
+function geometryPoints(shape) {
+  const key=[1,2,3,4].find(k=>shape.data(k).length);
+  if (!key) return [];
+  const g=shape.sub(key), xy=p=>[p.num(1),p.num(2)];
+  if (key===1) return g.all(1).map(raw=>xy(new Wire(raw)));
+  const [cx,cy]=xy(g.sub(1)), [w,h]=xy(g.sub(2));
+  if (key===2) {
+    const [ex,ey]=xy(g.sub(3));
+    return Array.from({length:33},(_,i)=>{
+      const t=i/32, u=1-t;
+      return [cx*u*u+2*w*t*u+ex*t*t,cy*u*u+2*h*t*u+ey*t*t];
+    });
+  }
+  const angle=g.num(3), c=Math.cos(angle), s=Math.sin(angle);
+  const rotate=(x,y)=>[cx+x*c-y*s,cy+x*s+y*c];
+  if (key===3) return [[-1,-1],[1,-1],[1,1],[-1,1],[-1,-1]].map(([x,y])=>rotate(x*w/2,y*h/2));
+  return Array.from({length:65},(_,i)=>rotate(w*Math.cos(i*Math.PI/32),h*Math.sin(i*Math.PI/32)));
+}
+
 function decodeInk(object, origin) {
   const data=decompress(object.data(2));
   if (data.length<9 || dec.decode(data.subarray(0,4))!=='tpl\0' || little(data,4,4)!==data.length) {
@@ -98,7 +118,12 @@ function decodeInk(object, origin) {
     r.at+=size;
     return p;
   };
-  const cmd=block(2), samples=[];
+  const cmd=block(2), paths=[];
+  let samples=[];
+  function moveTo(p) {
+    if (samples.length) paths.push(samples);
+    samples=[p];
+  }
   const curve=(mid,end) => {
     const a=samples.at(-1);
     if (!a) throw Error('Goodnotes 笔迹缺少起点');
@@ -113,7 +138,7 @@ function decodeInk(object, origin) {
       const op = view.getUint16(cmd.at, true);
       cmd.at += 2;
       if (op === 0 && starts.at + 20 <= starts.end) {
-        samples.push([view.getFloat32(starts.at,true), view.getFloat32(starts.at+4,true), width]);
+        moveTo([view.getFloat32(starts.at,true), view.getFloat32(starts.at+4,true), width]);
         starts.at += 20;
       } else if (op === 1 && controls.at + 44 <= controls.end) {
         const at = controls.at;
@@ -125,41 +150,59 @@ function decodeInk(object, origin) {
     if (starts.at !== starts.end || controls.at !== controls.end) throw Error('Goodnotes 笔迹坐标未完整读取');
   } else if (format.includes('S(uu)') && fixed) {
     const starts=block(8), controls=block(16);
-    while (starts.at<starts.end) samples.push(point(starts,width));
-    while (controls.at<controls.end) curve(point(controls,width),point(controls,width));
+    if (cmd.at===cmd.end) {
+      while (starts.at<starts.end) samples.push(point(starts,width));
+      while (controls.at<controls.end) curve(point(controls,width),point(controls,width));
+    }
+    while (cmd.at<cmd.end) {
+      const op=view.getUint16(cmd.at,true); cmd.at+=2;
+      if (op===0) moveTo(point(starts,width));
+      else if (op===1) curve(point(controls,width),point(controls,width));
+      else throw Error('Goodnotes 笔刷指令暂未支持');
+    }
+    if (starts.at!==starts.end || controls.at!==controls.end) throw Error('Goodnotes 笔迹坐标未完整读取');
   } else if (format===triples || format==='vu'+triples.slice(1)) {
     const starts=block(4), controls=block(4);
     if (cmd.at===cmd.end) for (const r of [starts,controls]) while (r.at<r.end) samples.push(point(r,null));
     while (cmd.at<cmd.end) {
       const op=view.getUint16(cmd.at,true); cmd.at+=2;
       const w=fixed&&op<2?width:null;
-      if (op&1) curve(point(controls,w),point(controls,w));
-      else samples.push(point(starts,w));
+      if (op===0 || op===2) moveTo(point(starts,w));
+      else if (op===1) curve(point(controls,w),point(controls,w));
+      else if (op===3) {
+        // The two diameters follow both coordinate pairs in a dashed curve.
+        const a=point(controls,0), b=point(controls,0);
+        [a[2],b[2]]=point(controls,0);
+        curve(a,b);
+      } else if (op===4) {
+        moveTo(point(starts,null));
+        starts.at+=4; // extra brush parameter
+      } else if (op===5) {
+        curve(point(controls,null),point(controls,null));
+        controls.at+=12; // three brush parameters, not another sample
+      } else throw Error('Goodnotes 笔刷指令暂未支持');
     }
+    if (starts.at!==starts.end || controls.at!==controls.end) throw Error('Goodnotes 笔迹坐标未完整读取');
   } else throw Error('Goodnotes 笔刷类型暂未支持');
   if (!samples.length && width>0) {
-    const shape=object.sub(9), key=[...shape.fields.keys()][0], geometry=shape.sub(key);
-    for (const [field] of geometry.fields) for (const raw of geometry.all(field)) {
-      const p=new Wire(raw); samples.push([p.num(1),p.num(2),width]);
-    }
-    if (key===4 && samples.length===2) {
-      const [center,radius]=samples, angle=geometry.num(3); samples.length=0;
-      for(let i=0;i<=48;i++) {
-        const t=i*Math.PI/24, x=radius[0]*Math.cos(t), y=radius[1]*Math.sin(t);
-        samples.push([center[0]+x*Math.cos(angle)-y*Math.sin(angle),center[1]+x*Math.sin(angle)+y*Math.cos(angle),width]);
-      }
-    }
+    for (const [x,y] of geometryPoints(object.sub(9))) samples.push([x,y,width]);
   }
-  if (!samples.length && !object.data(9).length) return null;
+  if (!samples.length && !object.data(9).length) return [];
   if (!samples.length) throw Error('此 Goodnotes 几何对象暂未支持');
   const rgba=object.sub(4), offset=object.sub(6);
   const color=[1,2,3].reduce((n,k)=>n*256+Math.round(Math.max(0,Math.min(1,rgba.num(k)))*255),0);
   const dx = offset.num(1) + origin[0], dy = offset.num(2) + origin[1];
-  const ink = stroke(samples.map(([x,y])=>[x+dx,y+dy]),samples.map(p=>p[2]),hexColor(color),Math.max(0,Math.min(1,rgba.num(4,1))),object.num(5) === 1);
-  if (ink.blend && ink.opacity < 0.99) ink.behindContent = true;
-  if (object.num(3) === 5) ink.brush = 'pencil';
-  if (object.num(3) === 1 && ink.width < 2) ink.brush = 'fine-pen';
-  return ink;
+  paths.push(samples);
+  return paths.map(path=>{
+    const ink = stroke(path.map(([x,y])=>[x+dx,y+dy]),path.map(p=>p[2]),hexColor(color),Math.max(0,Math.min(1,rgba.num(4,1))),object.num(5) === 1);
+    if (ink.blend && ink.opacity < 0.99) ink.behindContent = true;
+    if (object.num(3) === 5) ink.brush = 'pencil';
+    // FreeNotes 4.1's fine-pen layer is rendered as a display-only texture
+    // below roughly 2.3 canvas units. Keep the editable stroke as a normal
+    // pen and preserve its relative pressure instead.
+    if (object.num(3) === 1 && ink.width < 2) ink.brush = 'fine-pen';
+    return ink;
+  });
 }
 
 function goodColor(rgba) {
@@ -291,12 +334,23 @@ function decodeConnector(connector, objects) {
   const elbow = connector.data(21).length>0;
   const link = connector.sub(elbow ? 21 : 20);
   const anchors = [1,3].map(key=>{
-    const end = link.sub(key).sub(2);
+    const endpoint = link.sub(key);
+    if (endpoint.data(1).length) {
+      const p=endpoint.sub(1);
+      return {point:[p.num(1),p.num(2)]};
+    }
+    const end = endpoint.sub(2);
     const object = objects.get(end.sub(1).text(1));
     if (!object) throw Error('Goodnotes 连接对象缺少可定位的端点');
     return connectorAnchor(object,end.num(2));
   });
   const [start,end] = anchors.map(anchor=>anchor.point);
+  for (const [i,anchor] of anchors.entries()) if (!anchor.normal) {
+    const other=anchors[1-i].point;
+    const dx=other[0]-anchor.point[0], dy=other[1]-anchor.point[1];
+    const length=Math.hypot(dx,dy)||1;
+    anchor.normal=elbow ? (Math.abs(dx)>Math.abs(dy) ? [Math.sign(dx),0] : [0,Math.sign(dy)]) : [dx/length,dy/length];
+  }
   let points;
   if (elbow) {
     const middle = link.sub(2);
@@ -400,8 +454,7 @@ export async function importGoodNotes(files, name) {
       origins.set(id,position);
       visiting.delete(id);
       if ([7,10].includes(key)) {
-        const ink = decodeInk(value,position);
-        if (ink) annotations.push(ink);
+        for (const ink of decodeInk(value,position)) annotations.push(ink);
         return;
       }
       if (modern) {
@@ -422,7 +475,13 @@ export async function importGoodNotes(files, name) {
       const box=value.sub(2), pos=box.sub(1), dims=box.sub(2);
       const w=dims.num(1), h=dims.num(2);
       const rect=w>0&&h>0 ? frame(pos.num(1)+dx,pos.num(2)+dy,w,h) : frame(50,60+annotations.length*32,Math.max(10,size.num(1)-100),32);
-      if (key===1) {
+      if (key===9) {
+        const points=geometryPoints(value.sub(4)).map(([x,y])=>[x+dx,y+dy]);
+        if (points.length<3) throw Error('Goodnotes 填色形状无法解析');
+        const fill=value.sub(7);
+        annotations.push({kind:'shape',shapeType:'polygon',points,rect,closed:true,width:0,
+          color:goodColor(fill),opacity:0,fill:goodColor(fill),fillOpacity:fill.num(4,1)});
+      } else if (key===1) {
         const attachment = [value.text(1000), value.text(4), header.text(4), header.text(7)]
           .filter(Boolean).map(id => paths.get(id) ?? 'attachments/' + id)
           .find(path => files.has(path));
@@ -451,6 +510,7 @@ export async function importGoodNotes(files, name) {
     pages.push(sheet([size.num(1),size.num(2)],paper,annotations));
   }
   const model=documentModel(name,pages);
+  model.sourceFormat='goodnotes';
   model.warnings = [];
   if (modernTextCount) model.warnings.push('Goodnotes 新式文字对象的边距和底色可能有差异');
   if (separatedShapes) model.warnings.push(separatedShapes+' 个 Goodnotes 带文字的形状已拆成形状和文本框');
