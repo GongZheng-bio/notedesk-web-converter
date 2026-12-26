@@ -685,7 +685,6 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
     const entries = [];
     let strokeCount = 0, boxCount = 0;
     function addStroke(ink) {
-      if (ink.brush) mappedBrushes++;
       // FreeNotes 4.1 renders marker diameters 7.77 and 15.53 at about
       // 11.6 and 27 page units. Invert that response for open marker lines.
       const marker = ink.blend || (ink.shapeType === 'line' && ink.opacity < 0.99);
@@ -704,12 +703,21 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
       // FreeNotes 4.1 pen swatches: 2.5, 2.85 and 3.5 canvas units
       // render near 1, 1.7 and 3. Below 2 the samples can disappear.
       const marginPen=model.sourceFormat==='marginpkg' && pen && !ink.brush;
-      const minimum=marginPen ? 2.3 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER : 0.01;
-      if(marginPen) {
+      // Tool 5 renders fine writing faintly. Use tool 1 for opaque Goodnotes
+      // ink, including variable strokes that cross the fine-pen threshold.
+      // 2.26 stored units give a visible floor of about 0.52 canvas units.
+      const goodPen=model.sourceFormat==='goodnotes' && !customGrid && pen && (!ink.brush || ink.brush==='fine-pen');
+      if (goodPen && ink.brush) ink={...ink,brush:undefined};
+      if (ink.brush) mappedBrushes++;
+      const minimum=goodPen ? 2.26 : marginPen ? 2.3 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER : 0.01;
+      if(marginPen || goodPen) {
         const encode=d=>Math.max(minimum,d,2+d/2);
         const peak=ink.width*scale, encoded=encode(peak);
         const factors=ink.widthFactors?.map(f=>encode(peak*f)/encoded);
-        if(encoded!==peak || factors?.some((f,i)=>Math.abs(f-ink.widthFactors[i])>1e-9)) calibratedMarginStrokes++;
+        if(encoded!==peak || factors?.some((f,i)=>Math.abs(f-ink.widthFactors[i])>1e-9)) {
+          if (goodPen) adjustedStrokes++;
+          else calibratedMarginStrokes++;
+        }
         ink={...ink,width:encoded/scale,widthFactors:factors};
       }
       entries.push(f(3,freeStrokeObject(ink,scale,id,now,entries.length,minimum)));

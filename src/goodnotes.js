@@ -194,12 +194,10 @@ function decodeInk(object, origin) {
   const dx = offset.num(1) + origin[0], dy = offset.num(2) + origin[1];
   paths.push(samples);
   return paths.map(path=>{
-    const ink = stroke(path.map(([x,y])=>[x+dx,y+dy]),path.map(p=>p[2]),hexColor(color),Math.max(0,Math.min(1,rgba.num(4,1))),object.num(5) === 1);
+    const ink = stroke(path.map(([x,y])=>[x+dx,y+dy]),path.map(p=>p[2]*(!fixed && [1,5].includes(object.num(3)) ? 2 : 1)),hexColor(color),Math.max(0,Math.min(1,rgba.num(4,1))),object.num(5) === 1);
     if (ink.blend && ink.opacity < 0.99) ink.behindContent = true;
     if (object.num(3) === 5) ink.brush = 'pencil';
-    // FreeNotes 4.1's fine-pen layer is rendered as a display-only texture
-    // below roughly 2.3 canvas units. Keep the editable stroke as a normal
-    // pen and preserve its relative pressure instead.
+    // Preserve the source brush here. Each target maps it independently.
     if (object.num(3) === 1 && ink.width < 2) ink.brush = 'fine-pen';
     return ink;
   });
@@ -417,7 +415,10 @@ export async function importGoodNotes(files, name) {
   if (!entries.length || entries.length>3000) throw Error('Goodnotes 页数无效');
   for (const entry of entries) {
     const row=new Wire(entry), id=adjacent(row.text(1),-1);
-    const template=templates.get(links.get(id));
+    // Some exports increment only the last UUID byte (FF -> 00).
+    const noteId=row.text(1).toUpperCase();
+    const wrapped=noteId.endsWith('00') ? noteId.slice(0,-2)+'FF' : null;
+    const template=templates.get(links.get(id) ?? links.get(wrapped));
     if (!template) throw Error('Goodnotes 缺少页面模板');
     const size=template.sub(8), asset=template.text(4);
     let paper=null;
@@ -498,7 +499,9 @@ export async function importGoodNotes(files, name) {
         const opacity = background.num(4);
         const matrix = key === 8 ? value.sub(4) : new Wire();
         const rotation = Math.atan2(matrix.num(2),matrix.num(1,1))*180/Math.PI;
-        const sourceBox = value.sub(3), origin = sourceBox.sub(1), dimensions = sourceBox.sub(2);
+        // Field 3 contains RTF for type 12. Only rotated type 8 needs a source box.
+        const sourceBox = rotation ? value.sub(3) : new Wire();
+        const origin = sourceBox.sub(1), dimensions = sourceBox.sub(2);
         const textRect = rotation && dimensions.num(1)>0 && dimensions.num(2)>0
           ? frame(origin.num(1)+dx,origin.num(2)+dy,dimensions.num(1),dimensions.num(2)) : rect;
         annotations.push({...style,rect:textRect,...(rotation ? {rotation} : {}),...(opacity > 0 ? {backgroundColor:goodColor(background),backgroundOpacity:opacity} : {})});
@@ -522,11 +525,38 @@ function goodNotesStrokePaths(ink) {
   return displayPaths(ink).flatMap(nativePaths);
 }
 
+// Goodnotes paints variable-width ink from cached outlines, one per
+// quadratic segment. Retain the editable centreline in the first three arrays.
+function inkOutlines(points) {
+  const count=points.length-1;
+  const sizes=new Uint16Array(count).fill(5), ops=new Uint16Array(count*5);
+  const starts=new Float32Array(count*2), curves=new Float32Array(count*12);
+  const caps=new Float32Array(count*10), flags=new Uint16Array(count*2).fill(1);
+  for(let i=0;i<count;i++) {
+    const [x,y,d]=points[i], [u,v,e]=points[i+1];
+    const angle=Math.atan2(v-y,u-x), nx=-Math.sin(angle), ny=Math.cos(angle);
+    const r=d, s=e;
+    const left=angle+Math.PI/2, right=angle-Math.PI/2;
+    ops.set([0,2,3,2,3],5*i);
+    starts.set([x+r*nx,y+r*ny],2*i);
+    // Each side is a straight cubic, followed by a semicircle at the tip.
+    for(let k=1;k<=3;k++) {
+      const t=k/3, a=r+(s-r)*t, b=s+(r-s)*t;
+      curves.set([x+(u-x)*t+nx*a,y+(v-y)*t+ny*a],12*i+2*(k-1));
+      curves.set([u+(x-u)*t-nx*b,v+(y-v)*t-ny*b],12*i+6+2*(k-1));
+    }
+    caps.set([u,v,s,left,right,x,y,r,right,left],10*i);
+  }
+  return join([sizes,ops,starts,new Float32Array(0),curves,caps,flags].flatMap(array=>
+    [scalar(array.length,4),new Uint8Array(array.buffer)]));
+}
+
 function encodeInk(ink, author, i, id) {
   const version=join([f(1,2),f(2,i+1)]);
   const p=ink.points.map(([x,y],n)=>[x,y,ink.width*(ink.widthFactors?.[n]??1)]);
   const fixed = p.every(point=>point[2]===p[0][2]);
-  const samples = fixed ? p.map(([x,y])=>[x,y]) : p;
+  // Fixed ink stores a diameter. Fine-pen centreline triples store radii.
+  const samples = fixed ? p.map(([x,y])=>[x,y]) : p.map(([x,y,d])=>[x,y,d/2]);
   if (samples.length===1) {
     const [x,y,...diameter] = samples[0];
     samples.push([x+0.001,y,...diameter]);
@@ -544,8 +574,8 @@ function encodeInk(ink, author, i, id) {
   const body = fixed ? join([
     enc.encode('vuA(v)A(S(uu))A(S(uuuu))vA(f)\0'),scalar(2,2),scalar(p[0][2],4,true),
     ...commands,scalar(1,4),sample(samples[0]),scalar(count,4),...controls,scalar(1,2),scalar(0,4)
-  ]) : join([enc.encode(triples+'\0'),scalar(1,2),...commands,scalar(3,4),
-    sample(p[0]),scalar(6*count,4),...controls,new Uint8Array(28)]);
+  ]) : join([enc.encode(triples+'\0'),scalar(2,2),...commands,scalar(3,4),
+    sample(samples[0]),scalar(6*count,4),...controls,inkOutlines(samples)]);
   const full=join([enc.encode('tpl\0'),scalar(body.length+8,4),body]);
   const fragments=[];
   for (let n=0;n<full.length;n+=32768) {
@@ -555,7 +585,7 @@ function encodeInk(ink, author, i, id) {
   fragments.push(enc.encode('bv4$'));
   const rgb=ink.color.slice(1).match(/../g).map(hex=>parseInt(hex,16)/255);
   const head=join([f(1,id),f(2,version),f(8,author),f(9,i+10),f(16,24)]);
-  const obj=join([f(1,id),f(2,join(fragments)),ink.brush==='pencil'?f(3,5):ink.brush==='fine-pen'?f(3,1):empty,f(4,floats(...rgb,ink.opacity)),ink.blend||ink.opacity<0.99?f(5,1):empty,f(6,empty),f(7,f(1,join([f(1,i+9),f(2,i+1)]))),f(9,empty),f(15,version),f(21,24)]);
+  const obj=join([f(1,id),f(2,join(fragments)),ink.brush==='pencil'?f(3,5):ink.brush==='fine-pen'||!fixed?f(3,1):empty,f(4,floats(...rgb,ink.opacity)),ink.blend||ink.opacity<0.99?f(5,1):empty,f(6,empty),f(7,f(1,join([f(1,i+9),f(2,i+1)]))),f(9,empty),f(15,version),f(21,24)]);
   return join([packet(head),packet(f(7,obj))]);
 }
 

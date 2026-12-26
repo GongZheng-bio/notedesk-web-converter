@@ -119,7 +119,7 @@ async function inflate(data, size) {
   return output;
 }
 
-export async function unzip(bytes) {
+export async function unzip(bytes, {directoryOnly=false,namesOnly=false}={}) {
   // Keep large Files on disk. Small archives benefit from a single read.
   const sliced = bytes instanceof Blob && typeof bytes.stream === 'function' && bytes.size >= 4 * 1024 ** 2;
   if (!sliced && !(bytes instanceof Uint8Array)) bytes = new Uint8Array(await bytes.arrayBuffer());
@@ -136,6 +136,7 @@ export async function unzip(bytes) {
   if (end < minimum || u32(end + 4) || u16(end + 8) !== u16(end + 10)) throw invalid();
   const count = u16(end + 10), start = u32(end + 16);
   if (count > 16000 || start + u32(end + 12) !== end) throw invalid();
+  if (directoryOnly && end-start > 16*1024**2) throw invalid();
   if (start < base) {
     section = await range(start,end);
     base = start;
@@ -170,17 +171,25 @@ export async function unzip(bytes) {
         cursor += extraSize;
       }
     }
-    if (flags & 0x2041) throw Error('当前版本仅支持无密码 ZIP');
-    if (![0, 8].includes(method) || (method === 0 && size !== packed) || local + 30 + length + packed > start) throw invalid();
+    if (!directoryOnly) {
+      if (flags & 0x2041) throw Error('当前版本仅支持无密码 ZIP');
+      if (![0, 8].includes(method) || (method === 0 && size !== packed)) throw invalid();
+    }
+    if (local + 30 + length + packed > start) throw invalid();
     const name = dec.decode(section.subarray(at + 46 - base, at + 46 + length - base));
     if (!valid(name) || names.has(name)) throw invalid();
     names.add(name);
     total += size;
-    if (total > limit) throw Error('ZIP 解压后超过 256 MB');
+    if (!directoryOnly && total > limit) throw Error('ZIP 解压后超过 256 MB');
     entries.push({name, method, crc, size, local, length, flags, packed});
     at = next;
   }
   if (at !== end) throw invalid();
+  if (directoryOnly) return entries.map(({name,flags,method})=>({name,encrypted:!!(flags & 0x2041) || method===99}));
+  if (namesOnly) {
+    if (entries.some(({flags,method})=>(flags & 0x2041)||method===99)) throw Error('当前版本仅支持无密码 ZIP');
+    return entries.map(({name})=>name);
+  }
   const files = new Map();
   // Read adjacent small local headers and payloads together, even for thousands of entries.
   let chunk = sliced ? new Uint8Array() : bytes, origin = 0;

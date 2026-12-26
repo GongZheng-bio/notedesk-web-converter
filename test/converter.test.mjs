@@ -149,6 +149,28 @@ test('Goodnotes preserves pencil and fine pen alongside ordinary ink', async () 
   assert.deepEqual(restored.pages[0].annotations.map(a=>a.brush),items.map(a=>a.brush));
 });
 
+test('FreeNotes calibrates Goodnotes fine ink per sample in canvas units', async () => {
+  const fine = {...stroke([[1,1],[2,2],[3,3]],[.1,.8,1.6],'#186aca',1),brush:'fine-pen'};
+  const items = [fine,{...fine,brush:'pencil'},{...fine,brush:undefined,width:6},{...fine,opacity:.5}];
+  const model = documentModel('ink',[791,1582].map(w=>sheet([w,900],null,items)));
+  model.sourceFormat = 'goodnotes';
+  const out = await exportFreeNotes(model);
+  assert.equal(out.nativeStrokes,8);
+  const {pages} = await importFreeNotes(await unzip(out.bytes),'ink');
+  for (const [i,expected] of [[0,[2.26,2.4,2.8]],[1,[4.52,4.52,4.8]]]) {
+    const [pen,pencil,broad,transparent] = pages[i].annotations;
+    assert.equal(pen.brush,undefined);
+    assert.equal(pen.color,fine.color);
+    assert.equal(pen.opacity,1);
+    assert.deepEqual(pen.points,fine.points);
+    assert.deepEqual(pen.widthFactors.map(f=>+(pen.width*f).toFixed(3)),expected);
+    assert.equal(pencil.brush,'pencil');
+    assert.equal(broad.width,i===0 ? 6 : 7);
+    assert.equal(transparent.brush,'fine-pen');
+  }
+  assert.equal(fine.brush,'fine-pen');
+});
+
 test('Unavailable appearance resources keep editable text and tape', async () => {
   const tape={...stroke([[20,10],[50,30]],[4,4],'#fedcdb',1),brush:'tape',texture:'tapeTexture1'};
   const glyph={kind:'text',text:'测',fontKey:'墨韵书法体',fontSize:18,color:'#000000',opacity:1,rect:[1,1,30,30],glyphBounds:[2,2,19,19]};
