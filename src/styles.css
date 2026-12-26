@@ -38,6 +38,7 @@ button:disabled { cursor: default; opacity: .5; }
 }
 .format-icon { display: block; width: 56px; height: 56px; object-fit: contain; }
 .hinote-icon { border-radius: 13px; box-shadow: 0 1px 5px #132c5224; }
+.marginnote-icon { border-radius: 13px; }
 .pdf-icon { display: grid; place-items: center; width: 42px; height: 49px; margin: 3.5px 7px; border-radius: 6px; background: #c92c3b; color: #fff; font-weight: 750; font-size: 12px; }
 .dropzone { position: relative; display: grid; justify-items: center; align-content: center; gap: 7px; min-height: 174px; padding: 18px; border: 1px dashed #aeb9ca; border-radius: 14px; text-align: center; cursor: pointer; }
 .dropzone:hover, .dropzone:focus-within, .dropzone.drag { border-color: #245ee5; outline: 1px solid #245ee5; }
