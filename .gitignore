@@ -4,6 +4,7 @@ dist/
 *.note
 *.goodnotes
 *.freenotes
+*.hinote
 *.pdf
 
 # Local development documents and private sample tests

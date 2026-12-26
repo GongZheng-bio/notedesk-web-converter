@@ -1,3 +1,5 @@
+import {exportHiNote} from './hinote-export.js';
+import {importHiNote} from './hinote.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
 import {makePdf, readPdf, pageSize} from './pdf.js';
@@ -7,14 +9,15 @@ import {importFreeNotes, exportFreeNotes} from './freenotes.js';
 import {importGoodNotes, exportGoodNotes} from './goodnotes.js';
 import {importNotability, exportNotability} from './notability.js';
 
-const adapters = {freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability]};
+const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability]};
 export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', freenotes: '自由笔记'};
-export const preferredTarget = {pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes'};
+export const inputFormats = {...formats, hinote:'华为笔记'};
+export const preferredTarget = {hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes'};
 export function sourceKind(name) {
   const extension = name.split('.').pop().toLowerCase();
-  return name.includes('.') && Object.hasOwn(formats, extension) ? extension : null;
+  return name.includes('.') && Object.hasOwn(inputFormats, extension) ? extension : null;
 }
-export function targets(kind) { return Object.keys(formats).filter(target => target !== kind); }
+export function targets(kind) { return Object.keys(inputFormats).filter(target => target !== kind); }
 
 export async function convert(file, target, options) {
   const source = sourceKind(file.name);
@@ -30,7 +33,7 @@ export async function convert(file, target, options) {
   } else {
     model = await adapters[source][0](await unzip(file), name);
   }
-  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'goodnotes' || (target === 'freenotes' && source === 'goodnotes') ? options : target==='note' ? {editableText:source==='pdf'?!!options?.editablePdf:options?.editableText===true,includeRecordings:source==='freenotes' && options?.includeRecordings===true} : undefined);
+  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'hinote' ? options : target === 'goodnotes' || (target === 'freenotes' && source === 'goodnotes') ? options : target==='note' ? {editableText:source==='pdf'?!!options?.editablePdf:options?.editableText===true,includeRecordings:['freenotes','hinote'].includes(source) && options?.includeRecordings===true} : undefined);
   const ink = model.pages.reduce((sum, page) => sum + page.annotations.filter(item=>item.kind==='stroke').length, 0);
   const editableInk = ink - (output.imageTapes ?? 0);
   const native = output.nativeStrokes ?? ink;

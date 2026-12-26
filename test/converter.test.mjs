@@ -1,3 +1,4 @@
+import {importHiNote} from '../src/hinote.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PDFDocument,degrees} from '../src/vendor/pdf-lib.mjs';
@@ -11,7 +12,7 @@ import {exportNotability,importNotability} from '../src/notability.js';
 import {PlistReal, readPlist} from '../src/plist.js';
 import {Wire} from '../src/wire.js';
 import {inflateSync} from 'node:zlib';
-const readers={freenotes:importFreeNotes,goodnotes:importGoodNotes,note:importNotability};
+const readers={hinote:importHiNote,freenotes:importFreeNotes,goodnotes:importGoodNotes,note:importNotability};
 
 test('all advertised directions preserve page order and rotated physical sizes', async () => {
   const pdf=await PDFDocument.create();

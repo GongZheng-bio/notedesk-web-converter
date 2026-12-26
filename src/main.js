@@ -1,10 +1,11 @@
 import {english} from './language.js';
-import {formats, sourceKind, targets, outputName} from './converter.js';
+import {inputFormats as formats, sourceKind, targets, outputName} from './converter.js';
 
 const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
 const appearanceFiles = $('appearance-files');
 const noteAudio = $('note-audio');
+const editableHiNote=$('editable-hinote');
 const editablePdf=$('editable-pdf');
 const noteText = $('note-text');
 const vectorShapes = $('vector-shapes');
@@ -36,7 +37,7 @@ const aria = [...document.querySelectorAll('[data-en-label]')].map(node => ({nod
 function labelRow(row) {
   row.select.setAttribute('aria-label', en ? 'Output format for ' + row.file.name : row.file.name + ' 的目标格式');
   for (const option of row.select.options) {
-    option.text = option.value ? (en && option.value==='freenotes' ? 'FreeNotes' : formats[option.value])
+    option.text = option.value ? (en && option.value==='hinote' ? 'Huawei Notes (beta)' : en && option.value==='freenotes' ? 'FreeNotes' : formats[option.value])
       : row.kind ? (en ? 'Skip' : '无需转换') : (en ? 'Unavailable' : '无可用目标');
   }
   row.remove.textContent = en ? 'Remove' : '移除';
@@ -86,9 +87,10 @@ function updateActions() {
   $('download-all').hidden = completed().length < 2;
   $('download-all').disabled = batchBusy;
   input.disabled = batchBusy;
-  $('audio-option').hidden=!queue.some(row=>row.target==='note' && row.kind==='freenotes');
+  $('audio-option').hidden=!queue.some(row=>row.target==='note' && ['freenotes','hinote'].includes(row.kind));
   $('pdf-option').hidden=!queue.some(row=>row.kind==='pdf');
-  editablePdf.disabled=noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
+  $('hinote-option').hidden=!queue.some(row=>row.target==='hinote');
+  editableHiNote.disabled=editablePdf.disabled=noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
   $('note-option').hidden=!queue.some(row=>row.target==='note' && row.kind!=='pdf');
   $('vector-option').hidden = !queue.some(row=>row.kind==='goodnotes' && row.target==='freenotes');
   $('photo-option').hidden = !queue.some(row => row.target === 'goodnotes');
@@ -187,9 +189,9 @@ function stop() {
 }
 input.addEventListener('change', () => { append(input.files); input.value = ''; });
 $('clear-appearance').addEventListener('click', () => { appearanceFiles.value=''; appearanceFiles.dispatchEvent(new Event('change')); });
-for (const option of [editablePdf,compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio]) option.addEventListener('change', () => {
+for (const option of [editableHiNote,editablePdf,compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio]) option.addEventListener('change', () => {
   for (const row of completed()) {
-    if (option===editablePdf ? row.kind!=='pdf' : option===noteAudio ? row.kind!=='freenotes' || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
+    if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf ? row.kind!=='pdf' : option===noteAudio ? !['freenotes','hinote'].includes(row.kind) || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
     release(row);
     updateRow(row, formats[row.kind] + ' · 待转换');
   }
@@ -211,7 +213,7 @@ $('convert').addEventListener('click', async () => {
     showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
     updateRow(row, '转换中…');
     try {
-      const result = await workerTask({file:row.file, target:row.target, options:{editablePdf:editablePdf.checked,editableText:noteText.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      const result = await workerTask({file:row.file, target:row.target, options:{editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,editableText:noteText.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
       if (run !== generation) return;
       const name = outputName(row.file.name, row.target, used);
       const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});

@@ -148,7 +148,7 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
     if (page.paperBackgroundColor) {
       output.drawRectangle({x,y,width,height,color:rgbHex(page.paperBackgroundColor),opacity:page.paperBackgroundOpacity});
     }
-    if (page.paperTemplate?.startsWith('freenotes-')) {
+    if (page.paperTemplate==='hinote-grid' || page.paperTemplate?.startsWith('freenotes-')) {
       const [pageWidth,pageHeight] = page.size;
       const step = page.paperSpacing;
       const color = rgbHex(page.paperLineColor ?? '#bcbcbc');
@@ -171,6 +171,12 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
         const margin = page.paperTemplate === 'freenotes-ruled' ? Math.min(16,pageWidth/4) : 0;
         for (let row=1; row<=Math.min(rows,10000); row++) {
           line([margin,row*step],[pageWidth-margin,row*step]);
+        }
+        if (page.paperTemplate==='hinote-grid') {
+          const edge=page.paperLineWidth/2;
+          line([edge,0],[edge,pageHeight]);
+          line([0,edge],[pageWidth,edge]);
+          for(let x=pageWidth*.998;x>edge;x-=step) line([x,0],[x,pageHeight]);
         }
         if (page.paperTemplate === 'freenotes-grid') {
           const left = (pageWidth - (columns-1)*step)/2;
@@ -300,7 +306,17 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
         const p = point(position);
         return overlay ? {x:p.x-x,y:p.y-y} : p;
       };
-      layer.pushOperators(inkPath(ink.points, local, index => diameter(index)/2, color));
+      if (ink.airbrush) {
+        // Nested transparency groups soften the outer edge without seams
+        // at overlapping segments of the same stroke.
+        for (const [radius,opacity] of [[1,.16],[.88,.32],[.76,.58],[.64,1]]) {
+          const ring=await PDFDocument.create(), mask=ring.addPage([width,height]);
+          mask.pushOperators(inkPath(ink.points,local,index=>diameter(index)*radius/2,color));
+          const embeddedMask=await layer.doc.embedPage(mask);
+          await embeddedMask.embed();
+          layer.drawPage(embeddedMask,{opacity});
+        }
+      } else layer.pushOperators(inkPath(ink.points, local, index => diameter(index)/2, color));
       // A transparency group keeps joins of the same stroke from darkening.
       if (overlay) {
         const embedded=await pdf.embedPage(layer);

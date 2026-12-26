@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="在浏览器中免费批量转换 Goodnotes、Notability、自由笔记和 PDF 文件，所有处理都在浏览器本地完成。">
-  <title data-en="NoteDesk | Goodnotes, Notability, FreeNotes &amp; PDF Converter">笔记格式转换器</title>
-  <link rel="stylesheet" href="./src/styles.css?v=5">
+  <meta name="description" content="在浏览器中免费批量转换华为笔记、Goodnotes、Notability、自由笔记和 PDF 文件，所有处理都在浏览器本地完成。">
+  <title data-en="NoteDesk | Huawei Notes, Goodnotes, Notability, FreeNotes &amp; PDF Converter">笔记格式转换器</title>
+  <link rel="stylesheet" href="./src/styles.css?v=6">
 </head>
 <body>
   <main class="shell">
@@ -39,15 +39,22 @@
         <button class="target" type="button" data-format="freenotes" aria-pressed="false">
           <img class="format-icon" src="./src/icons/freenotes.png" width="56" height="56" alt=""><span data-en="FreeNotes">自由笔记</span>
         </button>
+        <button class="target" type="button" data-format="hinote" aria-pressed="false">
+          <img class="format-icon hinote-icon" src="./src/icons/hinote.png" width="56" height="56" alt=""><span data-en="Huawei Notes (beta)">华为笔记（实验）</span>
+        </button>
       </div>
       <label class="dropzone" id="dropzone" for="file-input">
         <input id="file-input" type="file" multiple>
         <span class="add-icon" aria-hidden="true">+</span>
-        <strong data-en="Choose files">选择笔记文件</strong>
+        <strong data-en="Choose files (including .hinote)">选择笔记文件（支持华为 .hinote）</strong>
         <span class="drop-hint" data-en="Select multiple files">支持多选<span class="drag-hint" data-en=" or drag them here">，也可拖到这里</span></span>
       </label>
       <section id="queue" hidden aria-label="转换队列" data-en-label="Conversion queue">
         <ul id="items" class="items"></ul>
+        <label id="hinote-option" class="photo-option" hidden>
+          <input type="checkbox" id="editable-hinote">
+          <span data-en="Prefer editable Huawei ink (experimental)">优先保留华为可编辑笔迹（实验）<small data-en="Ink may cover images and text. Leave off to preserve stacking. Device compatibility is unverified.">开启后笔迹可能遮挡图片和文字。关闭时优先保留遮挡顺序，部分笔迹会合入底图。华为设备兼容性待验证。</small></span>
+        </label>
         <label id="pdf-option" class="photo-option" hidden>
           <input type="checkbox" id="editable-pdf">
           <span data-en="Extract editable PDF objects (experimental)">提取 PDF 可编辑对象（实验）<small data-en="Extract short text in standard Latin fonts, simple solid lines and RGB images. Complex pages stay in the background. Fonts, positions and layer order may change. Keep the original.">尝试提取标准西文字体的短文本、简单实线和 RGB 图片。复杂页面保留底图，字体、位置和遮挡顺序可能变化。请保留原件。</small></span>
@@ -58,7 +65,7 @@
         </label>
         <label id="audio-option" class="photo-option" hidden>
           <input type="checkbox" id="note-audio">
-          <span data-en="Include FreeNotes recordings in Notability">将自由笔记录音带入 Notability<small data-en="Includes original M4A files with duration and date, without handwriting sync or transcripts. Sharing the note also shares the recordings.">保留有时长和录制日期的 M4A 原文件。未迁移笔迹同步和转写。分享笔记时也会包含录音。</small></span>
+          <span data-en="Include FreeNotes or Huawei recordings in Notability">将自由笔记或华为笔记录音带入 Notability<small data-en="Includes original M4A files with duration and date, without handwriting sync or transcripts. Sharing the note also shares the recordings.">保留有时长和录制日期的 M4A 原文件。未迁移笔迹同步和转写。分享笔记时也会包含录音。</small></span>
         </label>
         <label id="vector-option" class="photo-option" hidden>
           <input type="checkbox" id="vector-shapes">
@@ -89,11 +96,12 @@
       <button id="close-help" class="close-help" type="button" aria-label="关闭说明" data-en-label="Close help">×</button>
       <h2 id="help-title" data-en="How to use NoteDesk">怎么使用</h2>
       <p data-en="Choose an output format, then add one or more files. Use the menu beside each file to choose a different format.">先选目标格式，再添加一个或多个来源文件。想混用不同目标时，改动文件右侧的格式选择即可。</p>
+      <p data-en="Huawei Notes (.hinote) export is experimental and has not been verified on Huawei devices. Keep the original.">华为笔记（.hinote）导出为实验功能，尚未在华为设备上验证，请保留原件。</p>
       <p data-en="PDF pages become backgrounds by default. You can annotate them, but cannot edit individual words or images in the background.">将 PDF 转为笔记时，默认保留原页面作为底图。你可以在上面批注，但不能单独编辑底图中的文字和图片。</p>
       <p data-en="Your browser processes files on this device without uploading them. Conversion errors appear here.">文件在当前设备的浏览器中处理，不会上传。转换失败的详情会显示在这里。</p>
       <ul id="details" class="details"></ul>
     </dialog>
   </main>
-  <script type="module" src="./src/main.js?v=5"></script>
+  <script type="module" src="./src/main.js?v=6"></script>
 </body>
 </html>

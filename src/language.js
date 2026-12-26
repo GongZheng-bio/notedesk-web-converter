@@ -1,5 +1,15 @@
 // Translate only application messages. Never run replacements over the DOM or user filenames.
 const phrases = new Map(Object.entries({
+  '华为笔记 · 待转换':'Huawei Notes · Ready',
+  '华为文字的字体和换行可能变化':'Fonts and wrapping may change.',
+  '喷枪、铅笔或特殊笔刷以近似笔迹呈现':'Airbrush, pencil and special brushes are approximated.',
+  '未识别的华为页面对象已跳过':'Unsupported Huawei page objects were skipped.',
+  '部分华为录音未识别':'Some Huawei recordings were not recognized.',
+  '部分华为录音缺少有效附件、时长或日期':'Some Huawei recordings lack a valid attachment, duration or date.',
+  '实验格式，尚未在华为设备验证。特殊笔刷、文字与层次可能变化，请保留原件':'Experimental format, unverified on Huawei devices. Brush appearance, text and stacking may change. Keep the original.',
+  '手写位于文字与图片上方，虚线拆分为短笔画':'Handwriting appears above text and pictures. Dashes become separate strokes.',
+  '未生成华为页面缩略图':'Huawei page thumbnails were not generated.',
+  '未识别的华为纸张模板仅保留底色':'Only the background color was preserved for unsupported Huawei paper.',
   '已是目标格式':'Already in this format', '格式暂不支持':'Unsupported format',
   '每批最多添加 100 个文件。':'Add up to 100 files per batch.',
   '转换中…':'Converting…', '已取消，可重试':'Canceled. Try again.',

@@ -734,6 +734,9 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
           const width = encoded(item.width);
           const widthFactors = item.widthFactors?.map(factor=>encoded(item.width*factor)/width);
           addStroke({...item,width,widthFactors,blend:false});
+        } else if (model.sourceFormat==='hinote' && !item.brush && item.opacity<.99) {
+          // Tool 2 paints 1.5 times the encoded width (see displayPaths).
+          addStroke({...item,width:item.width/1.5});
         } else addStroke(item);
         nativeStrokes++;
       } else if (dimensions) {
