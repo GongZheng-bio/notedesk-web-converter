@@ -1,21 +1,31 @@
-# NoteDesk 笔记转换器｜Goodnotes、Notability、自由笔记与 PDF 互转
+# NoteDesk 笔记转换器｜Goodnotes、Notability、自由笔记、华为笔记与 PDF 互转
 
 **简体中文** · [English](./README.en.md)
 
 [**免费打开笔记转换器**](https://gongzheng-bio.github.io/notedesk-web-converter/)
 
-想把 Goodnotes 笔记迁移到 Notability、把 Notability 笔记转回 Goodnotes，或将自由笔记批量导出为 PDF？NoteDesk 可以在浏览器里直接转换，笔记文件留在你的设备上，不会上传。
+想把华为笔记迁移到 Goodnotes、Notability 或自由笔记，或批量导出为 PDF？NoteDesk 可以在浏览器里直接转换，笔记文件留在你的设备上，不会上传。
 
 ## 支持的格式
 
-以下四种格式可以互转。大文件建议在电脑上逐个转换，完成后及时下载。可处理的文件大小取决于设备内存和文件内容。笔记解压和 ZIP 打包仍有 256 MB 的限制。
+以下五种格式均可导入和导出，其中华为笔记导出为实验功能。大文件建议在电脑上逐个转换，完成后及时下载。可处理的文件大小取决于设备内存和文件内容。笔记解压和 ZIP 打包仍有 256 MB 的限制。
 
 | 格式 | 文件扩展名 |
 | --- | --- |
 | Goodnotes | `.goodnotes` |
 | Notability | `.note` |
 | 自由笔记（FreeNotes） | `.freenotes` |
+| <img src="./src/icons/hinote.png" width="20" alt=""> 华为笔记（Huawei Notes） | `.hinote` |
 | PDF | `.pdf` |
+
+<a id="huawei-notes"></a>
+
+## 华为笔记（.hinote）
+
+- **从华为笔记转出**时，在华为笔记中选择「导出为 hinote」，将 `.hinote` 文件拖入 NoteDesk，再选择 Goodnotes、Notability、自由笔记或 PDF。
+- **转入华为笔记**时，选择「华为笔记（实验）」。默认优先保留图层遮挡顺序，部分笔迹会合入底图。勾选「优先保留华为可编辑笔迹（实验）」可保留更多独立笔迹，但笔迹可能遮挡文字和图片。
+
+**生成的 `.hinote` 文件尚未在华为设备上验证导入效果。** 请保留原件，批量迁移前先用一本小笔记试转。
 
 ## 第一次转换
 
@@ -29,7 +39,7 @@
 ## 转换后还能编辑吗？
 
 - **笔记应用之间互转**时，部分手写笔迹可以继续编辑。文字和图形可能合入底图，字体和图层遮挡顺序也可能变化。
-- **PDF 转 Goodnotes、Notability 或自由笔记**时，默认将原页面保留为底图，你可以在上面批注。勾选「提取 PDF 可编辑对象（实验）」后，可以尝试提取部分短文本、简单线条和 RGB 图片。复杂页面可能仍以底图保留。
+- **PDF 转笔记**时，默认将原页面保留为底图，你可以在上面批注。勾选「提取 PDF 可编辑对象（实验）」后，可以尝试提取部分短文本、简单线条和 RGB 图片。复杂页面可能仍以底图保留。
 
 ## 免费声明
 
