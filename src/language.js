@@ -1,5 +1,7 @@
 // Translate only application messages. Never run replacements over the DOM or user filenames.
 const phrases = new Map(Object.entries({
+  '检测到多个 Goodnotes 笔记目录，请分别导出每本笔记后再转换。':'Multiple Goodnotes folders found. Export each notebook separately and try again.',
+  '未找到完整的 Goodnotes 页面索引，请从 Goodnotes 重新导出单本 .goodnotes 文件。':'Missing Goodnotes page indexes. Export a single notebook from Goodnotes as a .goodnotes file and try again.',
   '华为笔记 · 待转换':'Huawei Notes · Ready',
   '华为文字的字体和换行可能变化':'Fonts and wrapping may change.',
   '喷枪、铅笔或特殊笔刷以近似笔迹呈现':'Airbrush, pencil and special brushes are approximated.',
@@ -59,6 +61,8 @@ function detail(value) {
 }
 export function english(message) {
   if (!message || phrases.has(message)) return phrases.get(message) ?? '';
+  const failure = message.match(/^(?:Conversion failed|转换失败) · (.*)$/s);
+  if (failure) return 'Conversion failed · ' + detail(failure[1]);
   const result = message.match(/^(\d+) 页 · (.*)$/s);
   if (result) return result[1] + (result[1]==='1' ? ' page · ' : ' pages · ') + result[2].split(' · ').map(part =>
     part.split(/，(?=\d+ 条合入 PDF 底图)/).map(detail).join(', ')).join(' · ');

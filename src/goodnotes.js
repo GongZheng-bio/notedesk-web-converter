@@ -328,14 +328,25 @@ function decodeConnector(connector, objects) {
 }
 
 export async function importGoodNotes(files, name) {
+  // schema.pb is optional. Resolve all components relative to the same notebook.
+  const roots = new Set();
+  for (const path of files.keys()) {
+    if (path.startsWith('__MACOSX/')) continue;
+    const match = /^(.*\/)?index\.(?:notes|events)\.pb$/.exec(path);
+    if (match) roots.add(match[1] ?? '');
+  }
+  if (roots.size > 1) throw Error('检测到多个 Goodnotes 笔记目录，请分别导出每本笔记后再转换。');
+  const [root = ''] = roots;
+  if (!files.has(root+'index.notes.pb') || !files.has(root+'index.events.pb')) {
+    throw Error('未找到完整的 Goodnotes 页面索引，请从 Goodnotes 重新导出单本 .goodnotes 文件。');
+  }
   function read(path) {
-    const data=files.get(path);
+    const data=files.get(root+path);
     if (!data) throw Error('Goodnotes 缺少组件 '+path);
     return data;
   }
-  read('schema.pb');
   const templates=new Map(), links=new Map(), paths=new Map(), pdfs=new Map();
-  if (files.has('index.attachments.pb')) for (const bytes of records(read('index.attachments.pb'))) {
+  if (files.has(root+'index.attachments.pb')) for (const bytes of records(read('index.attachments.pb'))) {
     const row=new Wire(bytes);
     if (row.text(2).startsWith('attachments/')) paths.set(row.text(1),row.text(2));
   }

@@ -274,3 +274,22 @@ test('empty files are rejected and large inputs reach the format reader', async 
     await assert.rejects(convert(file, targets(kind)[0]), error => error === reached);
   }
 });
+
+test('Goodnotes accepts optional schema and a single nested notebook', async () => {
+  const item = {kind:'text',text:'测试',rect:[12,24,170,54],fontSize:18,color:'#173a7c'};
+  const {bytes} = await exportGoodNotes(documentModel('测试',[sheet([321,456],null,[item])]));
+  const files = await unzip(bytes);
+  const expected = [{...item,opacity:1}];
+  files.delete('schema.pb');
+  assert.deepEqual((await importGoodNotes(files,'测试')).pages[0].annotations,expected);
+  const nested = new Map([...files].map(([path,data])=>['导出/笔记/'+path,data]));
+  nested.set('__MACOSX/index.notes.pb',new Uint8Array());
+  assert.deepEqual((await importGoodNotes(nested,'测试')).pages[0].annotations,expected);
+  nested.set('另一本/index.notes.pb',files.get('index.notes.pb'));
+  await assert.rejects(importGoodNotes(nested,'测试'),/多个 Goodnotes/);
+  for (const path of ['index.notes.pb','index.events.pb']) {
+    const incomplete = new Map(files);
+    incomplete.delete(path);
+    await assert.rejects(importGoodNotes(incomplete,'测试'),/页面索引/);
+  }
+});
