@@ -1,4 +1,3 @@
-import initSqlJs from './vendor/sql-wasm-inline.js';
 import md5 from './vendor/md5.js';
 import {makePdf} from './pdf.js';
 import {zipCompact} from './archive.js';
@@ -49,7 +48,9 @@ export async function exportMarginNote(model, {title = model.name} = {}) {
   const long = short;
   const topicId = uuid();
   const noteIds = [];
-  const SQL = globalThis.process?.versions?.node ? await (await import('sql.js/dist/sql-wasm-inline.js')).default() : await initSqlJs();
+  const SQL = globalThis.process?.versions?.node
+    ? await (await import('sql.js/dist/sql-wasm-inline.js')).default()
+    : await (await import('./vendor/sql-wasm-inline.js')).default();
   const db = new SQL.Database();
   db.run(schema);
   const ts = now();

@@ -1,5 +1,4 @@
 import {findBlanks,insertBlanks,mindPage} from './margin-layout.js';
-import initSqlJs from './vendor/sql-wasm-inline.js';
 import {documentModel, sheet, stroke} from './model.js';
 import {keyedValues} from './objects.js';
 import {Wire} from './wire.js';
@@ -143,7 +142,9 @@ export async function importMarginNote(files,name,{editable=false,linkedPdf=fals
   const sourcePages=pages.length;
   if(editable||linkedPdf) {
     if(editable) warnings.push('未能提取的正文保留在底图，字体和排版可能变化');
-    const SQL=globalThis.process?.versions?.node ? await (await import('sql.js/dist/sql-wasm-inline.js')).default() : await initSqlJs();
+    const SQL=globalThis.process?.versions?.node
+      ? await (await import('sql.js/dist/sql-wasm-inline.js')).default()
+      : await (await import('./vendor/sql-wasm-inline.js')).default();
     for(const [path,bytes] of files) if(path.toLowerCase().endsWith('.marginnotes')) {
       const db=new SQL.Database(bytes);
       try {db.run('PRAGMA query_only=ON');await appendNotes(db,pages,warnings,documents);} finally {db.close();}
