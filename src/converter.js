@@ -31,9 +31,9 @@ export async function convert(file, target, options) {
     const archive=await unzip(file);
     model = source==='starnote' ? await importStarNote(archive,name) : source==='marginpkg' ? await importMarginNote(archive, name, {linkedPdf:target==='pdf'&&typeof OffscreenCanvas!=='undefined',editable:['freenotes','note','goodnotes'].includes(target)}) : await adapters[source][0](archive, name);
   }
-  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'marginpkg' ? {title:name} : target === 'hinote' ? options : target === 'goodnotes' || (target === 'freenotes' && source === 'goodnotes') ? options : target==='note' ? {editablePdf:source==='pdf'&&!!options?.editablePdf,editableText:source==='pdf'?!!options?.editablePdf:(source==='marginpkg'||(source==='starnote'?options?.editableText!==false:options?.editableText===true)),includeRecordings:['freenotes','hinote'].includes(source) && options?.includeRecordings===true} : undefined);
+  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'marginpkg' ? {title:name} : target === 'hinote' ? options : target === 'goodnotes' || (target === 'freenotes' && ['goodnotes','starnote'].includes(source)) ? options : target==='note' ? {editablePdf:source==='pdf'&&!!options?.editablePdf,editableText:source==='pdf'?!!options?.editablePdf:(source==='marginpkg'||(source==='starnote'?options?.editableText!==false:options?.editableText===true)),nativeTape:source==='starnote' && options?.nativeTape===true,includeRecordings:['freenotes','hinote','starnote'].includes(source) && options?.includeRecordings===true} : undefined);
   const ink = model.pages.reduce((sum, page) => sum + page.annotations.filter(item=>item.kind==='stroke').length, 0);
-  const editableInk = ink - (output.imageTapes ?? 0);
+  const editableInk = ink - (output.imageTapes ?? 0) - (output.nativeShapes ?? 0);
   const native = output.nativeStrokes ?? ink;
   const summary = target === 'pdf'
     ? (ink ? '笔迹已绘制到 PDF 页面' : '已生成 PDF 页面')
@@ -49,6 +49,7 @@ export async function convert(file, target, options) {
     }
   }
   const details = [summary];
+  if (output.nativeShapes) details.push(output.nativeShapes + (target==='freenotes' ? ' 个对象写入自由笔记原生几何参数' : target==='goodnotes' ? ' 个图形写入 Goodnotes 原生图形层' : ' 个图形写入 Notability 原生图形层'));
   if (nativeText) details.push(nativeText + ' 个文本框写入原生文字层');
   if (editableText > nativeText) details.push((editableText - nativeText) + ' 个文本框已绘制到页面，字体与排版可能有差异');
   const nativeImages = output.nativeImages ?? 0;
@@ -56,6 +57,8 @@ export async function convert(file, target, options) {
   if (counts.image > nativeImages) details.push((counts.image - nativeImages) + ' 张图片合入页面');
   const flattenedShapes = output.flattenedShapes ?? counts.shape;
   if (flattenedShapes) details.push(flattenedShapes + ' 个图形合入页面');
+  if(source==='starnote' && model.pages.some(page=>page.annotations.some(item=>item.tapePattern)) && !output.nativeTapes)
+    details.push('胶带转为笔迹，无法点击揭开');
   const omittedRecordings = (model.recordings?.length ?? 0) - (output.nativeRecordings ?? 0);
   if (omittedRecordings > 0) details.push(omittedRecordings + ' 段录音未随笔记导出');
   return {bytes:output.bytes ?? output, pages:model.pages.length, note:[...details, ...(model.warnings ?? []), ...(output.warnings ?? [])].join(' · ')};
