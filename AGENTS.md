@@ -1,34 +1,51 @@
-# Repository publishing and privacy rules
+# NoteDesk Web Converter 项目工作规则
 
-- Keep development in this existing project directory. Do not copy the project into a second folder for publication.
-- Before publishing to the public GitHub repository, inspect the exact changed-file list and review each changed file for private notes, sample documents, local paths, credentials, cleanup records, or unrelated project material.
-- Never publish user note/document samples or files with `.note`, `.goodnotes`, `.freenotes`, `.pdf`, `.zip`, `.m4a`, `.mov`, or `.mp4` extensions. Never publish `开发方案.md`, `验收清单.md`, or `test/native-samples.test.mjs`. Treat files matching `清理笔记-*.json` and `清理记录-*.json` as private local records.
-- `.gitignore` is a safeguard for local Git commands. GitHub API uploads do not automatically apply it. For API-based publication, use an explicit allowlist of reviewed source, tests, project configuration, and dependency-license files. Do not upload everything in the directory.
-- Keep unrelated local files in place. Do not delete or overwrite them while preparing a publication.
-- Run the relevant tests before publishing. Report the exact files published and confirm the deployment result.
+本文件是本项目的统一工作规则。进行代码修改、测试或发布时都要遵守以下内容。
 
+## 一、项目目录和分支
 
-## Git 提交和同步
+- 项目根目录是 NoteDesk-Web-Converter，远程仓库名称是 origin。
+- 只使用现有项目目录，不要复制项目到其他目录建立第二份仓库。
+- 长期维护的分支只有 main。普通任务不要创建新分支、标签、工作树、Pull Request 或 GitHub Actions 工作流。
+- 提交前先查看 git status --short --branch、git diff --stat 和准确的改动文件列表。
+- 不要修改与当前任务无关的文件。发现已有的临时文件时保持原样，不要自动删除，也不要纳入提交。
 
-- 仓库根目录是 NoteDesk-Web-Converter，远程仓库名是 origin。
-- 唯一长期维护的分支是 main。无论 AI 当前在哪个分支，提交前都自动回到 main。先读取 git status --short --branch，不要在父目录寻找或创建另一个 Git 仓库，也不要为普通任务创建新分支。
-- 提交前先执行 git fetch --prune origin，再执行 git rebase --autostash origin/main。这样可以先吸收 GitHub 上的新提交，并暂存未提交的本地修改。
-- 变基出现冲突时停止并报告冲突文件。不要使用 git push --force、git reset --hard 或删除用户修改。
-- 提交前只加入本次任务相关的文件。先检查 git diff --stat 和 git status，不要因为提交方便而把所有未跟踪文件加入版本库。
-- 提交完成后执行 git push origin HEAD:main。推送失败时说明具体错误，网络错误可以重试一次。
-- 用户只说提交、保存或上传时，直接按上述流程提交到 main，不要求用户额外说明分支。遇到身份验证、网络权限或真实合并冲突时才停下来。
+## 二、隐私和发布范围
 
-## 检查范围
+- 发布到公开 GitHub 前，逐个检查本次准备提交的文件，确认其中没有用户笔记、样本文档、本地路径、凭据、密钥、清理记录或无关内容。
+- 禁止发布用户笔记和文档样本，以及扩展名为 .note、.goodnotes、.freenotes、.pdf、.zip、.m4a、.mov、.mp4 的文件。
+- 禁止发布 开发方案.md、验收清单.md、test/native-samples.test.mjs。
+- 文件名匹配 清理笔记-*.json 或 清理记录-*.json 的文件属于本地记录，禁止发布。
+- 不要发布 .env、.env.*、密钥、令牌或其他身份验证信息。
+- .gitignore 只是本地 Git 命令的保护措施。使用 GitHub API 或其他上传方式时，必须显式指定经过检查的文件，不能上传整个目录。
+- 不要为了记录过程新增方案、清单、日志、备份、报告或临时说明文件，除非用户明确要求把它们保存为项目文件。
 
-- 修改 JavaScript 逻辑时运行相关测试。只有用户要求或修改影响多个格式时才运行完整测试。
-- 修改网页文件时按需要运行 npm run build。
-- Git 提交前运行 git diff --check，避免提交空白字符错误。
-- 不要把 node_modules/、dist/、本地样本文件、环境变量文件或密钥加入提交。
+## 三、Git 同步和提交
 
-## 推荐命令
+- 用户只说提交、保存、上传或同步到 GitHub 时，AI 直接执行本流程，不要求用户理解分支、暂存区、PR 或 GitHub API。
+- 提交前先执行 git fetch --prune origin，再执行 git rebase --autostash origin/main，先吸收远端最新提交并暂存本地未提交修改。
+- 只加入本次任务明确相关的文件，使用 git add -- 文件1 文件2，禁止使用 git add -A 或把整个工作区加入提交。
+- 如果暂存区已有本次任务之外的内容，先停止并报告文件名，不能静默把它们一起提交。
+- 提交前执行 git diff --cached --check，避免空白字符错误。
+- 提交完成后使用 git push origin HEAD:main 推送到远程 main。
+- 禁止使用 git push --force、git reset --hard 或删除用户修改。
+- 变基、提交或推送出现冲突时停止，报告具体冲突文件和错误原因。网络错误可以重试一次，身份验证问题需要明确说明。
+- 如果本地提交历史与远端分叉，先检查将要推送的提交范围。不能把未审阅的其他本地提交连同本次修改一起公开发布。
 
-仓库提供了一个安全的快捷流程：
+项目提供了安全快捷命令：
 
     npm run publish -- "描述本次修改" 文件1 文件2
 
-这个命令会同步远程 main、保留本地未提交修改、检查指定文件、创建提交并推送。文件列表由 AI 根据本次任务确定。它不会强制覆盖远程历史。
+文件列表由 AI 根据当前任务确定。脚本只会暂存列出的文件，并拒绝常见样本、文档、媒体、压缩包和敏感文件。
+
+## 四、测试和构建
+
+- 修改 JavaScript 逻辑时运行相关测试。
+- 只有用户明确要求，或修改确实影响多个格式时，才运行完整测试。
+- 修改网页文件时，根据需要运行 npm run build。
+- 向用户报告实际运行的检查、测试或构建结果，不要把未执行的步骤写成已完成。
+
+## 五、文档文件约定
+
+- 根目录只保留 README.md 作为中文主文档和 README.en.md 作为英文文档。
+- 不要新增 README.zh-CN.md、README-*.md 或其他重复说明文件。
