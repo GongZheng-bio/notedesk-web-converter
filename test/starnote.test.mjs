@@ -4,19 +4,36 @@ import {readFile} from 'node:fs/promises';
 import {zipStore} from '../src/archive.js';
 import {identifyNoteArchive} from '../src/note-kind.js';
 import {sourceKind,targets} from '../src/formats.js';
-test('StarNote is input-only and ambiguous .note suffix is classified by contents',async()=>{
- assert.equal(sourceKind('anything.note'),null); assert.equal(sourceKind('example.starnote'),'starnote');
- assert.equal(targets('starnote').includes('starnote'),false);
- const star=zipStore([['extraInfo',new TextEncoder().encode('{"version":2}')],['sample.note',new Uint8Array()]]);
- assert.equal(await identifyNoteArchive(star),'starnote');
- assert.equal(await identifyNoteArchive(zipStore([['Document/Session.plist',new Uint8Array([1])]])),'note');
- await assert.rejects(identifyNoteArchive(zipStore([['other.txt',new Uint8Array([1])]])));
+test('note recognition checks contents and rejects malformed or mixed packages',async()=>{
+  const info=field(1,concat([field(12,jsonBytes({pageInfoMap:{p:{width:2100,height:2970}}})),field(20,jsonBytes({pageNameList:['p']}))]));
+  const direct=zipStore([['doc/note/pb/note_info',info]]);
+  const wrap=(payload, version=2)=>zipStore([['extraInfo',jsonBytes({version})],['sample.note',payload]]);
+  const native=await exportNotability(documentModel('fixture',[sheet([320,480])]));
+  const session=[...(await unzip(native.bytes))].find(([name])=>name.endsWith('/Session.plist'));
+  assert.equal(sourceKind('anything.note'),null);
+  assert.ok(!targets('starnote').includes('starnote'));
+  assert.equal(await identifyNoteArchive(wrap(direct)),'starnote');
+  assert.equal(await identifyNoteArchive(direct),'starnote');
+  assert.equal(await identifyNoteArchive(native.bytes),'note');
+  const options={editablePdf:false};
+  for(const [bytes,expected] of [[direct,'starnote'],[native.bytes,'note']]) {
+    const result=await convert(new File([bytes],'same-name.bin'),'pdf',options);
+    assert.equal(result.report.source,expected);
+    assert.equal(result.pages,1);
+  }
+  for(const malformed of [new Uint8Array(),wrap(new Uint8Array()),wrap(direct,99),
+    zipStore([['other.txt',Uint8Array.of(1)]]),zipStore([['Document/Session.plist',Uint8Array.of(1)]]),
+    zipStore([['doc/note/pb/note_info',Uint8Array.of(1)]]),zipStore([['doc/note/pb/note_info',info],session])]) {
+    await assert.rejects(identifyNoteArchive(malformed));
+  }
 });
 test('private StarNote sample can be identified when present',async()=>{
  try { const bytes=new Uint8Array(await readFile(new URL('../../参考笔记/starnote原生文件导出.note',import.meta.url))); assert.equal(await identifyNoteArchive(bytes),'starnote'); }
  catch(error) { if(error.code==='ENOENT') return; throw error; }
 });
 
+import {convert} from '../src/converter.js';
+import {documentModel,sheet} from '../src/model.js';
 import {field} from '../src/wire.js';
 import {concat,jsonBytes,unzip} from '../src/archive.js';
 import {importStarNote} from '../src/starnote.js';
@@ -72,6 +89,13 @@ test('StarNote groups keep text above its plate and report omitted source rows i
   const m=await importStarNote(new Map([['extraInfo',jsonBytes({version:2})],['test.note',nested]]),'fixture');
   assert.deepEqual(m.sourceObjects.map(o=>o.outputs),[1,1,0,2]);
   assert.match(m.warnings.join(' '),/1 个页面对象未导入/);
+  const archive=zipStore([['extraInfo',jsonBytes({version:2})],['test.note',nested]]);
+  await assert.rejects(convert(new File([archive],'fixture.note'),'note'),error=>{
+    assert.equal(error.report.unidentifiedObjects,1);
+    assert.equal(error.report.sourceObjects.length,4);
+    assert.deepEqual(error.report.failureObjects,[{page:1,type:'StarNote 对象 999',sourceObjectId:'unsupported',reason:'未识别的 StarNote 对象类型'}]);
+    return true;
+  });
   const a=m.pages[0].annotations;
   assert.deepEqual(a.map(i=>i.sourceId),['plate','caption','geometry','geometry']);
   assert.deepEqual(a[2].points[0],[12,24].map(n=>n*(72/254)));

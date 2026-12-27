@@ -1,5 +1,5 @@
 import {wellnoteStatus} from './wellnote.js';
-import {identifyNoteArchive} from './note-kind.js';
+import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {english} from './language.js';
 import {inputFormats as formats, sourceKind, targets, outputName} from './formats.js';
 
@@ -29,7 +29,18 @@ const element = (tag, text, className = '') => {
   return node;
 };
 const completed = () => queue.filter(row => row.result);
-const release = row => { if (row.result) URL.revokeObjectURL(row.result.url); row.result = null; };
+const release = row => {
+  if (row.result) URL.revokeObjectURL(row.result.url);
+  if (row.reportUrl) URL.revokeObjectURL(row.reportUrl);
+  row.result = null;
+  row.reportUrl = null;
+};
+function attachReport(row,report) {
+  if (row.reportUrl) URL.revokeObjectURL(row.reportUrl);
+  row.reportUrl = URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
+  row.reportLink.href = row.reportUrl;
+  row.reportLink.download = row.file.name.replace(/[\/:*?"<>|]/g,'_')+'.'+row.target+'.report.json';
+}
 let en = new URL(location.href).searchParams.get('lang') === 'en';
 let lastStatus = '';
 const localized = value => en ? english(value) : value;
@@ -45,6 +56,7 @@ function labelRow(row) {
       : row.kind ? (en ? 'Skip' : '无需转换') : (en ? 'Unavailable' : '无可用目标');
   }
   row.remove.textContent = en ? 'Remove' : '移除';
+  row.reportLink.textContent = en ? 'Report' : '报告';
   row.download.textContent = en ? 'Download' : '下载';
   row.status.textContent = localized(row.message);
 }
@@ -123,6 +135,7 @@ function updateRow(row, message) {
   row.message = message;
   row.status.textContent = localized(message);
   row.download.hidden = !row.result;
+  row.reportLink.hidden = !row.reportUrl;
   if (row.result) {
     row.download.href = row.result.url;
     row.download.download = row.result.name;
@@ -139,9 +152,13 @@ async function append(files) {
   const available = Math.max(0, 100 - queue.length);
   const incoming = Array.from(files).slice(0, available);
   for (const file of incoming) {
-    let kind=sourceKind(file.name),candidates=kind?targets(kind):[];
-    if(file.name.toLowerCase().endsWith('.note')){try{kind=await identifyNoteArchive(file);candidates=targets(kind)}catch{kind=null}}
+    let kind=sourceKind(file.name), recognitionError='';
     const notice = file.name.toLowerCase().endsWith('.wellnote') ? await wellnoteStatus(file) : '';
+    if (!notice && await shouldInspectNote(file, kind)) {
+      try {kind=await identifyNoteArchive(file);}
+      catch (error) {kind=null; recognitionError=error.message;}
+    }
+    const candidates=kind?targets(kind):[];
     const node = element('li', '', 'file-row');
     const details = element('div', '', 'file-meta');
     const name = element('strong', file.name);
@@ -154,9 +171,10 @@ async function append(files) {
     select.options[0].disabled = Boolean(kind);
     const remove = element('button', '移除');
     remove.type = 'button';
+    const reportLink = element('a', '报告', 'download');
     const download = element('a', '下载', 'download');
     select.value = outputCandidates.includes(selectedTarget) ? selectedTarget : '';
-    const row = {file, kind, select, remove, download, status, target:select.value, result:null};
+    const row = {file, kind, select, remove, download, reportLink, status, target:select.value, result:null};
     labelRow(row);
     queue.push(row);
     select.addEventListener('change', () => { setRowTarget(row, select.value); updateActions(); });
@@ -167,15 +185,15 @@ async function append(files) {
       updateActions();
       showStatus('');
     });
-    node.append(details, select, download, remove);
+    node.append(details, select, download, reportLink, remove);
     items.append(node);
-    updateRow(row, notice || (kind ? (row.target ? formats[kind] + ' · 待转换' : '已是目标格式') : '格式暂不支持'));
+    updateRow(row, notice || recognitionError || (kind ? (row.target ? formats[kind] + ' · 待转换' : '已是目标格式') : '格式暂不支持'));
   }
   showStatus(files.length > available ? '每批最多添加 100 个文件。' : '');
   updateActions();
 }
 function workerTask(payload) {
-  const worker = new Worker(new URL('./worker.js?v=7', import.meta.url), {type:'module'});
+  const worker = new Worker(new URL('./worker.js?v=8', import.meta.url), {type:'module'});
   return new Promise((resolve, reject) => {
     const finish = (action, value) => {
       worker.terminate();
@@ -183,7 +201,7 @@ function workerTask(payload) {
       action(value);
     };
     active = {worker, cancel:() => finish(reject, new DOMException('转换已取消', 'AbortError'))};
-    worker.onmessage = ({data}) => data.error ? finish(reject, Error(data.error)) : finish(resolve, data);
+    worker.onmessage = ({data}) => data.error ? finish(reject, Object.assign(Error(data.error),{report:data.report})) : finish(resolve, data);
     worker.onerror = () => finish(reject, Error('本地转换模块无法启动'));
     worker.onmessageerror = () => finish(reject, Error('无法读取转换结果'));
     try { worker.postMessage(payload); } catch (error) { finish(reject, error); }
@@ -227,10 +245,12 @@ $('convert').addEventListener('click', async () => {
       const name = outputName(row.file.name, row.target, used);
       const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});
       row.result = {name, url:URL.createObjectURL(blob), blob};
+      attachReport(row,result.report);
       updateRow(row, result.pages + ' 页 · ' + result.note);
       success++;
     } catch (error) {
       if (run !== generation) return;
+      if (error.report) attachReport(row,error.report);
       updateRow(row, (en ? 'Conversion failed · ' : '转换失败 · ') + error.message);
       errors.push({name:row.file.name, message:error.message});
     }

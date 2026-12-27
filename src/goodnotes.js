@@ -5,7 +5,7 @@ import {nativePaths} from './freenotes.js';
 import {frame, readRtf, writeRtf} from './objects.js';
 import {concat as join, zipCompact} from './archive.js';
 import {empty, field as f, floats, real, packet, records, uuid, Wire} from './wire.js';
-import {displayPaths, documentModel, sheet, stroke, hexColor, partitionNative} from './model.js';
+import {objectFailure,displayPaths, documentModel, sheet, stroke, hexColor, partitionNative} from './model.js';
 import {makePdf, readPdf} from './pdf.js';
 
 const triples = 'vA(v)A(u)A(u)A(v)A(v)A(u)A(u)A(u)A(u)A(v)';
@@ -521,7 +521,10 @@ export async function importGoodNotes(files, name) {
         annotations.push({...style,rect:textRect,...(rotation ? {rotation} : {}),...(opacity > 0 ? {backgroundColor:goodColor(background),backgroundOpacity:opacity} : {})});
       } else throw Error('此 Goodnotes 笔记含有未知的对象类型 '+key);
     }
-    for (const id of live.keys()) add(id);
+    for (const [id,{key}] of live) {
+      try { add(id); }
+      catch (error) { if (error.objectIssue) throw error; throw objectFailure(pages.length+1,'Goodnotes 对象 '+key,error.message); }
+    }
     if (paragraphs.length) {
       paragraphs.sort((a,b)=>{
         for(let i=0;i<Math.min(a.order.length,b.order.length);i++) {
@@ -852,6 +855,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     return item.kind==='stroke'&&['solid','dashed','dotted'].includes(item.line);
   });
   const flattenedShapes = background.reduce((n,p)=>n+p.annotations.filter(a=>a.kind==='shape').length,0);
+  const flattenedObjects = background.reduce((n,p)=>n+p.annotations.length,0);
   const nativeStrokes=native.flat().filter(item=>item.kind==='stroke').length;
   const nativeTapes=nativeTape ? native.flat().filter(item=>item.tapePattern).length : 0;
   if(nativeTapes) warnings.push('Goodnotes 原生胶布使用目标应用的纹理');
@@ -889,5 +893,5 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   if (convertedShapes) warnings.push(convertedShapes+' 个图形已转换为笔迹路径');
   if (nativeText) warnings.push('原字体需在目标设备可用，否则 Goodnotes 可能替换字体');
   if (substitutedGlyphs) warnings.push(substitutedGlyphs+' 个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑');
-  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,nativeTapes,flattenedShapes,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes};
+  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
 }

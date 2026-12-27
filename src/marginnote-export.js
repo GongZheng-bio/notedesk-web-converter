@@ -59,11 +59,11 @@ export async function exportMarginNote(model, {title = model.name} = {}) {
   insert(db, 'ZTOPIC', ['Z_PK','Z_ENT','Z_OPT','ZTOPICFLAGS','ZUSNFTS','ZUSNPROPERTIES','ZDATE','ZHISTORYDATE','ZLASTVISIT','ZAUTHOR','ZBOOKLIST','ZLOCALBOOKMD5','ZTITLE','ZTOPICID','ZISCHINA','ZISLINK','ZPRIVATEFORUM','ZSYNCDIRTY','ZSYNCMODE'], [1,11,1,0,0,0,ts,ts,ts,'',long,long,title,topicId,0,0,0,1,0]);
   insert(db, 'ZBOOKCONFIG', ['Z_PK','Z_ENT','Z_OPT','ZCURRPAGE','ZCURRPAGEOFF','ZSYNCMODE','ZUSNFTS','ZUSNPROPERTIES','ZCURRPAGEPERCENT','ZFONTSCALE','ZMD5','ZMD5LONG','ZOPTIONS','ZTITLE'], [1,4,1,1,0,0,0,0,0,1,short,long,JSON.stringify({maxPageNo:model.pages.length}),title]);
   for (let i=0; i<model.pages.length; i++) {
-    const page = model.pages[i];
+    const page = model.pages[model.pageOrder[i]-1];
     for (const item of page.annotations.filter(item => item.kind === 'text' && item.text)) {
       const id = uuid(); noteIds.push(id);
-      const [x,y] = item.rect ?? [0,0];
-      insert(db, 'ZBOOKNOTE', ['Z_PK','Z_ENT','Z_OPT','ZSTARTPAGE','ZENDPAGE','ZTYPE','ZNOTE_DATE','ZBOOKMD5','ZNOTEID','ZNOTETITLE','ZNOTES_TEXT','ZSTARTPOS','ZENDPOS','ZTOPICID','ZMINDPOS'], [noteIds.length,5,1,i+1,i+1,256,ts,short,id,item.text.slice(0,120),item.text,`${x},${y}`,`${x+(item.rect?.[2]??0)},${y+(item.rect?.[3]??0)}`,topicId,';;;900.000000,0.000000']);
+      const [x,y,right,bottom] = item.rect ?? [0,0,0,0];
+      insert(db, 'ZBOOKNOTE', ['Z_PK','Z_ENT','Z_OPT','ZSTARTPAGE','ZENDPAGE','ZTYPE','ZNOTE_DATE','ZBOOKMD5','ZNOTEID','ZNOTETITLE','ZNOTES_TEXT','ZSTARTPOS','ZENDPOS','ZTOPICID','ZMINDPOS'], [noteIds.length,5,1,i+1,i+1,256,ts,short,id,item.text.slice(0,120),item.text,`${x},${y}`,`${right},${bottom}`,topicId,';;;900.000000,0.000000']);
     }
   }
   db.run('VACUUM');
@@ -73,5 +73,5 @@ export async function exportMarginNote(model, {title = model.name} = {}) {
   const pdfName = `${folder}/${title}.pdf`;
   const dbName = `${folder}/${title}.marginnotes`;
   const archive = await zipCompact([[pdfName,bytes],[dbName,database]]);
-  return {bytes:archive, nativeText: noteIds.length, warnings:['MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
+  return {bytes:archive, nativeText: noteIds.length, flattenedObjects:model.pages.reduce((n,p)=>n+p.annotations.length,0), warnings:['MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
 }

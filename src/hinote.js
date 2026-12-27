@@ -2,7 +2,7 @@ import {hiText} from './hinote-text.js';
 // Format reference: https://github.com/sduoafvuosbfsdad/Huawei-Notes-Exporter
 // Huawei stores gzip JSON inside the ZIP, with big-endian PENCILENGINE attachments.
 import {concat, jsonValue} from './archive.js';
-import {documentModel, sheet, stroke, hexColor} from './model.js';
+import {objectFailure,documentModel, sheet, stroke, hexColor} from './model.js';
 import {pageSize, readPdf} from './pdf.js';
 
 async function metadata(bytes, budget) {
@@ -101,7 +101,7 @@ function addElement(item,page,files,warnings) {
     page.annotations.push({...content,kind:'text',rotation,fontSize,
       rect:[x-dx+pad,y-dy+pad,x+dx+extra,y+dy+Math.min(pad,Math.max(0,h-y-dy))]});
     warnings.add('华为文字的字体和换行可能变化');
-  } else warnings.add('未识别的华为页面对象已跳过');
+  } else throw Error('未识别的华为页面对象');
 }
 
 export async function importHiNote(files,name) {
@@ -150,7 +150,10 @@ export async function importHiNote(files,name) {
       else if (template && template!=='base1') warnings.add('未识别的华为纸张模板仅保留底色');
     }
     const elements=(record.pageElement??[]).filter(e=>!e.isDelete);
-    for (const item of elements.sort((a,b)=>a.positionZ-b.positionZ)) addElement(item,page,files,warnings);
+    for (const item of elements.sort((a,b)=>a.positionZ-b.positionZ)) {
+      try { addElement(item,page,files,warnings); }
+      catch (error) { throw objectFailure(pages.length+1,'华为对象 '+String(item.elementType),error.message); }
+    }
     for (const a of record.attachment??[]) {
       if (!a.isDelete && /\.bin$/i.test(a.filePath)) addInk(asset(files,a.filePath),page,ratio,warnings,budget);
     }

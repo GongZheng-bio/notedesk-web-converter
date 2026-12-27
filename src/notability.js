@@ -3,7 +3,8 @@ import {imageSize} from './image-size.js';
 import {frame, keyedValues} from './objects.js';
 import {concat, zipStore} from './archive.js';
 import {PlistObjectTable, readPlist, writePlist, PlistReal, UID} from './plist.js';
-import {displayPaths, documentModel, sheet, stroke, hexColor} from './model.js';
+import {objectFailure,recordInkChange,displayPaths, documentModel, sheet, stroke, hexColor} from './model.js';
+import {readNotabilitySession} from './note-kind.js';
 import {makePdf, readPdf, pageSize} from './pdf.js';
 import {uuid, empty} from './wire.js';
 import {tapePaths,reviewTape} from './starnote-ink.js';
@@ -67,8 +68,7 @@ export async function importNotability(files, name) {
   const keys = [...files.keys()].filter(path => !path.startsWith('__MACOSX/') && /(^|\/)session\.plist$/i.test(path));
   if(keys.length!==1) throw Error('Notability 会话文件缺失或重复');
   const key=keys[0], root=key.slice(0,-'session.plist'.length);
-  const archive=readPlist(files.get(key), {lazyObjects:true}), objects=archive.$objects;
-  if((!(objects instanceof PlistObjectTable) && !Array.isArray(objects)) ||!['NSKeyedArchiver','GLKeyedArchiver'].includes(archive.$archiver)) throw Error('Notability 会话档案无效');
+  const archive=readNotabilitySession(files.get(key)), objects=archive.$objects;
   const objectAt=objects instanceof PlistObjectTable ? objects.get : i=>objects[i];
   const value=v=>{
     if(!(v instanceof UID)) return v;
@@ -192,7 +192,6 @@ export async function importNotability(files, name) {
   };
   const xy=raw=>String(value(raw)??'').match(/[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?/gi)?.map(Number)??[];
   const textLayout={kind:'text',color:'#000000'};
-  let missingPictures=0;
   for(const item of array(rich.mediaObjects).sort((a,b)=>(value(a.zIndex)??0)-(value(b.zIndex)??0))) {
     const [u,v]=xy(item.documentContentOrigin??item.documentOrigin), [w,h]=xy(item.unscaledContentSize);
     const {page,scale,top}=metrics(v);
@@ -210,7 +209,7 @@ export async function importNotability(files, name) {
     } else {
       const figure=dict(item.figure), image=dict(figure.FigureBackgroundObjectKey), snapshot=dict(image.kImageObjectSnapshotKey);
       const path=value(snapshot.relativePath), raw=files.get(root+path);
-      if(!raw?.length) { missingPictures++; continue; }
+      if(!raw?.length) throw objectFailure(page+1,'Notability 图片或媒体','缺少可读取的快照，无法确认 PDF 底图含有该对象');
       pages[page].annotations.push({kind:'image',bytes:raw,rect:frame(x,y,w*scale,h*scale),rotation});
     }
   }
@@ -355,7 +354,6 @@ export async function importNotability(files, name) {
   readInk(ink,value);
   const model=documentModel(name,pages);
   model.warnings=[];
-  if(missingPictures) model.warnings.push(missingPictures+' 个图片资源缺失');
   const grid = value(attributes.lineStyle2) === 'Grid:true:false:0.5';
   const oldGrid = value(session.paperIndex) === 12 && value(session.paperLineStyle) === 5;
   for (const [index,page] of pages.entries()) {
@@ -419,14 +417,14 @@ export async function exportNotability(model, {editableText = false, includeReco
   const width=610, points=[], lengths=[], colors=[], widths=[], styles=[], pressures=[];
   const reviewPattern={};
   const shapeTable={indices:[],kinds:[],shapes:[]};
-  const pictures=[], objects=[];
+  const pictures=[], objects=[], widthChanges=[], brushChanges=[];
   let nativeText=0;
   let nativeStrokes=0;
   let top=0;
   const base={...model,pages:model.pages.map(page=>({...page,annotations:[]}))};
-  for(const n of model.pageOrder) {
+  for(const [pageIndex,n] of model.pageOrder.entries()) {
     const page=model.pages[n-1], scale=page.size[0]/width;
-    for(const ink of page.annotations) {
+    for(const [objectIndex,ink] of page.annotations.entries()) {
       if(editableText && ink.kind==='text' && ink.text && !ink.backgroundColor) {
         // A text box has a rotated five-unit inset. Do not let its origin fall on the previous page.
         const angle=(ink.rotation??0)*Math.PI/180;
@@ -455,6 +453,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       }
       nativeStrokes++;
       const review=nativeTape && !!ink.tapePattern;
+      if (ink.brush && !review) brushChanges.push({page:pageIndex+1,object:objectIndex+1,from:ink.brush,to:'standard-ink'});
       const paths=review ? [reviewTape(ink)] : ink.tapePattern
         ? tapePaths(ink).map(path=>({...path,tapePattern:undefined}))
         : displayPaths(ink);
@@ -471,6 +470,9 @@ export async function exportNotability(model, {editableText = false, includeReco
         const lift=model.sourceFormat==='goodnotes' && !ink.tapePattern && ink.opacity===1;
         const adjust=d=>lift && d>0 && d<0.8 ? 0.4+d/2 : d;
         const peak=adjust(diameter);
+        if (lift) recordInkChange(widthChanges,pageIndex+1,objectIndex+1,path,{
+          ...path,width:peak*scale,widthFactors:path.widthFactors?.map(factor=>adjust(diameter*factor)/peak),
+        });
         widths.push(peak);
         const color=path.color??ink.color, alpha=Math.round((path.opacity??ink.opacity)*255);
         colors.push(...color.slice(1).match(/../g).map(hex=>parseInt(hex,16)),alpha);
@@ -637,6 +639,6 @@ export async function exportNotability(model, {editableText = false, includeReco
   if(Object.keys(reviewPattern).length) warnings.push('原生胶带使用 Notability 的纹理和端点');
   if(nativeText) warnings.push('原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框');
   warnings.push('在 Notability 中长按“新建”，选择“批量导入”并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件');
-  return {bytes:zipStore(files,{unix:true}), nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, warnings};
+  return {bytes:zipStore(files,{unix:true}), nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, flattenedObjects:base.pages.reduce((n,p)=>n+p.annotations.length,0), widthChanges,brushChanges,warnings};
 }
 

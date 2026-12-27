@@ -7,7 +7,7 @@ import md5 from './vendor/md5.js';
 import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipStore} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
-import {documentModel, sheet, stroke, hexColor} from './model.js';
+import {recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
 import {makePdf, readPdf, pageSize} from './pdf.js';
 
 function templateBytes() {
@@ -105,7 +105,7 @@ function writeTextStyles(objects, item, scale) {
   objects[1].NSAttributeInfo = add({$class:dataClass, 'NS.data':join(info)});
 }
 
-function freeTextArchive(item, scale, page, seconds, order, anchorTop=false) {
+function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key=uuid()) {
   const archive=readPlist(templateBytes(), {preserveReals:true}), objects=archive.$objects;
   const [left,top,right,bottom]=item.rect, size=Math.max(0.1,(item.fontSize??16)*scale);
   const text = String(item.text ?? '');
@@ -123,7 +123,7 @@ function freeTextArchive(item, scale, page, seconds, order, anchorTop=false) {
   const cy = (top+bottom)*scale/2 + (extraWidth-insetCorrection)*dy + extraHeight*dx;
   objects[2]=text;
   writeTextStyles(objects, item, scale);
-  const data=writePlist(archive), key=uuid();
+  const data=writePlist(archive);
   const digest=attachmentDigest(data);
   const background = item.backgroundColor
     ? parseInt(item.backgroundColor.slice(1),16)*256+Math.round((item.backgroundOpacity??1)*255)
@@ -141,8 +141,8 @@ function attachmentDigest(data) {
   return Array.from(md5(data), byte => byte.toString(16).padStart(2,'0')).join('');
 }
 
-function freeImageObject(item, dimensions, scale, page, seconds, order, assets) {
-  const digest = attachmentDigest(item.bytes), key = uuid();
+function freeImageObject(item, dimensions, scale, page, seconds, order, assets, key=uuid()) {
+  const digest = attachmentDigest(item.bytes);
   if (!assets.has(digest)) assets.set(digest, {bytes:item.bytes, extension:item.bytes[0]===255?'jpg':'png', links:[]});
   assets.get(digest).links.push(f(3,join([f(1,page),f(2,key)])));
   const [x,y,right,bottom] = item.rect;
@@ -211,8 +211,7 @@ function freeSnap(ink,scale) {
   return f(4,join([f(1,type),f(2,data),real(3,ink.width*scale)]));
 }
 
-function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, snap=empty) {
-  const key = uuid();
+function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, snap=empty, key=uuid()) {
   const rgba = parseInt(ink.color.slice(1),16)*256+Math.round(ink.opacity*255);
   const tool = ink.freeTape || ink.blend ? 4 : ink.brush === 'pencil' ? 3 : ink.brush === 'fine-pen' ? 5 : ink.opacity<0.99 ? 2 : 1;
   // FreeNotes texture IDs refer to local stickers. Use the source colour
@@ -598,6 +597,7 @@ export async function importFreeNotes(files, name) {
         // The full-page editor inserts a zero-width character into empty pages.
         if (fullPage && !hasBackground && !item.text.replaceAll('​','').trim()) return;
       }
+      item.targetObjectId=obj.text(1);
       annotations.push({item,stamp,fullPage});
     };
     if (entry.data(9).length) {
@@ -609,7 +609,8 @@ export async function importFreeNotes(files, name) {
       const objects = new Wire(read('FNPages/' + new TextDecoder().decode(layer) + '.dat'));
 
       for (const item of objects.all(3)) {
-        const ink = new Wire(item).sub(2).sub(1), style = ink.sub(2), m = ink.sub(3), path = ink.sub(4);
+        const record = new Wire(item);
+        const ink = record.sub(2).sub(1), style = ink.sub(2), m = ink.sub(3), path = ink.sub(4);
         const a=m.num(1,1), b=m.num(2), c=m.num(3), d=m.num(4,1), tx=m.num(5), ty=m.num(6);
         const transform = ([x,y]) => [(x*a+y*c+tx)/scale,(x*b+y*d+ty)/scale];
         const widthScale = Math.hypot(a,b)/scale;
@@ -652,6 +653,7 @@ export async function importFreeNotes(files, name) {
             }
           }
           if (tool === 2) pen.sourceHighlighter = 'freenotes';
+          pen.targetObjectId=record.text(1);
           annotations.push({item:pen,stamp:path.sub(3)});
         }
       }
@@ -735,7 +737,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   const gridTemplate = customGrid ? join([f(2,2),f(5,join([f(2,1),f(4,ref),f(5,asset),f(7,templateName),f(8,0xffffffff)]))]) : empty;
   let offset=0, nativeStrokes=0, nativeText=0, nativeImages=0, stackingChanged=false;
   let splitStrokes=0, outlineShapes=0, imageShapes=0, flattenedShapes=0, mappedBrushes=0;
-  let nativeShapes=0, nativeTapes=0, adjustedStrokes = 0, calibratedMarginStrokes = 0;
+  let nativeShapes=0, nativeTapes=0, adjustedStrokes = 0, calibratedMarginStrokes = 0, flattenedObjects = 0;
+  const widthChanges=[], brushChanges=[], objectEncoding=[];
   const isUnderlay = item =>
     (item.kind === 'stroke' && (item.blend || item.opacity < 0.99)) ||
     (item.kind === 'shape' && (item.fillOpacity || item.opacity) < 0.99);
@@ -747,7 +750,17 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     let layerRef=empty;
     const entries = [];
     let strokeCount = 0, boxCount = 0;
+    let sourceItem, trace;
+    function addNative(kind, serialize) {
+      const targetObjectId=uuid();
+      const isInk=['stroke','shape','tape'].includes(kind);
+      entries.push(f(isInk?3:4,serialize(targetObjectId)));
+      trace.method='native-layer';
+      trace.targetObjects.push({page:i+1,targetObjectId,kind});
+    }
+    const objectIndex=new Map(page.annotations.map((item,index)=>[item,index+1]));
     function addStroke(ink) {
+      const original=ink.points===sourceItem.points ? sourceItem : ink;
       // FreeNotes 4.1 renders marker diameters 7.77 and 15.53 at about
       // 11.6 and 27 page units. Invert that response for open marker lines.
       const marker = ink.blend || (ink.shapeType === 'line' && ink.opacity < 0.99);
@@ -772,6 +785,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       const goodPen=['goodnotes','starnote'].includes(model.sourceFormat) && !ink.freeTape && !customGrid && pen && (!ink.brush || ink.brush==='fine-pen');
       if (goodPen && ink.brush) ink={...ink,brush:undefined};
       if (ink.brush) mappedBrushes++;
+      if (original.brush) brushChanges.push({page:i+1,object:objectIndex.get(sourceItem),
+        from:original.brush,to:ink.freeTape?'tape':ink.blend?'highlighter':ink.brush??'standard-ink'});
       const minimum=goodPen ? 2.26 : marginPen ? 2.3 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER : 0.01;
       if(marginPen || goodPen) {
         const encode=d=>Math.max(minimum,d,2+d/2);
@@ -793,17 +808,25 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       const snap=model.sourceFormat==='starnote'?freeSnap(ink,scale):undefined;
       if(snap) nativeShapes++;
       else if(model.sourceFormat==='starnote' && ink.sourceType===40) ink=preserveStarCorners(ink,scale);
-      entries.push(f(3,freeStrokeObject(ink,scale,id,now,entries.length,minimum,snap)));
+      const peak=ink.widthFactors?.reduce((max,factor)=>Math.max(max,factor),0);
+      const encoded=peak>0?{...ink,width:Math.max(ink.width,minimum/peak/scale)}:ink;
+      recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,encoded,minimum/scale);
+      addNative(snap?'shape':ink.freeTape?'tape':'stroke', key=>freeStrokeObject(ink,scale,id,now,entries.length,minimum,snap,key));
       strokeCount++;
     }
     const underlay = customGrid ? isUnderlay : item => item.behindContent === true;
     const annotations = [...page.annotations.filter(underlay), ...page.annotations.filter(item => !underlay(item))];
     for (const item of annotations) {
+      sourceItem=item;
       const dimensions = item.kind === 'image' ? imageSize(item.bytes) : null;
       const order = entries.length;
+      trace={page:i+1,modelObject:objectIndex.get(item),sourceObjectId:item.sourceId,
+        modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested'};
+      objectEncoding.push(trace);
       if (vectorShapes && !customGrid && item.kind === 'shape') {
         background[physical-1].annotations.push(item);
         flattenedShapes++;
+        flattenedObjects++;
         continue;
       }
       const partial = item.kind === 'shape' ? nativePaths(item) : null;
@@ -817,7 +840,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         const caption=model.sourceFormat==='starnote' ? {...item,
           wrappingWidth:item.rect[2]-item.rect[0]+(item.sourceType===45 ? 0 : item.fontSize*(item.sourceGroup ? .36 : .75)),
           minFreeNotesHeight:item.sourceGroup ? item.rect[3]-item.rect[1]+item.fontSize*.65 : item.fontSize*1.5} : item.pdfCid ? {...item,wrappingWidth:item.rect[2]-item.rect[0]+item.fontSize+6/scale} : item;
-        entries.push(f(4,freeTextArchive(caption,scale,id,seconds,order,model.sourceFormat==='marginpkg'&&item.pdfCid)));
+        addNative('text',key=>freeTextArchive(caption,scale,id,seconds,order,model.sourceFormat==='marginpkg'&&item.pdfCid,key));
         nativeText++;
         boxCount++;
       } else if (item.kind === 'stroke' && item.line === 'solid') {
@@ -842,7 +865,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         } else addStroke(item);
         nativeStrokes++;
       } else if (dimensions) {
-        entries.push(f(4,freeImageObject(item,dimensions,scale,id,seconds,order,imageAssets)));
+        addNative('image',key=>freeImageObject(item,dimensions,scale,id,seconds,order,imageAssets,key));
         nativeImages++;
         boxCount++;
       } else if (customGrid && item.kind === 'stroke' && ['dashed','dotted'].includes(item.line)) {
@@ -856,13 +879,14 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         splitStrokes++;
       } else if (customGrid && item.kind === 'shape') {
         const image = await shapeImage(item);
-        entries.push(f(4,freeImageObject(image,imageSize(image.bytes),scale,id,seconds,order,imageAssets)));
+        addNative('image',key=>freeImageObject(image,imageSize(image.bytes),scale,id,seconds,order,imageAssets,key));
         imageShapes++;
         boxCount++;
       } else {
         if (customGrid) throw Error('自由笔记原生纸张模式遇到尚未映射的对象：' + item.kind);
         stackingChanged ||= entries.length > 0;
         background[physical-1].annotations.push(item);
+        flattenedObjects++;
         if (item.kind === 'shape') flattenedShapes++;
       }
     }
@@ -911,5 +935,5 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (splitStrokes) warnings.push(splitStrokes + ' 条虚线或点线已拆成笔迹段');
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
-  return {bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,customGrid,warnings};
+  return {bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
 }

@@ -1,5 +1,5 @@
 import {zipBlobs} from './archive.js';
-import {convert} from './converter.js?v=7';
+import {convert} from './converter.js?v=8';
 self.addEventListener('message', async ({data}) => {
   const {file, target, options, results} = data;
   try {
@@ -11,6 +11,6 @@ self.addEventListener('message', async ({data}) => {
       const bytes = result.bytes.byteLength === result.bytes.buffer.byteLength ? result.bytes : result.bytes.slice();
       self.postMessage({...result,bytes},[bytes.buffer]);
     }
-  } catch (error) { self.postMessage({error:error.message || '处理失败'}); }
+  } catch (error) { self.postMessage({error:error.message || '处理失败',report:error.report}); }
 });
 

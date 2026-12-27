@@ -17,6 +17,19 @@ export function stroke(points, diameters, color, opacity, blend = false) {
   if (!diameters.every(n => n >= 0) || !(peak > 0 && peak < 100000)) throw Error('笔迹宽度无效');
   return {id: uuid(), kind: 'stroke', line: 'solid', color, opacity, blend, width: peak, points, widthFactors: diameters.map(n => n/peak)};
 }
+export function objectFailure(page, type, reason) {
+  return Object.assign(new Error((page===null?'页码未知':'第 '+page+' 页')+' · '+type+' · '+reason), {objectIssue:{page,type,reason}});
+}
+
+// Values are encoded diameters in page points, before target rendering.
+export function recordInkChange(changes, page, object, original, encoded, minimum = 0) {
+  const widths = item => item.points.map((_,i) => item.width * (item.widthFactors?.[i] ?? 1));
+  const before = widths(original), after = widths(encoded).map(n => Math.max(minimum,n));
+  if (before.length !== after.length || before.some((n,i) => Math.abs(n-after[i]) > 1e-8)) {
+    changes.push({page,object,before,after,minimum});
+  }
+}
+
 export const hexColor = n => '#' + ((n >>> 0) & 0xffffff).toString(16).padStart(6, '0');
 
 

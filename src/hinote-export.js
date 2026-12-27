@@ -84,7 +84,11 @@ function layers(page,editable) {
 
 export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
   const pages=model.pageOrder.map(n=>layers(model.pages[n-1],editableHiNote));
-  const pdf=await makePdf({...model,originalPdf:null,pages:pages.map(p=>p.background),pageOrder:pages.map((_,i)=>i+1)});
+  // A plain PDF in source order can be embedded byte for byte. Use the
+  // rebuilt page list for edited documents or notes with separate paper assets.
+  const originalPdf=model.pageOrder.every((n,i)=>n===i+1) && model.pageOrder.length===model.pages.length &&
+    model.pages.every(page=>!page.annotations.length && !page.edits.length) ? model.originalPdf : null;
+  const pdf=await makePdf({...model,originalPdf,pages:pages.map(p=>p.background),pageOrder:pages.map((_,i)=>i+1)});
   const now=Date.now(), notesId=id(), files=[], customMdContents=[];
   const base={createTime:now,modifiedTime:now,cloudSyncState:1,isDelete:0,playbackProgress:0};
   async function asset(list,folder,name,bytes) {
@@ -137,6 +141,6 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
     files.push(['pages/'+notePageId+'.jhinote',await gzip({customNotePageContent:page,fileList:list})]);
   }
   files.push(['custom_md.jhinote',await gzip({customMdContents})]);
-  return {bytes:await zipCompact(files),nativeText,nativeImages,nativeStrokes,
+  return {bytes:await zipCompact(files),nativeText,nativeImages,nativeStrokes,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
     warnings:[...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),...(!thumbnails?['未生成华为页面缩略图']:[]),'实验格式，尚未在华为设备验证。特殊笔刷、文字与层次可能变化，请保留原件']};
 }

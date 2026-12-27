@@ -2,11 +2,11 @@ import {nibFactors,flatMarker} from './starnote-ink.js';
 import {backplate,ruledPaper,sealCover} from './starnote-art.js';
 import {unzip,jsonValue} from './archive.js';
 import {Wire} from './wire.js';
-import {documentModel,sheet,stroke,hexColor} from './model.js';
+import {documentModel,sheet,stroke,hexColor,objectFailure} from './model.js';
 import {drawFeatures} from './starnote-geometry.js';
 import {PDFDocument,rgb} from './vendor/pdf-lib.mjs';
 import {imageSize} from './image-size.js';
-import {identifyNoteArchive} from './note-kind.js';
+import {identifyNoteArchive,readStarPageIndex} from './note-kind.js';
 
 const scale=72/254;
 const decode=new TextDecoder();
@@ -213,13 +213,13 @@ async function addObject(row,page,files,root,points,warnings) {
     let bytes=files.get(root+'resource/data/'+path);
     if (!bytes) throw Error('StarNote 图片缺失');
     if (/\.svg$/i.test(path)) bytes=await vectorImage(bytes);
-    if (!bytes || !imageSize(bytes)) {warnings.add('部分图片编码无法读取');return;}
+    if (!bytes || !imageSize(bytes)) return '图片编码无法读取或当前环境不能渲染该图片';
     target.push({kind:'image',rect:[rect[0]*scale,rect[1]*scale,rect[2]*scale,rect[3]*scale],bytes});
     if (type===41) warnings.add('摘录转为图片，未保留跳转');
   } else if (type===16 || type===45) {
     const style=json(row,9), tag=type===45;
     const text=tag ? json(row,10).tagList.map(t=>'# '+t.content).join(' ') : row.text(10).replace(/\n$/,'');
-    if (!text) return;
+    if (!text) return '空文本框未保留';
     if (tag) {
       const [x,y,u,v]=rect;
       target.push({kind:'image',rect:rect.map(q=>q*scale),bytes:await backplate(0xffffeb40,(u-x)/(v-y))});
@@ -235,7 +235,7 @@ async function addObject(row,page,files,root,points,warnings) {
   } else if (type===406657105) {
     await table(JSON.parse(json(row,24).repo.KEY_TABLE_INFO),rect,emit,target);
     warnings.add('表格按行列尺寸重建，网格线可编辑，不保留单元格功能');
-  } else warnings.add('未导入 StarNote 对象类型 '+type);
+  } else return '未识别的 StarNote 对象类型';
 }
 
 export {identifyNoteArchive};
@@ -250,9 +250,7 @@ export async function importStarNote(outer,name) {
   const docs=[...files.keys()].filter(p=>p.endsWith('/note/pb/note_info'));
   if (docs.length!==1) throw Error('StarNote 文档索引无效');
   const root=docs[0].slice(0,-'note/pb/note_info'.length);
-  const infoBytes=new Wire(files.get(docs[0])).data(1), info=new Wire(infoBytes);
-  const ids=JSON.parse(info.text(20)).pageNameList, sizes=JSON.parse(info.text(12)).pageInfoMap;
-  if (!Array.isArray(ids)||!ids.length||ids.length>3000||new Set(ids).size!==ids.length) throw Error('StarNote 页序无效');
+  const {ids,sizes}=readStarPageIndex(files.get(docs[0]));
   const pages=new Map(), warnings=new Set(), recordings=[], sourceObjects=[];
   for (const id of ids) {
     const size=sizes[id];
@@ -274,25 +272,38 @@ export async function importStarNote(outer,name) {
   for (const [path,bytes] of objectArchives) {
     if (!path.startsWith(root+'shape/')||!path.endsWith('.zip')) continue;
     const id=path.split('/').pop().split('#')[0], page=pages.get(id);
+    const pageNumber=page ? order.get(id)+1 : null;
     for (const raw of (await unzip(bytes)).values()) {
       if ((budget-=raw.length)<0) throw Error('StarNote 对象数据过大');
       for (const row of rows(raw)) {
         if (row.num(15)) continue;
 
-        if (row.data(14).length && json(row,14).type===2) {
-          const audio=json(row,14), filename=audio.relativePath.split('/').pop();
-          const data=files.get(root+'resource/data/'+filename);
-          if (data) recordings.push({name:filename,bytes:data,title:audio.title,duration:audio.audioDuration/1000,recordedAt:row.num(2)});
-          else warnings.add('StarNote 录音资源缺失');
-        } else if (page) {
-          const start=page.annotations.length;
-          await addObject(row,page,files,root,points.get(id)??new Map(),warnings);
-          const source={sourceId:row.text(1),sourceType:row.num(12),sourceGroup:row.text(13)};
-          const emitted=page.annotations.slice(start);
-          for(const item of emitted) Object.assign(item,source);
-          sourceObjects.push({...source,pageId:id,outputs:emitted.length});
+        const source={sourceId:row.text(1),sourceType:row.num(12),sourceGroup:row.text(13),page:pageNumber,pageId:id};
+        const start=page?.annotations.length??0;
+        let reason, status='parsed', kind='visual';
+        try {
+          if (row.data(14).length && json(row,14).type===2) {
+            kind='recording';
+            const audio=json(row,14), filename=audio.relativePath.split('/').pop();
+            const data=files.get(root+'resource/data/'+filename);
+            if (data) recordings.push({name:filename,bytes:data,title:audio.title,duration:audio.audioDuration/1000,recordedAt:row.num(2)});
+            else {status='omitted'; reason='StarNote 录音资源缺失';}
+          } else if (page) {
+            reason=await addObject(row,page,files,root,points.get(id)??new Map(),warnings);
+            if (page.annotations.length===start) {
+              status=source.sourceType===16 && reason==='空文本框未保留' ? 'omitted' : 'unrecognized';
+              reason??='没有可保留的视觉内容';
+            }
+          } else {status='unrecognized'; reason='对象未关联到页面';}
+        } catch (error) {
+          const failure=objectFailure(pageNumber,'StarNote 对象 '+source.sourceType,error.message);
+          failure.objectIssue.sourceObjectId=source.sourceId;
+          throw failure;
         }
-        else warnings.add('存在未关联到页面的 StarNote 对象');
+        if (reason) warnings.add(reason);
+        const emitted=page?.annotations.slice(start)??[];
+        for(const item of emitted) Object.assign(item,{sourceId:source.sourceId,sourceType:source.sourceType,sourceGroup:source.sourceGroup});
+        sourceObjects.push({...source,kind,status,reason,outputs:emitted.length});
       }
     }
   }
@@ -313,7 +324,7 @@ export async function importStarNote(outer,name) {
   model.sourceFormat='starnote';
   model.sourceObjects=sourceObjects;
   model.recordings=recordings;
-  const missing=sourceObjects.filter(o=>!o.outputs).length;
+  const missing=sourceObjects.filter(o=>o.kind==='visual' && !o.outputs).length;
   if(missing) warnings.add(missing+' 个页面对象未导入');
 
   model.warnings=[...warnings];

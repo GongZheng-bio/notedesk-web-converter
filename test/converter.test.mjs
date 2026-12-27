@@ -1,7 +1,7 @@
 import {importHiNote} from '../src/hinote.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {PDFDocument,degrees} from '../src/vendor/pdf-lib.mjs';
+import {PDFDocument,PDFName,degrees,decodePDFRawStream} from '../src/vendor/pdf-lib.mjs';
 import {convert,formats,targets,sourceKind,outputName,zipDownloads} from '../src/converter.js';
 import {unzip} from '../src/archive.js';
 import {readPdf,pageSize} from '../src/pdf.js';
@@ -14,29 +14,60 @@ import {Wire} from '../src/wire.js';
 import {inflateSync} from 'node:zlib';
 import {importMarginNote} from '../src/marginnote.js'; const readers={marginpkg:importMarginNote,hinote:importHiNote,freenotes:importFreeNotes,goodnotes:importGoodNotes,note:importNotability};
 
-test('all advertised directions preserve page order and rotated physical sizes', async () => {
+function backgroundText(pdf,index) {
+  const contents=pdf.getPage(index).node.Contents();
+  if (!contents) return '';
+  return (contents.asArray?.()??[contents]).map(ref=>
+    Buffer.from(decodePDFRawStream(pdf.context.lookup(ref)).decode()).toString()).join(' ');
+}
+
+const makeMatrixPdf=async()=>{
   const pdf=await PDFDocument.create();
   pdf.addPage([321,456]);
   const rotated=pdf.addPage([654,234]);
   rotated.setRotation(degrees(90));
   rotated.setCropBox(12,23,500,190);
   rotated.drawText('searchable text');
-  const source=await pdf.save();
-  for(const a of Object.keys(formats)) {
-    const bytes=a==='pdf'?source:(await convert(new File([source],'笔记.pdf'),a)).bytes;
-    for(const b of targets(a)) {
-      const {bytes:out,pages}=await convert(new File([bytes],'笔记.'+a),b);
-      assert.equal(pages,2);
-      if(b==='pdf') {
-        const reopened=await readPdf(out);
-        assert.deepEqual(reopened.getPages().map(pageSize),[[321,456],[234,654]]);
-        assert.deepEqual(reopened.getPage(1).getCropBox(),{x:12,y:23,width:500,height:190});
-      } else {
-        const model=await readers[b](await unzip(out),'笔记');
-        assert.deepEqual(model.pages.map(page=>page.size),[[321,456],[234,654]]);
-      }
+  return pdf.save();
+};
+const matrixPdf=makeMatrixPdf();
+for(const a of Object.keys(formats)) {
+  const sourceBytes=matrixPdf.then(async bytes=>a==='pdf'?bytes:(await convert(new File([bytes],'笔记.pdf'),a)).bytes);
+  for(const b of targets(a)) test(a+' → '+b+' retains PDF background and page order',async()=>{
+    const {bytes,pages,report}=await convert(new File([await sourceBytes],'笔记.'+a),b);
+    assert.equal(pages,2);
+    assert.equal(report.pagesWithPdfBackground,2);
+    let paper;
+    if(b==='pdf') {
+      const pdf=await readPdf(bytes);
+      assert.deepEqual(pdf.getPages().map(pageSize),[[321,456],[234,654]]);
+      paper=pdf.getPages().map((_,index)=>({pdf,index}));
+    } else {
+      const model=await readers[b](await unzip(bytes),'笔记');
+      assert.deepEqual(model.pages.map(page=>page.size),[[321,456],[234,654]]);
+      paper=model.pages.map(page=>page.paper);
     }
-  }
+    assert.ok(paper.every(Boolean));
+    assert.doesNotMatch(backgroundText(paper[0].pdf,paper[0].index),/Tj/);
+    assert.match(backgroundText(paper[1].pdf,paper[1].index),/<73656172636861626c652074657874>\s+Tj/i);
+    const page=paper[1].pdf.getPage(paper[1].index);
+    assert.equal(page.getRotation().angle,90);
+    const {width}=page.getMediaBox();
+    const crop=page.getCropBox();
+    for(const [key,value] of Object.entries({x:12,y:23,width:500,height:190})) {
+      assert.ok(Math.abs(crop[key]*654/width-value)<1e-5,key);
+    }
+    assert.ok(page.node.Resources().lookup(PDFName.of('Font')).keys().length);
+  });
+}
+
+test('PDF → Huawei Notes embeds the original PDF bytes',async()=>{
+  const source=await matrixPdf;
+  const out=await convert(new File([source],'background.pdf'),'hinote');
+  const archive=await unzip(out.bytes);
+  const papers=[...archive].filter(([path])=>path.endsWith('_pdf.pdf'));
+  assert.equal(papers.length,1);
+  assert.deepEqual(papers[0][1],source);
 });
 
 test('native formats preserve stroke positions and variable diameters',async()=>{
@@ -51,6 +82,23 @@ test('native formats preserve stroke positions and variable diameters',async()=>
     item.points.forEach((point,i)=>point.forEach((value,j)=>assert.ok(Math.abs(value-ink.points[i][j])<1e-4)));
     item.widthFactors.forEach((factor,i)=>assert.ok(Math.abs(factor*item.width-ink.widthFactors[i]*ink.width)<1e-4));
   }
+});
+
+test('conversion summary reports source and fallback object counts', async () => {
+  const ink = stroke([[12,24],[31,45]],[0.2,1],'#173a7c',1);
+  const shape = {kind:'shape',shapeType:'rectangle',points:[[40,40],[80,40],[80,70],[40,70],[40,40]],rect:[40,40,80,70],width:1,color:'#000000',opacity:1,fillOpacity:0};
+  const source = await exportGoodNotes(documentModel('报告',[sheet([321,456],null,[shape,ink])]));
+  const result = await convert(new File([source.bytes],'报告.goodnotes'),'freenotes');
+  assert.match(result.note,/转换模型对象 \d+ 个（笔迹 \d+、文本 \d+、图片 \d+、图形 \d+）/);
+  assert.match(result.note,/原生对象/);
+  assert.equal(result.report.unidentifiedObjects,null);
+  assert.equal(result.report.appVerification,'not-tested');
+  assert.equal(result.report.adjustedStrokeObjects,1);
+  const [change]=result.report.widthChanges;
+  assert.equal(change.page,1);
+  assert.equal(change.object,1);
+  assert.ok(Math.abs(change.before[0]-0.2)<1e-5);
+  assert.ok(change.after[0]>change.before[0]);
 });
 
 test('downloads contain external files with distinct names', async()=>{
@@ -361,9 +409,9 @@ test('StarNote Goodnotes tape preserves separate controls without tagging adjace
 });
 
 test('FreeNotes keeps thin StarNote ink visible and avoids unrelated tape stickers',async()=>{
-  const fine=stroke([[10,20],[40,20]],[.1,.1],'#000000',1);
-  const tape={...stroke([[30,30],[40,40],[30,60]],[8,8,8],'#90dedd',1),tapePattern:'TAPE_FILL_STYLE_BIAS'};
-  const rect={...tape,tapeRect:[20,70,60,76],points:[[20,73],[60,73]],width:6};
+  const fine={...stroke([[10,20],[40,20]],[.1,.1],'#000000',1),sourceId:'fine'};
+  const tape={...stroke([[30,30],[40,40],[30,60]],[8,8,8],'#90dedd',1),tapePattern:'TAPE_FILL_STYLE_BIAS',sourceId:'tape'};
+  const rect={...tape,sourceId:'rectangle',tapeRect:[20,70,60,76],points:[[20,73],[60,73]],width:6};
   const doc=documentModel('Tape',[sheet([791,1100],null,[fine,tape,rect])]);
   doc.sourceFormat='starnote';
   for(const nativeTape of [false,true]){
@@ -371,6 +419,12 @@ test('FreeNotes keeps thin StarNote ink visible and avoids unrelated tape sticke
     const items=(await importFreeNotes(await unzip(out.bytes),'Tape')).pages[0].annotations;
     assert.equal(items.filter(i=>i.brush==='tape').length,nativeTape?2:0);
     assert.ok(items[0].width>=2.25);
+    assert.deepEqual(out.objectEncoding.map(o=>o.sourceObjectId),['fine','tape','rectangle']);
+    const encodedIds=out.objectEncoding.flatMap(o=>o.targetObjects.map(t=>t.targetObjectId));
+    assert.equal(new Set(encodedIds).size,items.length);
+    assert.deepEqual(new Set(encodedIds),new Set(items.map(item=>item.targetObjectId)));
+    assert.equal(out.objectEncoding[1].targetObjects[0].kind,nativeTape?'tape':'stroke');
+    assert.ok(nativeTape || out.objectEncoding[1].targetObjects.length>1);
     if(nativeTape){
       assert.equal(items.length,3);
       assert.ok(items.slice(1).every(i=>i.color===tape.color && !i.texture));

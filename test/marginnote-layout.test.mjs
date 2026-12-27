@@ -25,7 +25,7 @@ test('excerpt grid starts below the tallest previous card',async()=>{
   assert.equal(page.annotations.filter(a=>a.kind==='image').length,1);
 });
 
-test('picture archives deduplicate mirrored rows and isolate missing media',async()=>{
+test('picture archives deduplicate mirrored rows and reject missing media',async()=>{
   const SQL=await initSqlJs(),db=new SQL.Database();
   db.run(`CREATE TABLE ZBOOKCONFIG(ZMD5,ZMD5LONG,ZTITLE);
     INSERT INTO ZBOOKCONFIG VALUES ('doc',NULL,'sample');
@@ -43,11 +43,14 @@ test('picture archives deduplicate mirrored rows and isolate missing media',asyn
   const pdf=await PDFDocument.create();
   pdf.addPage();
   const files=new Map([['sample.pdf',await pdf.save()],['notes.marginnotes',db.export()]]);
+  await assert.rejects(importMarginNote(files,'sample',{linkedPdf:true}), error=>
+    error.objectIssue?.page===1 && error.objectIssue.type==='MarginNote 图片摘录');
+  db.run("DELETE FROM ZBOOKNOTE WHERE ZNOTEID='d'");
+  files.set('notes.marginnotes', db.export());
   db.close();
   const result=await importMarginNote(files,'sample',{linkedPdf:true});
   assert.deepEqual(result.pages.map(p=>p.annotations.filter(a=>a.kind==='image').length),[0,1,1]);
   assert.equal(result.pages[2].cards.length,1);
-  assert.ok(result.warnings.some(w=>w.includes('1 项图片摘录未能读取')));
 });
 
 test('FreeNotes preserves the top left of MarginNote PDF text with extra line height',async()=>{

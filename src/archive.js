@@ -134,7 +134,7 @@ async function inflate(data, size) {
   return output;
 }
 
-export async function unzip(bytes, {directoryOnly=false,namesOnly=false}={}) {
+export async function unzip(bytes, {directoryOnly=false,namesOnly=false,select}={}) {
   // Keep large Files on disk. Small archives benefit from a single read.
   const sliced = bytes instanceof Blob && typeof bytes.stream === 'function' && bytes.size >= 4 * 1024 ** 2;
   if (!sliced && !(bytes instanceof Uint8Array)) bytes = new Uint8Array(await bytes.arrayBuffer());
@@ -209,6 +209,7 @@ export async function unzip(bytes, {directoryOnly=false,namesOnly=false}={}) {
   // Read adjacent small local headers and payloads together, even for thousands of entries.
   let chunk = sliced ? new Uint8Array() : bytes, origin = 0;
   for (const {name, method, crc, size, local, length, flags, packed} of entries) {
+    if (select && !select(name, size)) continue;
     if (local < origin || local + 30 + length > origin + chunk.length) {
       origin = local;
       chunk = await range(local,Math.min(start,local + 262144));
