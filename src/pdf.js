@@ -1,4 +1,4 @@
-import {displayPaths} from './model.js';
+import {dashRuns,dashStyle,displayPaths} from './model.js';
 import {drawRichText} from './text-render.js';
 import {PDFDocument, PDFName, PDFDict, PDFOperator, rgb, LineCapStyle, degrees, StandardFonts, drawImage, BlendMode} from './vendor/pdf-lib.mjs';
 
@@ -99,6 +99,12 @@ function scalePage(page, sx, sy) {
   page.resetPosition();
 }
 
+function dashOptions(item) {
+  if (item.line !== 'dashed' && item.line !== 'dotted') return {};
+  const {pattern,phase}=dashStyle(item);
+  return {borderDashArray:pattern,borderDashPhase:phase,borderLineCap:LineCapStyle.Round};
+}
+
 export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
   if (outputScale === 1 && model.originalPdf && pages.length === model.pages.length && pages.every((n, i) => n === i + 1) && model.pages.every(p => !p.annotations.length && !p.edits.length)) return model.originalPdf;
   const pdf = await PDFDocument.create();
@@ -192,13 +198,14 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
         const points=ink.points.map(point);
         const path=ink.path ? ink.path.map(command => command.code + ' ' + command.points.map(pos=>{const p=point(pos);return p.x+' '+(-p.y);}).join(' ')).join(' ')
           : points.map((p,i)=>(i?'L ':'M ')+p.x+' '+(-p.y)).join(' ')+(ink.closed?' Z':'');
-        output.drawSvgPath(path,{x:0,y:0,color:ink.fillOpacity>0?rgbHex(ink.fill):undefined,opacity:ink.fillOpacity,borderColor:ink.width>0?rgbHex(ink.color):undefined,borderOpacity:ink.opacity,borderWidth:ink.width});
+        output.drawSvgPath(path,{x:0,y:0,color:ink.fillOpacity>0?rgbHex(ink.fill):undefined,opacity:ink.fillOpacity,borderColor:ink.width>0?rgbHex(ink.color):undefined,borderOpacity:ink.opacity,borderWidth:ink.width,...(ink.width>0?dashOptions(ink):{})});
         continue;
       }
-      if (ink.kind==='stroke' && ink.line!=='solid') {
-        const dashArray=ink.line==='dotted'?[0.01,ink.width*3]:ink.dashPattern??[ink.width*4,ink.width*3];
+      const dashed=ink.kind==='stroke' && ink.points.length>1 && ['dashed','dotted'].includes(ink.line);
+      const outlinedDash=dashed && (ink.blend || ink.airbrush || ink.widthFactors?.some(factor=>factor!==1));
+      if (dashed && !outlinedDash) {
         const path=ink.points.map((pos,i)=>{const p=point(pos);return (i?'L ':'M ')+p.x+' '+(-p.y);}).join(' ');
-        output.drawSvgPath(path,{x:0,y:0,borderColor:rgbHex(ink.color),borderWidth:ink.width,borderOpacity:ink.opacity,borderDashArray:dashArray,borderLineCap:LineCapStyle.Round});
+        output.drawSvgPath(path,{x:0,y:0,borderColor:rgbHex(ink.color),borderWidth:ink.width,borderOpacity:ink.opacity,...dashOptions(ink)});
         continue;
       }
       if (ink.kind === 'image' || ink.kind === 'text') {
@@ -306,17 +313,23 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
         const p = point(position);
         return overlay ? {x:p.x-x,y:p.y-y} : p;
       };
+      const runs=outlinedDash ? dashRuns(ink) : null;
+      const paintInk=(page,factor)=>{
+        if (runs) {
+          for(const run of runs) page.pushOperators(inkPath(run,local,i=>ink.width*run[i][2]*scale*factor/2,color));
+        } else page.pushOperators(inkPath(ink.points,local,i=>diameter(i)*factor/2,color));
+      };
       if (ink.airbrush) {
         // Nested transparency groups soften the outer edge without seams
         // at overlapping segments of the same stroke.
         for (const [radius,opacity] of [[1,.16],[.88,.32],[.76,.58],[.64,1]]) {
           const ring=await PDFDocument.create(), mask=ring.addPage([width,height]);
-          mask.pushOperators(inkPath(ink.points,local,index=>diameter(index)*radius/2,color));
+          paintInk(mask,radius);
           const embeddedMask=await layer.doc.embedPage(mask);
           await embeddedMask.embed();
           layer.drawPage(embeddedMask,{opacity});
         }
-      } else layer.pushOperators(inkPath(ink.points, local, index => diameter(index)/2, color));
+      } else paintInk(layer,1);
       // A transparency group keeps joins of the same stroke from darkening.
       if (overlay) {
         const embedded=await pdf.embedPage(layer);

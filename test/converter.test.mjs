@@ -31,9 +31,9 @@ const makeMatrixPdf=async()=>{
   return pdf.save();
 };
 const matrixPdf=makeMatrixPdf();
-for(const a of Object.keys(formats)) {
+for(const a of Object.keys(formats).filter(kind=>kind!=='starnote')) {
   const sourceBytes=matrixPdf.then(async bytes=>a==='pdf'?bytes:(await convert(new File([bytes],'笔记.pdf'),a)).bytes);
-  for(const b of targets(a)) test(a+' → '+b+' retains PDF background and page order',async()=>{
+  for(const b of targets(a).filter(kind=>kind!=='starnote')) test(a+' → '+b+' retains PDF background and page order',async()=>{
     const {bytes,pages,report}=await convert(new File([await sourceBytes],'笔记.'+a),b);
     assert.equal(pages,2);
     assert.equal(report.pagesWithPdfBackground,2);
@@ -608,4 +608,71 @@ test('FreeNotes native tape compensates for displayed width without changing the
   assert.deepEqual(ink.points,tape.points);
   assert.deepEqual(ink.widthFactors.map(v=>Math.round(v*ink.width*10)/10),[3,7,12.5]);
   assert.equal(tape.width,21);
+});
+
+test('FreeNotes PDF fallback retains paint order with earlier conflicting ink',async()=>{
+  const lower={...stroke([[20,50],[100,50]],[3,3],'#aa0000',1),sourceId:'lower'};
+  const shape={kind:'shape',shapeType:'rectangle',points:[[40,40],[80,40],[80,70],[40,70]],closed:true,
+    rect:[40,40,80,70],width:1,color:'#000000',opacity:1,fill:'#334455',fillOpacity:1,sourceId:'rectangle'};
+  const upper={...stroke([[30,60],[90,60]],[3,3],'#0033aa',1),sourceId:'upper'};
+  const out=await exportFreeNotes(documentModel('Stacking',[sheet([320,480],null,[lower,shape,upper]),sheet([320,480],null,[lower])]),{vectorShapes:true});
+  assert.equal(out.flattenedObjects,2);
+  assert.deepEqual(out.objectEncoding.map(row=>[row.page,row.sourceObjectId,row.method]),[
+    [1,'lower','pdf-background'],[1,'rectangle','pdf-background'],[1,'upper','native-layer'],[2,'lower','native-layer'],
+  ]);
+  const restored=await importFreeNotes(await unzip(out.bytes),'Stacking');
+  assert.deepEqual(restored.pages.map(page=>page.annotations.map(o=>o.color)),[[upper.color],[lower.color]]);
+  const paper=restored.pages[0].paper;
+  const contents=paper.pdf.getPage(paper.index).node.Contents();
+  const paint=contents.asArray().map(ref=>new TextDecoder().decode(decodePDFRawStream(paper.pdf.context.lookup(ref)).decode())).join('\n');
+  const ink=paint.search(/0\.666666\d* 0 0 (?:rg|RG)/);
+  const fill=paint.search(/0\.2 0\.266666\d* 0\.333333\d* rg/);
+  assert.ok(ink>=0 && fill>ink,paint);
+});
+
+test('FreeNotes PDF fallback preserves dash arrays and phase on shapes and ink',async()=>{
+  const shape={kind:'shape',points:[[20,30],[80,30],[80,60],[20,60]],closed:true,
+    width:2,color:'#101010',opacity:1,fillOpacity:0,line:'dashed',dashPattern:[7,2],dashPhase:3};
+  const dotted={...stroke([[20,90],[90,90]],[2,2],'#202020',1),line:'dotted',dashPattern:[0,9]};
+  const out=await exportFreeNotes(documentModel('Dash',[sheet([320,480],null,[shape,dotted])]),{vectorShapes:true});
+  assert.equal(out.flattenedObjects,2);
+  const restored=await importFreeNotes(await unzip(out.bytes),'Dash');
+  const {pdf,index}=restored.pages[0].paper;
+  const contents=pdf.getPage(index).node.Contents();
+  const paint=contents.asArray().map(ref=>new TextDecoder().decode(decodePDFRawStream(pdf.context.lookup(ref)).decode())).join(' ');
+  assert.ok(paint.includes('[7 2] 3 d'),paint);
+  assert.ok(paint.includes('[0 9] 0 d'),paint);
+});
+
+test('FreeNotes embeds pressure-shaped dash outlines with interpolated cap widths',async()=>{
+  const ink={...stroke([[20,90],[40,90],[60,90]],[2,6,10],'#202020',1),
+    line:'dashed',dashPattern:[10,10],dashPhase:4};
+  const out=await exportFreeNotes(documentModel('Pressure dash',[sheet([320,480],null,[ink])]));
+  assert.equal(out.flattenedObjects,1);
+  const restored=await importFreeNotes(await unzip(out.bytes),'Pressure dash');
+  assert.equal(restored.pages[0].annotations.length,0);
+  const {pdf,index}=restored.pages[0].paper;
+  const paint=pdf.getPage(index).node.Contents().asArray().map(ref=>
+    new TextDecoder().decode(decodePDFRawStream(pdf.context.lookup(ref)).decode())).join(' ');
+  // Caps at x=26 and x=36 border the first gap. Pressure interpolates
+  // their radii to 1.6 and 2.6 from the adjacent source samples.
+  assert.match(paint,/27\.6 390 m/);
+  assert.match(paint,/38\.6 390 m/);
+  assert.doesNotMatch(paint,/\[10 10\] 4 d/);
+});
+
+test('FreeNotes native grid round trip retains dash phase, pressure and zero-length marks',async()=>{
+  const pressure={...stroke([[20,90],[40,90],[60,90]],[2,6,10],'#202020',1),
+    line:'dashed',dashPattern:[10,10],dashPhase:4};
+  const dots={...stroke([[20,120],[39,120]],[2,2],'#123456',1),line:'dotted',dashPattern:[0,9]};
+  const page={...sheet([612,803.25],null,[pressure,dots]),paperTemplate:'notability-legacy-grid'};
+  const out=await exportFreeNotes(documentModel('Dash QA',[page]));
+  const model=await importFreeNotes(await unzip(out.bytes),'Dash QA');
+  const ink=model.pages[0].annotations;
+  assert.equal(out.flattenedObjects,0);
+  const runs=ink.filter(item=>item.color===pressure.color);
+  assert.deepEqual(runs.map(({points})=>[points[0][0],points.at(-1)[0]]),[[20,26],[36,46],[56,60]]);
+  // The native grid width compensation doubles the source width plus a two-unit offset for broad strokes.
+  assert.ok(Math.abs(runs[1].widthFactors[0]*runs[1].width-4.6)<1e-6);
+  assert.deepEqual(ink.filter(item=>item.color===dots.color).map(({points})=>points[0][0]),[20,29,38]);
 });

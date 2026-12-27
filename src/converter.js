@@ -10,10 +10,11 @@ import {importGoodNotes, exportGoodNotes} from './goodnotes.js';
 import {importNotability, exportNotability} from './notability.js';
 import {importMarginNote, exportMarginNote} from './marginnote.js';
 import {importStarNote} from './starnote.js';
+import {exportStarNote} from './starnote-export.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {sourceKind, targets} from './formats.js';
 
-const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote]};
+const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote], starnote: [importStarNote, exportStarNote]};
 export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName} from './formats.js';
 
 export async function convert(file, target, options) {

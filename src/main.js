@@ -52,7 +52,7 @@ const aria = [...document.querySelectorAll('[data-en-label]')].map(node => ({nod
 function labelRow(row) {
   row.select.setAttribute('aria-label', en ? 'Output format for ' + row.file.name : row.file.name + ' 的目标格式');
   for (const option of row.select.options) {
-      option.text = option.value ? (en && option.value==='hinote' ? 'Huawei Notes (beta)' : en && option.value==='freenotes' ? 'FreeNotes' : en && option.value==='marginpkg' ? 'MarginNote (experimental)' : en && option.value==='note' ? 'Notability' : formats[option.value])
+      option.text = option.value ? (en && option.value==='hinote' ? 'Huawei Notes (beta)' : en && option.value==='freenotes' ? 'FreeNotes' : en && option.value==='marginpkg' ? 'MarginNote (experimental)' : en && option.value==='starnote' ? 'StarNote (experimental)' : en && option.value==='note' ? 'Notability' : formats[option.value])
       : row.kind ? (en ? 'Skip' : '无需转换') : (en ? 'Unavailable' : '无可用目标');
   }
   row.remove.textContent = en ? 'Remove' : '移除';

@@ -243,3 +243,65 @@ test('StarNote reduced solids keep the hidden-edge pitch across nested surfaces'
   assert.equal(segments.length,7);
   assert.deepEqual(segments[0],[[100,50],[92.5,50]]);
 });
+
+test('StarNote refuses to export when a page background resource is missing', async () => {
+  const pageInfoMap = {first:{width:2100,height:2970}, second:{width:2970,height:2100}};
+  const index = field(1, concat([
+    field(12, jsonBytes({pageInfoMap})),
+    field(20, jsonBytes({pageNameList:['first','second']})),
+  ]));
+  const archive = zipStore([
+    ['doc/note/pb/note_info',index],
+    ['doc/template/json/second.template_json',jsonBytes({properties:{
+      fillAttr:{color:-1}, imageAttr:{relativePath:'note/templateRes/missing.svg'},
+    }})],
+  ]);
+  for (const target of ['pdf','freenotes']) {
+    await assert.rejects(convert(new File([archive],'background.note'),target), error => {
+      assert.equal(error.report.visualPreservation,'failed');
+      assert.deepEqual(error.report.failureObjects,[{
+        page:2, type:'StarNote 纸张底图', reason:'纸张图案资源缺失',
+      }]);
+      return true;
+    });
+  }
+});
+
+test('Goodnotes → StarNote exports a distinct .note archive and reads back native ink', async () => {
+  const {stroke}=await import('../src/model.js');
+  const {outputName}=await import('../src/formats.js');
+  const ink=stroke([[12,24],[30,49],[101,60]],[1,3,2],'#123456',1);
+  const source=await exportGoodNotes(documentModel('ink',[sheet([320,460],null,[ink]),sheet([460,320])]));
+  const file=new File([source.bytes],'ink.goodnotes');
+  const result=await convert(file,'starnote');
+  assert.equal(outputName(file.name,'starnote',new Set()),'ink-StarNote.note');
+  assert.equal(await identifyNoteArchive(result.bytes),'starnote');
+  const model=await importStarNote(await unzip(result.bytes),'ink');
+  assert.deepEqual(model.pages.map(p=>p.size.map(Math.round)),[[320,460],[460,320]]);
+  assert.deepEqual(model.pages.map(p=>p.annotations.length),[1,0]);
+  const [actual]=model.pages[0].annotations;
+  assert.equal(actual.color,ink.color);
+  assert.deepEqual(actual.points.map(p=>p.map(Math.round)),ink.points);
+  assert.ok(Math.abs(actual.width-3)<1e-5);
+  assert.ok(Math.abs(actual.widthFactors[0]-1/3)<1e-4);
+  assert.equal(result.report.objectEncoding[0].targetObjects[0].targetObjectId,actual.sourceId);
+});
+
+test('StarNote export preserves solid paper color and reports pressure quantization', async () => {
+  const {stroke}=await import('../src/model.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const ink=stroke([[12,24],[30,49],[101,60]],[1,3,2],'#123456',1);
+  const page=sheet([320,460],null,[ink]);
+  page.paperBackgroundColor='#ffee88';
+  const out=await exportStarNote(documentModel('ink',[page]));
+  const read=(await importStarNote(await unzip(out.bytes),'ink')).pages[0];
+  const {pdf,index}=read.paper;
+  const contents=pdf.getPage(index).node.Contents();
+  const stream=pdf.context.lookup(contents.asArray()[0]);
+  const operators=new TextDecoder().decode(stream.getUnencodedContents());
+  assert.match(operators,/1 0\.9333333333333333 0\.5333333333333333 rg/);
+  assert.equal(out.widthChanges.length,1);
+  assert.equal(out.widthChanges[0].minimum,0);
+  assert.deepEqual(out.widthChanges[0].before,[1,3,2]);
+  assert.ok(out.widthChanges[0].after.every((width,i)=>Math.abs(width-read.annotations[0].width*read.annotations[0].widthFactors[i])<1e-8));
+});

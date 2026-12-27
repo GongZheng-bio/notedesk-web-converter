@@ -44,13 +44,16 @@
         <button class="target" type="button" data-format="marginpkg" aria-pressed="false">
           <img class="format-icon marginnote-icon" src="./src/icons/marginnote.png" width="56" height="56" alt=""><span data-en="MarginNote (experimental)">MarginNote（实验）</span>
         </button>
+        <button class="target" type="button" data-format="starnote" aria-pressed="false">
+          <img class="format-icon" src="./src/icons/starnote.png" width="56" height="56" alt=""><span data-en="StarNote (experimental)">StarNote（实验）</span>
+        </button>
       </div>
       <label class="dropzone" id="dropzone" for="file-input">
         <input id="file-input" type="file" multiple>
         <span class="add-icon" aria-hidden="true">+</span>
         <strong data-en="Choose files">选择笔记文件</strong>
         <span class="drop-hint" data-en="Select multiple files">支持多选<span class="drag-hint" data-en=" or drag them here">，也可拖到这里</span></span>
-        <small data-en="StarNote import (experimental) · .note files are identified by content. Layout and editing may differ.">StarNote 导入（实验）· 自动区分两种 .note 文件，排版和编辑功能可能有差异</small>
+        <small data-en="StarNote export is experimental and currently limited to plain pages and basic ink. .note formats are identified by content.">StarNote 实验导出目前仅支持白纸页面和基础笔迹。自动按内容区分两种 .note 文件。</small>
       </label>
       <section id="queue" hidden aria-label="转换队列" data-en-label="Conversion queue">
         <ul id="items" class="items"></ul>

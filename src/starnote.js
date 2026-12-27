@@ -62,13 +62,13 @@ async function vectorImage(bytes,background) {
   return new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer());
 }
 
-async function paper(page,files,root,id,warnings) {
+async function paper(page,files,root,id) {
   const template=files.get(root+'template/json/'+id+'.template_json');
   if (!template) return;
   const props=jsonValue(template).properties;
   const color=props.fillAttr?.color??-1, path=props.imageAttr?.relativePath;
   if (!path && color===-1) {
-    if (props.resourceAttr?.resName!=='template_empty') warnings.add('未识别的 StarNote 纸张模板');
+    if (props.resourceAttr?.resName!=='template_empty') throw Error('未识别的 StarNote 纸张模板');
     return;
   }
   const pdf=await PDFDocument.create(), p=pdf.addPage(page.size);
@@ -82,7 +82,7 @@ async function paper(page,files,root,id,warnings) {
   }
   const image=resource && await vectorImage(resource);
   if (image) p.drawImage(await pdf.embedPng(image),{width,height});
-  else if (path) warnings.add('部分纸张图案未能绘制');
+  else if (path) throw Error(resource ? '无法渲染纸张图案' : '纸张图案资源缺失');
   page.paper={pdf,index:0};
 }
 
@@ -255,7 +255,11 @@ export async function importStarNote(outer,name) {
   for (const id of ids) {
     const size=sizes[id];
     const page=sheet([size.width*scale,size.height*scale]);
-    await paper(page,files,root,id,warnings);
+    try {
+      await paper(page,files,root,id);
+    } catch (error) {
+      throw objectFailure(pages.size+1,'StarNote 纸张底图',error.message);
+    }
     pages.set(id,page);
   }
   const points=new Map();

@@ -7,7 +7,7 @@ import md5 from './vendor/md5.js';
 import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipStore} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
-import {recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
+import {dashRuns,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
 import {makePdf, readPdf, pageSize} from './pdf.js';
 
 function templateBytes() {
@@ -454,33 +454,12 @@ function editableFilledShape(item) {
 }
 
 function* splitDash(ink) {
-  const diameter = i => ink.width*(ink.widthFactors?.[i] ?? 1);
-  const pattern = ink.dashPattern ?? (ink.line === 'dotted' ? [0.01,ink.width*3] : [ink.width*4,ink.width*3]);
-  let on = true, remaining = pattern[0], points = [], diameters = [];
-  for (let i=1; i<ink.points.length; i++) {
-    const [x,y] = ink.points[i-1], [u,v] = ink.points[i];
-    const length = Math.hypot(u-x,v-y);
-    const append = distance => {
-      const t = distance/length;
-      points.push([x+(u-x)*t,y+(v-y)*t]);
-      diameters.push(diameter(i-1)+(diameter(i)-diameter(i-1))*t);
-    };
-    for (let at=0; at<length;) {
-      const step = Math.min(remaining,length-at);
-      if (on && !points.length) append(at);
-      at += step;
-      if (on) append(at);
-      remaining -= step;
-      if (remaining <= 1e-8) {
-        if (on && points.length && diameters.some(d => d > 0)) yield stroke(points,diameters,ink.color,ink.opacity,ink.blend);
-        if (on) { points = []; diameters = []; }
-        on = !on;
-        remaining = pattern[on ? 0 : 1];
-      }
-    }
+  for (const run of dashRuns(ink)) {
+    const diameters=run.map(([, ,factor])=>ink.width*factor);
+    if (!diameters.some(diameter=>diameter>0)) continue;
+    yield {...ink,...stroke(run.map(([x,y])=>[x,y]),diameters,ink.color,ink.opacity,ink.blend),
+      closed:false,dashPattern:undefined,dashPhase:undefined};
   }
-  if (points.length && diameters.some(d => d > 0)) yield stroke(points,diameters,ink.color,ink.opacity,ink.blend);
-  if (ink.points.length === 1) yield ink;
 }
 
 export function nativePaths(item) {
@@ -722,6 +701,39 @@ export async function importFreeNotes(files, name) {
   return model;
 }
 
+function paintBounds(item) {
+  let left=Infinity, top=Infinity, right=-Infinity, bottom=-Infinity;
+  const include=([x,y])=>{
+    left=Math.min(left,x); top=Math.min(top,y);
+    right=Math.max(right,x); bottom=Math.max(bottom,y);
+  };
+  if (item.kind==='text' || item.kind==='image') {
+    const box=item.glyphBounds??item.rect;
+    if (!box) return null;
+    const [x,y,u,v]=box;
+    const angle=(item.rotation??0)*Math.PI/180;
+    const cx=(x+u)/2, cy=(y+v)/2;
+    for(const [px,py] of [[x,y],[x,v],[u,y],[u,v]]) {
+      include([cx+(px-cx)*Math.cos(angle)-(py-cy)*Math.sin(angle),
+        cy+(px-cx)*Math.sin(angle)+(py-cy)*Math.cos(angle)]);
+    }
+  } else {
+    for(const point of item.points??[]) include(point);
+    for(const command of item.path??[]) for(const point of command.points) include(point);
+    if(item.tapeRect) {
+      const [x,y,u,v]=item.tapeRect;
+      include([x,y]); include([u,v]);
+    }
+  }
+  const pad=item.width??0;
+  const bounds=[left-pad,top-pad,right+pad,bottom+pad];
+  return bounds.every(Number.isFinite)?bounds:null;
+}
+
+function mayOverlap(a,b) {
+  return !a || !b || (a[0]<=b[2] && a[2]>=b[0] && a[1]<=b[3] && a[3]>=b[1]);
+}
+
 export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=false} = {}) {
   // Use native template pages for the known legacy grid, with an independent
   // vector paper asset. Keep the PDF-backed route for general input documents.
@@ -735,7 +747,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   const imageAssets = new Map();
   const templateName = 'Notability 方格纸';
   const gridTemplate = customGrid ? join([f(2,2),f(5,join([f(2,1),f(4,ref),f(5,asset),f(7,templateName),f(8,0xffffffff)]))]) : empty;
-  let offset=0, nativeStrokes=0, nativeText=0, nativeImages=0, stackingChanged=false;
+  let offset=0, nativeStrokes=0, nativeText=0, nativeImages=0, flattenedForOrder=0;
   let splitStrokes=0, outlineShapes=0, imageShapes=0, flattenedShapes=0, mappedBrushes=0;
   let nativeShapes=0, nativeTapes=0, adjustedStrokes = 0, calibratedMarginStrokes = 0, flattenedObjects = 0;
   const widthChanges=[], brushChanges=[], objectEncoding=[];
@@ -816,21 +828,41 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     }
     const underlay = customGrid ? isUnderlay : item => item.behindContent === true;
     const annotations = [...page.annotations.filter(underlay), ...page.annotations.filter(item => !underlay(item))];
-    for (const item of annotations) {
-      sourceItem=item;
+    const planned = annotations.map(item => {
       const dimensions = item.kind === 'image' ? imageSize(item.bytes) : null;
+      const forcePdf = vectorShapes && !customGrid && item.kind === 'shape';
+      const partial = !forcePdf && item.kind === 'shape' ? nativePaths(item) : null;
+      const canLift = !forcePdf && (partial?.length || dimensions ||
+        (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && item.line === 'solid'));
+      return {item,dimensions,partial,canLift};
+    });
+    // Keep editable objects unless moving them above a later PDF object
+    // could change what is visible. Include dependencies transitively.
+    const pdfBounds=[];
+    let comparisons=0;
+    if (!customGrid) for(let index=planned.length-1;index>=0;index--) {
+      const entry=planned[index];
+      const bounds=paintBounds(entry.item);
+      entry.pdf=!entry.canLift || pdfBounds.some(later=>++comparisons>100000 || mayOverlap(bounds,later));
+      if(entry.pdf) pdfBounds.push(bounds);
+    }
+    for (const {item,dimensions,partial,canLift,pdf} of planned) {
+      sourceItem=item;
       const order = entries.length;
       trace={page:i+1,modelObject:objectIndex.get(item),sourceObjectId:item.sourceId,
         modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested'};
       objectEncoding.push(trace);
-      if (vectorShapes && !customGrid && item.kind === 'shape') {
+      if (pdf) {
         background[physical-1].annotations.push(item);
-        flattenedShapes++;
         flattenedObjects++;
+        if (item.kind === 'shape') flattenedShapes++;
+        if (canLift) {
+          trace.reason='保留与后续 PDF 对象的遮挡顺序';
+          flattenedForOrder++;
+        }
         continue;
       }
-      const partial = item.kind === 'shape' ? nativePaths(item) : null;
-      if (partial) {
+      if (partial?.length) {
         partial.forEach(addStroke);
         outlineShapes++;
         continue;
@@ -883,11 +915,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         imageShapes++;
         boxCount++;
       } else {
-        if (customGrid) throw Error('自由笔记原生纸张模式遇到尚未映射的对象：' + item.kind);
-        stackingChanged ||= entries.length > 0;
-        background[physical-1].annotations.push(item);
-        flattenedObjects++;
-        if (item.kind === 'shape') flattenedShapes++;
+        throw Error('自由笔记原生纸张模式遇到尚未映射的对象：' + item.kind);
       }
     }
     if (entries.length) {
@@ -931,7 +959,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (adjustedStrokes) warnings.push(adjustedStrokes + ' 个笔迹对象按自由笔记 4.1 的显示效果校准了笔宽');
   if (mappedBrushes) warnings.push(mappedBrushes + ' 条铅笔或细线使用自由笔记的对应笔刷，笔宽和深浅可能有差异');
   if (nativeText) warnings.push('原字体需在目标设备可用，否则自由笔记可能替换字体');
-  if (stackingChanged) warnings.push('原生对象与底图内容重叠时，遮挡顺序可能改变');
+  if (flattenedForOrder) warnings.push(flattenedForOrder + ' 个前序对象与后续对象一并写入 PDF，以保留遮挡顺序');
   if (splitStrokes) warnings.push(splitStrokes + ' 条虚线或点线已拆成笔迹段');
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');

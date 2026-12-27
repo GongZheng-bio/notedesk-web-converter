@@ -65,3 +65,63 @@ export function displayPaths(ink) {
   const width = ink.displayWidth ?? (ink.sourceHighlighter === 'freenotes' ? ink.width*1.5 : ink.width);
   return [width===ink.width ? ink : {...ink,width,sourceHighlighter:undefined}];
 }
+
+export function dashStyle(item) {
+  const pattern = item.dashPattern;
+  const valid = Array.isArray(pattern) && pattern.length > 0 && pattern.length <= 256 &&
+    pattern.every(n=>Number.isFinite(n) && n>=0) && pattern.some(n=>n>0);
+  return {
+    pattern:valid ? pattern : item.line==='dotted' ? [0.01,item.width*3] : [item.width*4,item.width*3],
+    phase:Number.isFinite(item.dashPhase) && item.dashPhase>=0 ? item.dashPhase : 0,
+  };
+}
+
+// Split in page coordinates and interpolate pressure at each dash boundary.
+export function dashRuns(ink) {
+  const {pattern,phase}=dashStyle(ink);
+  const first=ink.points[0];
+  if (!first) return [];
+  if (ink.points.every(([x,y])=>x===first[0] && y===first[1])) {
+    const factor=ink.points.reduce((max,_,i)=>Math.max(max,ink.widthFactors?.[i]??1),0);
+    return [[ [...first,factor] ]];
+  }
+  const intervals=pattern.length%2 ? [...pattern,...pattern] : pattern;
+  let index=0, offset=phase%intervals.reduce((sum,n)=>sum+n,0);
+  while (index<intervals.length-1 && offset>0 && offset>=intervals[index]) {
+    offset-=intervals[index++];
+  }
+  let remaining=Math.max(0,intervals[index]-offset);
+  let run=[], runs=[], samples=0;
+  const flush=()=>{if(run.length) runs.push(run); run=[];};
+  const append=(a,b,t,w,v)=>{
+    if (++samples>250000) throw Error('虚线分段过多');
+    run.push([a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,w+(v-w)*t]);
+  };
+  for(let i=1;i<ink.points.length;i++) {
+    const a=ink.points[i-1], b=ink.points[i];
+    const length=Math.hypot(b[0]-a[0],b[1]-a[1]);
+    const w=ink.widthFactors?.[i-1]??1, v=ink.widthFactors?.[i]??1;
+    if(!length) continue;
+    for(let at=0;at<=length;) {
+      const on=index%2===0;
+      if(remaining===0) {
+        if(on && !run.length && intervals[index]===0) append(a,b,at/length,w,v);
+        if(on) flush();
+        index=(index+1)%intervals.length;
+        remaining=intervals[index];
+        continue;
+      }
+      if(at===length) break;
+      if(on && !run.length) append(a,b,at/length,w,v);
+      const distance=Math.min(remaining,length-at);
+      const next=at+distance;
+      if(next===at) throw Error('虚线间距低于坐标精度');
+      if(on) append(a,b,next/length,w,v);
+      at=next;
+      remaining-=distance;
+      if(at===length && i<ink.points.length-1) break;
+    }
+  }
+  flush();
+  return runs;
+}
