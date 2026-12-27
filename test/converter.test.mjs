@@ -9,7 +9,7 @@ import {documentModel,sheet,stroke} from '../src/model.js';
 import {exportFreeNotes,importFreeNotes} from '../src/freenotes.js';
 import {exportGoodNotes,importGoodNotes} from '../src/goodnotes.js';
 import {exportNotability,importNotability} from '../src/notability.js';
-import {PlistReal, readPlist} from '../src/plist.js';
+import {PlistReal, readPlist, UID} from '../src/plist.js';
 import {Wire} from '../src/wire.js';
 import {inflateSync} from 'node:zlib';
 import {importMarginNote} from '../src/marginnote.js'; const readers={marginpkg:importMarginNote,hinote:importHiNote,freenotes:importFreeNotes,goodnotes:importGoodNotes,note:importNotability};
@@ -314,4 +314,244 @@ test('Goodnotes accepts optional schema and a single nested notebook', async () 
     incomplete.delete(path);
     await assert.rejects(importGoodNotes(incomplete,'测试'),/页面索引/);
   }
+});
+
+test('StarNote recordings and interactive tape can be selected independently',async()=>{
+  const tape={...stroke([[30,30],[30,40],[30,60]],[8,8,8],'#90dedd',1),tapePattern:'TAPE_FILL_STYLE_BIAS'};
+  const rect={...tape,tapeRect:[20,70,60,80],points:[[20,75],[60,75]],width:10};
+  const doc=documentModel('Tape',[sheet([200,300],null,[tape,rect])]);
+  doc.sourceFormat='starnote';
+  const bytes=Uint8Array.of(255,243,72,196);
+  doc.recordings=[{bytes,name:'clip.mp3',title:'A & B',recordedAt:1700000000000,duration:4.5}];
+  for(const nativeTape of [false,true]) for(const includeRecordings of [false,true]) {
+    const out=await exportNotability(doc,{nativeTape,includeRecordings});
+    const files=await unzip(out.bytes), model=await importNotability(files,'Tape');
+    assert.equal(model.recordings.length,+includeRecordings);
+    if(includeRecordings) {
+      assert.deepEqual(model.recordings[0].bytes,bytes);
+      assert.match(new TextDecoder().decode(files.get('Tape/Recordings/library.plist')),/A &amp; B/);
+    }
+    const items=model.pages[0].annotations;
+    assert.equal(items.filter(i=>i.reviewPattern===1).length,nativeTape?2:0);
+    if(nativeTape) {
+      assert.equal(items.length,2);
+      const xs=items[0].points.map(p=>p[0]);
+      assert.ok(Math.max(...xs)-Math.min(...xs)>5);
+    }
+  }
+});
+
+test('StarNote Goodnotes tape preserves separate controls without tagging adjacent pen strokes',async()=>{
+  const pen=stroke([[20,20],[50,25],[55,30]],[2,2,2],'#123456',1);
+  const tape={...stroke([[30,30],[40,40],[30,60]],[8,8,8],'#90dedd',1),tapePattern:'TAPE_FILL_STYLE_BIAS'};
+  const rect={...tape,tapeRect:[20,70,60,76],points:[[20,73],[60,73]],width:6};
+  const doc=documentModel('Tape',[sheet([200,300],null,[pen,tape,rect])]);
+  doc.sourceFormat='starnote';
+  for(const nativeTape of [false,true]){
+    const out=await exportGoodNotes(doc,{nativeTape});
+    const items=(await importGoodNotes(await unzip(out.bytes),'Tape')).pages[0].annotations;
+    assert.equal(items.filter(i=>i.brush==='tape').length,nativeTape?2:0);
+    assert.equal(items[0].color,pen.color);
+    assert.notEqual(items[0].brush,'tape');
+    if(nativeTape){
+      assert.equal(items.length,3);
+      assert.ok(items.slice(1).every(i=>i.color===tape.color));
+    }else assert.ok(items.length>3);
+  }
+});
+
+test('FreeNotes keeps thin StarNote ink visible and avoids unrelated tape stickers',async()=>{
+  const fine=stroke([[10,20],[40,20]],[.1,.1],'#000000',1);
+  const tape={...stroke([[30,30],[40,40],[30,60]],[8,8,8],'#90dedd',1),tapePattern:'TAPE_FILL_STYLE_BIAS'};
+  const rect={...tape,tapeRect:[20,70,60,76],points:[[20,73],[60,73]],width:6};
+  const doc=documentModel('Tape',[sheet([791,1100],null,[fine,tape,rect])]);
+  doc.sourceFormat='starnote';
+  for(const nativeTape of [false,true]){
+    const out=await exportFreeNotes(doc,{nativeTape});
+    const items=(await importFreeNotes(await unzip(out.bytes),'Tape')).pages[0].annotations;
+    assert.equal(items.filter(i=>i.brush==='tape').length,nativeTape?2:0);
+    assert.ok(items[0].width>=2.25);
+    if(nativeTape){
+      assert.equal(items.length,3);
+      assert.ok(items.slice(1).every(i=>i.color===tape.color && !i.texture));
+    }else assert.ok(items.length>3);
+  }
+});
+
+test('StarNote Notability native shapes use combined order and keep review tape on its curve index',async()=>{
+  const path=(starGeometry,points)=>({...stroke(points,points.map(()=>2),'#1089ac',1),starGeometry});
+  const line=path('line',[[30,20],[100,25]]);
+  const tape={...path(undefined,[[60,90],[70,90],[110,90]]),tapePattern:'TAPE_FILL_STYLE_BIAS'};
+  const rect=path('rectangle',[[50,50],[90,50],[90,70],[50,70],[50,50]]);
+  const ellipse=path('oval',Array.from({length:73},(_,i)=>[150+25*Math.cos(i*Math.PI/36),120+10*Math.sin(i*Math.PI/36)]));
+  const curve=path('curve',Array.from({length:65},(_,i)=>[100+i,200+80*i/64*(1-i/64)]));
+  const grid={...line,sourceType:406657105,starGeometry:undefined};
+  const plain={...line,starGeometry:undefined};
+  const doc=documentModel('Order',[sheet([305,400],null,[plain,line,tape,rect,ellipse]),sheet([610,800],null,[curve,plain,grid])]);
+  doc.sourceFormat='starnote';
+  const out=await exportNotability(doc,{nativeTape:true});
+  assert.deepEqual([out.nativeStrokes,out.nativeShapes,out.nativeCurves],[3,5,3]);
+  const files=await unzip(out.bytes);
+  const table=readPlist(files.get('Order/Session.plist')).$objects;
+  const hash=table.find(x=>x?.shapes instanceof UID);
+  const shapes=readPlist(table[hash.shapes.index]);
+  assert.deepEqual(shapes.indices,[1,3,4,5,7]);
+  assert.deepEqual(shapes.kinds,['line','rectangle','ellipse','line','line']);
+  assert.equal(shapes.shapes[3].controlPoint1[1],1040);
+  assert.equal(shapes.shapes[3].rect[1][1],22);
+  assert.ok(shapes.shapes.every(s=>s.uuid.length===16));
+  assert.equal(new Set(shapes.shapes.map(s=>s.uuid.join())).size,5);
+  const {pages}=await importNotability(files,'Order');
+  assert.deepEqual(pages[0].annotations.map(i=>i.shapeType??i.reviewPattern??i.kind),['stroke','line',1,'rectangle','ellipse']);
+  assert.deepEqual(pages[1].annotations.map(i=>i.shapeType??i.kind),['line','stroke','line']);
+  assert.equal(pages[0].annotations[3].color,'#1089ac');
+  assert.equal(pages[0].annotations[3].width,2);
+  assert.equal(pages[0].annotations[3].closed,true);
+  assert.equal(pages[0].annotations[4].points[0][0],175);
+  assert.ok(Math.abs(Math.max(...pages[1].annotations[0].points.map(p=>p[1]))-220)<.05);
+});
+
+test('FreeNotes writes StarNote snap handles alongside samples and leaves unrelated strokes alone',async()=>{
+  const path=(starGeometry,points)=>({...stroke(points,points.map(()=>1),'#234567',1),starGeometry});
+  const line=path('line',[[10,10],[90,20]]);
+  const curve=path('curve',Array.from({length:65},(_,i)=>[100+i,200+80*i/64*(1-i/64)]));
+  const ellipse=path('oval',Array.from({length:73},(_,i)=>[150-10*Math.sin(i*Math.PI/36),120+25*Math.cos(i*Math.PI/36)]));
+  const triangle=path('triangle',[[10,20],[70,20],[40,80],[10,20]]);
+  const rect=path('rectangle',[[110,20],[180,20],[180,70],[110,70],[110,20]]);
+  const circle=path('circle',Array.from({length:73},(_,i)=>[140+8*Math.cos(i*Math.PI/36),170+8*Math.sin(i*Math.PI/36)]));
+  const grid={...line,sourceType:406657105,starGeometry:undefined};
+  const plain={...line,starGeometry:undefined};
+  const doc=documentModel('Snap',[sheet([791,1100],null,[line,curve,ellipse,triangle,rect,circle,grid,plain])]);
+  doc.sourceFormat='starnote';
+  const out=await exportFreeNotes(doc);
+  assert.deepEqual([out.nativeShapes,out.nativeStrokes],[7,1]);
+  const files=await unzip(out.bytes);
+  const paths=[...files].filter(([k])=>k.includes('/FNPages/')&&k.endsWith('.dat'))
+    .flatMap(([,b])=>new Wire(b).all(3).map(a=>new Wire(a).sub(2).sub(1).sub(4)));
+  assert.equal(paths.length,8);
+  assert.ok(paths.every(p=>p.all(2).length>=2));
+  assert.deepEqual(paths.map(p=>p.sub(4).num(1)),[1001,1002,2002,2004,2001,2003,1001,0]);
+  const values=i=>{
+    const bytes=paths[i].sub(4).data(2),d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+    return Array.from({length:bytes.length/8},(_,j)=>d.getFloat64(8*j,true));
+  };
+  assert.deepEqual(values(1),[100,200,164,200,132,240]);
+  assert.deepEqual(values(2),[150,120,50,20,90]);
+  assert.deepEqual(values(3).slice(-2),[40,40]);
+  assert.deepEqual(values(4).slice(-2),[145,45]);
+  assert.deepEqual(values(5),[140,170,8]);
+  const items=(await importFreeNotes(files,'Snap')).pages[0].annotations;
+  assert.equal(items.length,8);
+  assert.ok(items[1].points.every((p,i)=>Math.hypot(p[0]-curve.points[i][0],p[1]-curve.points[i][1])<.001));
+  assert.ok(Math.abs(items[2].points[0][1]-145)<.001);
+});
+
+test('Goodnotes uses native StarNote outlines by default and supports legacy export',async()=>{
+  const path=(starGeometry,points)=>({...stroke(points,points.map(()=>1.5),'#218172',1),starGeometry});
+  const triangle=path('triangle',[[20,30],[100,40],[70,80],[20,30]]);
+  const oval=path('oval',Array.from({length:73},(_,i)=>[120+40*Math.cos(i*Math.PI/36),140+15*Math.sin(i*Math.PI/36)]));
+  const line=path('line',[[12,40],[70,100]]);
+  const doc=documentModel('Outline',[sheet([300,400],null,[triangle,line,oval])]);
+  doc.sourceFormat='starnote';
+  for(const opts of [{nativeGeometry:false},{}]) {
+    const geometry=opts.nativeGeometry!==false;
+    const out=await exportGoodNotes(doc,opts),files=await unzip(out.bytes);
+    const items=(await importGoodNotes(files,doc.name)).pages[0].annotations;
+    assert.equal(new Wire(files.get('schema.pb')).num(1),geometry?35:25);
+    assert.equal(out.nativeShapes,geometry?2:0);
+    assert.equal(out.nativeStrokes,geometry?1:3);
+    assert.equal(items.length,3);
+    if(geometry){
+      assert.deepEqual(items.map(i=>i.shapeType??i.kind),['polygon','stroke','ellipse']);
+      assert.equal(items[0].fillOpacity,0);
+      assert.equal(items[0].color,triangle.color);
+      assert.equal(items[0].width,triangle.width);
+      assert.deepEqual(items[2].rect,[80,125,160,155]);
+      assert.ok(items[0].points.every(([x,y],i)=>Math.hypot(x-triangle.points[i][0],y-triangle.points[i][1])<.001));
+    }
+  }
+});
+
+test('Goodnotes RTF switches encodings by font and preserves Unicode fallback',async()=>{
+  const {readRtf}=await import('../src/objects.js');
+  const parse=s=>readRtf(new TextEncoder().encode(s)).text;
+  assert.equal(parse(String.raw`{\rtf1\ansi\ansicpg1252{\fonttbl\f0\fnil\fcharset134 PingFangSC;\f1\fnil\fcharset0 Arial;\f2\fnil\fcharset136 PingFangHK;}\f0 \'be\'e4\'d3\'eb\'be\'e4{\f1 \'e9}{\f2 \'a4\'a4}\uc2\u20013\'d6\'d0\'be\'e4}`),'句与句é中中句');
+  assert.equal(parse(String.raw`{\rtf1\ansi\ansicpg936 \'c0\'fd:24=3\'a1\'c18}`),'例:24=3×8');
+});
+
+test('Notability lifts thin Goodnotes samples without widening broad strokes or changing other sources',async()=>{
+  for(const sourceFormat of ['goodnotes','note']){
+    const line=ds=>stroke(ds.map((_,i)=>[10+i*10,20]),ds,'#012345',1);
+    const doc=documentModel('笔宽',[sheet([610,900],null,[line([0,.2,.6]),line([.8,2])])]);
+    doc.sourceFormat=sourceFormat;
+    const out=await exportNotability(doc);
+    assert.equal(out.nativeStrokes,2);
+    const model=await importNotability(await unzip(out.bytes),'笔宽');
+    const widths=model.pages[0].annotations.flatMap(a=>a.widthFactors.map(f=>+(a.width*f).toFixed(3)));
+    assert.deepEqual(widths,sourceFormat==='goodnotes'?[0,.5,.7,.8,2]:[0,.2,.6,.8,2]);
+  }
+});
+
+test('Goodnotes full-page paragraphs follow sequence positions independently of ink count',async()=>{
+  const {field,packet}=await import('../src/wire.js');
+  const {concat}=await import('../src/archive.js');
+  const lines=Array.from({length:30},()=>stroke([[10,10],[20,15]],[1,1],'#000000',1));
+  const files=await unzip((await exportGoodNotes(documentModel('段落',[sheet([610,800],null,lines)]))).bytes);
+  const path=[...files.keys()].find(k=>k.startsWith('notes/'));
+  const paragraph=(i,t)=>concat([packet(field(1,'text'+i)),packet(field(12,concat([
+    field(3,String.raw`{\rtf1\ansi\sl-800\fs36 ${t}}`),field(13,field(1,field(3,i)))
+  ])))]);
+  files.set(path,concat([files.get(path),paragraph(2,'last'),paragraph(0,'first'),paragraph(1,'')]));
+  const {pages}=await importGoodNotes(files,'段落');
+  const text=pages[0].annotations.filter(a=>a.kind==='text');
+  assert.deepEqual(text.map(a=>a.text),['first','last']);
+  assert.equal(text[1].rect[1]-text[0].rect[1],80);
+  assert.ok(text[1].rect[3]<800);
+});
+
+test('Goodnotes pressure pencil uses the dedicated native sample stream',async()=>{
+  const ink={...stroke([[5,8],[15,14],[31,12]],[1,0.6,0.1],'#000000',1),brush:'pencil'};
+  const out=await exportGoodNotes(documentModel('pencil',[sheet([100,100],null,[ink])]));
+  const files=await unzip(out.bytes);
+  const format=Buffer.from('vuA(v)A(S(uuuuu))A(S(uuuuuuuuuuu))A(S(uu))A(v)A(S(uu))A(S(uuuu))A(u)\0');
+  const data=[...files].filter(([name])=>name.startsWith('notes/')).map(([,bytes])=>Buffer.from(bytes)).find(b=>b.includes(format));
+  assert.ok(data);
+  const start=data.indexOf(format)+format.length;
+  assert.equal(data.readUInt16LE(start),1);
+  assert.equal(data.readUInt32LE(start+6),3);
+  assert.ok(Math.abs(data.readFloatLE(start+6+10+24+4+40)-0.6)<1e-5);
+  const [pencil]=(await importGoodNotes(files,'pencil')).pages[0].annotations;
+  assert.equal(pencil.brush,'pencil');
+  assert.deepEqual(pencil.points,ink.points);
+});
+
+test('FreeNotes keeps angular StarNote outlines and projected edges in individual editable paths',async()=>{
+  const make=points=>({...stroke(points,points.map(()=>1),'#884400',1),sourceType:40});
+  const trapezoid={...make([[10,10],[40,10],[50,30],[10,30],[10,10]]),starGeometry:'trapezoid'};
+  const edge=make([[30,50],[40,60],[20,60]]);
+  const doc=documentModel('Corners',[sheet([791,1100],null,[trapezoid,edge])]);
+  doc.sourceFormat='starnote';
+  const out=await exportFreeNotes(doc);
+  const restored=(await importFreeNotes(await unzip(out.bytes),'Corners')).pages[0].annotations;
+  assert.equal(restored.length,2);
+  for(const [i,item] of [trapezoid,edge].entries()) {
+    const p=restored[i].points;
+    assert.equal(p.length,item.points.length*3-4);
+    for(const [x,y] of item.points.slice(1,-1)) {
+      const k=p.findIndex(([u,v])=>Math.hypot(x-u,y-v)<.001);
+      for(const j of [k-1,k+1]) assert.ok(Math.abs(Math.hypot(p[j][0]-x,p[j][1]-y)-.15)<.001);
+    }
+  }
+});
+
+test('FreeNotes native tape compensates for displayed width without changing the centreline',async()=>{
+  const tape={...stroke([[50,60],[70,60],[90,60]],[3,10,21],'#90dedd',1),tapePattern:'TAPE_FILL_STYLE_BIAS'};
+  const doc=documentModel('Tape widths',[sheet([791,1100],null,[tape])]);
+  doc.sourceFormat='starnote';
+  const out=await exportFreeNotes(doc,{nativeTape:true});
+  const [ink]=(await importFreeNotes(await unzip(out.bytes),'Tape widths')).pages[0].annotations;
+  assert.equal(ink.brush,'tape');
+  assert.deepEqual(ink.points,tape.points);
+  assert.deepEqual(ink.widthFactors.map(v=>Math.round(v*ink.width*10)/10),[3,7,12.5]);
+  assert.equal(tape.width,21);
 });

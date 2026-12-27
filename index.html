@@ -70,9 +70,13 @@
           <input type="checkbox" id="note-text">
           <span data-en="Use native Notability text boxes (experimental)">写入 Notability 原生文本框（实验）<small data-en="Text may wrap, get cut off or have a white background. Leave this off to preserve the layout by rendering all text into the background. Text with a background color or across page boundaries always stays in the background.">实测可能出现白底、换行和文字截断。优先还原版面时请保持关闭。带底色或跨越页边界的文字仍绘入底图。关闭时全部文字绘入底图。</small></span>
         </label>
+        <label id="tape-option" class="photo-option" hidden>
+          <input type="checkbox" id="native-tape">
+          <span data-en="Use native tape in Goodnotes, FreeNotes or Notability">将 StarNote 胶带转为 Goodnotes、自由笔记或 Notability 原生胶带<small data-en="Uses the destination app’s texture and edges. Leave off to keep patterned ink.">可以点击揭开，图案使用目标应用的样式，边缘可能有差异。关闭时用笔迹模拟原图案，无法揭开。</small></span>
+        </label>
         <label id="audio-option" class="photo-option" hidden>
           <input type="checkbox" id="note-audio">
-          <span data-en="Include FreeNotes or Huawei recordings in Notability">将自由笔记或华为笔记录音带入 Notability<small data-en="Includes original M4A files with duration and date, without handwriting sync or transcripts. Sharing the note also shares the recordings.">保留有时长和录制日期的 M4A 原文件。未迁移笔迹同步和转写。分享笔记时也会包含录音。</small></span>
+          <span data-en="Include FreeNotes, StarNote or Huawei recordings in Notability">将自由笔记、StarNote 或华为笔记录音带入 Notability<small data-en="Includes original M4A or StarNote MP3 files with duration and date, without handwriting sync or transcripts. Sharing the note also shares the recordings.">保留有时长和录制日期的 M4A 或 StarNote MP3 原文件。未迁移笔迹同步和转写。分享笔记时也会包含录音。</small></span>
         </label>
         <label id="vector-option" class="photo-option" hidden>
           <input type="checkbox" id="vector-shapes">

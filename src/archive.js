@@ -5,9 +5,22 @@ const table = Uint32Array.from({length:256}, (_, n) => {
   for (let i=0; i<8; i++) n = (n >>> 1) ^ (n & 1 ? 0xedb88320 : 0);
   return n;
 });
+// Slicing-by-eight for large ZIP members. The byte loop also handles
+// incremental checksums and the final unaligned tail.
+const slices=[table];
+for(let i=1;i<8;i++) slices.push(slices[i-1].map(v=>(v>>>8)^table[v&255]));
 export const crc32 = (data, previous = 0) => {
   let n = previous ^ 0xffffffff;
-  for (let i=0;i<data.length;i++) n = (n >>> 8) ^ table[(n ^ data[i]) & 255];
+  let i=0;
+  if(data.length>=1024 && data instanceof Uint8Array) {
+    const d=view(data), [t0,t1,t2,t3,t4,t5,t6,t7]=slices;
+    for(;i<=data.length-8;i+=8) {
+      const a=n^d.getUint32(i,true),b=d.getUint32(i+4,true);
+      n=t7[a&255]^t6[(a>>>8)&255]^t5[(a>>>16)&255]^t4[a>>>24]^
+        t3[b&255]^t2[(b>>>8)&255]^t1[(b>>>16)&255]^t0[b>>>24];
+    }
+  }
+  for (;i<data.length;i++) n = (n >>> 8) ^ table[(n ^ data[i]) & 255];
   return (n ^ 0xffffffff) >>> 0;
 };
 const view = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -87,6 +100,8 @@ export async function zipCompact(entries) {
   const compressed=new Map();
   for(const [name,bytes] of entries) {
     if(bytes.length<256) continue;
+    // Deflating large JPEG attachments saves little and copies the photo twice.
+    if(bytes.length>=4*1024*1024 && bytes[0]===255 && bytes[1]===216 && bytes[2]===255) continue;
     let codec;
     try { codec=new CompressionStream('deflate-raw'); } catch { return zipStore(entries); }
     const stream=new Blob([bytes]).stream().pipeThrough(codec);

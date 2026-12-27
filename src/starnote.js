@@ -1,4 +1,5 @@
-import {backplate,ruledPaper} from './starnote-art.js';
+import {nibFactors,flatMarker} from './starnote-ink.js';
+import {backplate,ruledPaper,sealCover} from './starnote-art.js';
 import {unzip,jsonValue} from './archive.js';
 import {Wire} from './wire.js';
 import {documentModel,sheet,stroke,hexColor} from './model.js';
@@ -74,7 +75,8 @@ async function paper(page,files,root,id,warnings) {
   const [width,height]=page.size;
   p.drawRectangle({width,height,color:rgb(...[16,8,0].map(n=>((color>>>n)&255)/255))});
   const resource=files.get(root+path);
-  if (resource && path.endsWith('/template_cornell_wide_spacing.svg') && ruledPaper(p,resource)) {
+  if (resource && ((path.endsWith("/template_cornell_wide_spacing.svg") && ruledPaper(p,resource)) ||
+      (path.endsWith("/cover_simple_seal.svg") && sealCover(p,resource)))) {
     page.paper={pdf,index:0};
     return;
   }
@@ -84,14 +86,56 @@ async function paper(page,files,root,id,warnings) {
   page.paper={pdf,index:0};
 }
 
-function table(info,[x,y,u,v],emit) {
+async function table(info,[x,y,u,v],emit,target) {
   const {rowCount:m,colCount:n,tableAttr:attr}=info;
-  if (![m,n].every(k=>Number.isInteger(k)&&k>0&&k<=500)) throw Error('StarNote 表格大小无效');
-  const dx=(u-x)/n, dy=(v-y)/m;
-  if (attr.rowTitleEnable) emit([[x,y+dy/2],[u,y+dy/2]],{color:0xffd2d2d2,width:dy});
-  if (attr.colTitleEnable) emit([[x+dx/2,y],[x+dx/2,v]],{color:0xffd2d2d2,width:dx});
-  for (let i=0;i<=m;i++) emit([[x,y+i*dy],[u,y+i*dy]]);
-  for (let i=0;i<=n;i++) emit([[x+i*dx,y],[x+i*dx,v]]);
+  if (![m,n].every(k=>Number.isInteger(k)&&k>0&&k<=500) || !(x<u&&y<v)) throw Error('StarNote 表格大小无效');
+  function boundaries(start,end,count,sizes) {
+    const valid=Array.isArray(sizes) && sizes.length===count && sizes.every(v=>Number.isFinite(v)&&v>0);
+    const total=valid?sizes.reduce((a,b)=>a+b,0):count;
+    if(!Number.isFinite(total)) throw Error('StarNote 表格尺寸无效');
+    let sum=0;
+    return [start,...Array.from({length:count},(_,i)=>{
+      sum+=valid?sizes[i]:1;
+      return i===count-1?end:start+(end-start)*(sum/total);
+    })];
+  }
+  const xs=boundaries(x,u,n,info.colWidths),ys=boundaries(y,v,m,info.rowHeights);
+  const colors=new Map();
+  async function fill(rect,color) {
+    if(target.length>=100000 || colors.size>=4096 && !colors.has(color)) throw Error('StarNote 表格填充过多');
+    if(!colors.has(color)) colors.set(color,await backplate(color));
+    target.push({kind:'image',bytes:colors.get(color),rect:rect.map(q=>q*scale)});
+  }
+  if(attr.fillColorEnable && attr.fillColor>>>24) await fill([x,y,u,v],attr.fillColor);
+  if(attr.rowTitleEnable) await fill([x,y,u,ys[1]],0xffd2d2d2);
+  if(attr.colTitleEnable && (!attr.rowTitleEnable || m>1)) await fill([x,ys[attr.rowTitleEnable?1:0],xs[1],v],0xffd2d2d2);
+  // Adjacent slots with the same owner have no internal border.
+  const owner=new Uint32Array(m*n);
+  for(const row of info.cells??[]) for(const cell of row??[]) {
+    if(!cell) continue;
+    const {startRow:r,startCol:c,rowSpan:h=1,colSpan:w=1}=cell;
+    if(![r,c,h,w].every(Number.isInteger)||r<0||c<0||h<1||w<1||r+h>m||c+w>n) continue;
+    const id=r*n+c+1;
+    if(owner[id-1]) continue;
+    for(let k=r;k<r+h;k++) owner.fill(id,k*n+c,k*n+c+w);
+    if(cell.fillColorEnable && cell.fillColor>>>24) await fill([xs[c],ys[r],xs[c+w],ys[r+h]],cell.fillColor);
+  }
+  const style={color:attr.strokeColor,width:attr.strokeWidth};
+  function grid(axis,cross,horizontal) {
+    for(let i=0;i<axis.length;i++) {
+      const point=j=>horizontal?[cross[j],axis[i]]:[axis[i],cross[j]];
+      let start=0;
+      for(let j=0;j<cross.length;j++) {
+        const k=horizontal?i*n+j:j*n+i;
+        if(j===cross.length-1 || (i>0 && i<axis.length-1 && owner[k] && owner[k]===owner[k-(horizontal?n:1)])) {
+          if(j>start) emit([point(start),point(j)],style);
+          start=j+1;
+        }
+      }
+    }
+  }
+  grid(ys,xs,true);
+  grid(xs,ys,false);
 }
 
 async function addObject(row,page,files,root,points,warnings) {
@@ -101,6 +145,8 @@ async function addObject(row,page,files,root,points,warnings) {
   const [a,b,c,d,e,f]=json(row,8).values??[1,0,0,0,1,0];
   const transform=([x,y])=>[a*x+b*y+c,d*x+e*y+f];
   const zoom=Math.sqrt(Math.abs(a*e-b*d));
+  const excerptData=type===41 && json(row,24).repo?.KEY_EXCERPT_INFO;
+  const info=excerptData && JSON.parse(excerptData);
   const target=page.annotations;
   function emit(line,style={},pressure) {
     const opts=pressure && !Array.isArray(pressure) ? pressure : {};
@@ -114,14 +160,54 @@ async function addObject(row,page,files,root,points,warnings) {
     target.push(ink);
   }
   if (type===40) {
+    const start=target.length;
     const collection=JSON.parse(json(row,20).featureCollection);
-    drawFeatures(collection,transform,(line,style,options={})=>emit(line,style,options));
-    warnings.add('几何图形按笔迹路径重建，曲线、箭头和虚线可能有差异');
+    const props=json(row,24).repo??{};
+    drawFeatures(collection,transform,(line,style,options={})=>{
+      const highlighter=props.KEY_NEW_SUB_SHAPE_TYPE===15;
+      const marker=highlighter && (props.KEY_ROUND_CORNER??style.roundCorner)===false &&
+        flatMarker(line,style.width*zoom);
+      emit(marker?.path??line,style,marker?.factors??options);
+      if(highlighter && props.KEY_UNDER_CONTENT) target.at(-1).behindContent=true;
+    });
+    // Only mark an intact single feature. A dash or a projected edge must
+    // not be mistaken for the entire figure by a native shape exporter.
+    if(collection.features.length===1 && target.length===start+1 &&
+        !collection.features[0].properties?.lineStyle?.dashLineIntervals?.length) {
+      target[start].starGeometry=collection.universalShapeType;
+    }
+    warnings.add('部分几何图形按笔迹路径重建，曲线、箭头和虚线可能有差异');
   } else if ([2,5,15,39,46,47,49].includes(type)) {
     const samples=points.get(row.text(16))?.get(row.text(1))?.();
     if (!samples?.length) throw Error('StarNote 缺少笔迹点');
-    emit(samples.map(transform),{},samples.map(p=>Math.min(1,Math.max(.1,p[2]))));
-    if (type===39) warnings.add('胶带转为静态彩色笔迹，无法揭开');
+    const line=samples.map(transform);
+    // Ignore a pen-up sample on an otherwise uniform ballpoint stroke.
+    const uniformBallpoint=type===2 && samples.length>2 && samples.at(-1)[2]<samples[0][2] &&
+      samples.slice(0,-1).every(p=>p[2]===samples[0][2]);
+    const pressure=samples.map(p=>Math.min(1,Math.max(.1,uniformBallpoint?samples[0][2]:p[2])));
+    const options=json(row,24).repo??{};
+    if(type===39) {
+      const rectangle=options.KEY_NEW_SUB_SHAPE_TYPE===1;
+      const path=rectangle ? [[rect[0],(rect[1]+rect[3])/2],[rect[2],(rect[1]+rect[3])/2]] : line;
+      emit(path,rectangle && zoom>0 ? {width:(rect[3]-rect[1])/zoom} : {});
+      const ink=target.at(-1);
+      ink.tapePattern=options.KEY_TAPE_FILL_STYLE || 'TAPE_FILL_STYLE_BIAS';
+      if(rectangle) ink.tapeRect=rect.map(q=>q*scale);
+    } else if(type===15 && options.KEY_ROUND_CORNER===false) {
+      const marker=flatMarker(line,row.num(5,1)*zoom);
+      emit(marker?.path??line,{},marker?.factors??pressure);
+    } else emit(line,{},type===47?nibFactors(line,pressure):pressure);
+    if(type===15 && options.KEY_UNDER_CONTENT) target.at(-1).behindContent=true;
+    if(type===46) target.at(-1).brush='pencil';
+  } else if (info?.style===3 && info.type===1 && info.rectList?.length) {
+    for(const {left:x,top:y,right:u,bottom:v} of info.rectList) {
+      if(![x,y,u,v].every(q=>Number.isFinite(q)&&Math.abs(q)<1e7) || !(x<u && y<v)) throw Error('摘录范围无效');
+      const style={color:info.color??color,width:1.2};
+      for(const t of [y,v]) for(let i=x;i<u;i+=18) emit([[i,t],[Math.min(i+9,u),t]],style);
+      for(const t of [x,u]) for(let i=y;i<v;i+=18) emit([[t,i],[t,Math.min(i+9,v)]],style);
+      if(info.note) emit([[x-14,y-37],[x+14,y-37],[x+14,y-17],[x+3,y-17],[x,y-12],[x-3,y-17],[x-14,y-17],[x-14,y-37]],{...style,width:8});
+    }
+    warnings.add('摘录以范围线标注，未保留备注内容和跳转');
   } else if ([19,35,41].includes(type)) {
     const path=json(row,14).relativePath?.split('/').pop();
     let bytes=files.get(root+'resource/data/'+path);
@@ -143,11 +229,12 @@ async function addObject(row,page,files,root,points,warnings) {
       fontKey:tag?'PingFangSC-Regular':style.fontFace,color:tag?'#bd9c28':hexColor(color),
       bold:!!style.textBold,italic:!!style.textItalic,underline:!!style.textUnderline,align:tag?'center':'left'});
   } else if (type===298997141) {
-    target.push({kind:'image',rect:rect.map(q=>q*scale),bytes:await backplate(color)});
+    const grouped=json(row,24).repo?.KEY_SHAPE_GROUP_TYPE==='2';
+    target.push({kind:'image',rect:rect.map(q=>q*scale),bytes:await backplate(grouped?0xffffffff:color)});
     warnings.add('便签底色转为独立图片，与文字分开编辑');
   } else if (type===406657105) {
-    table(JSON.parse(json(row,24).repo.KEY_TABLE_INFO),rect,emit);
-    warnings.add('表格按等距笔迹线重建，不保留单元格功能');
+    await table(JSON.parse(json(row,24).repo.KEY_TABLE_INFO),rect,emit,target);
+    warnings.add('表格按行列尺寸重建，网格线可编辑，不保留单元格功能');
   } else warnings.add('未导入 StarNote 对象类型 '+type);
 }
 
@@ -182,7 +269,8 @@ export async function importStarNote(outer,name) {
     points.get(id).set(key,pointIndex(bytes));
   }
   let budget=256*1024**2;
-  const objectArchives=[...files].filter(([path])=>path.startsWith(root+'shape/')&&path.endsWith('.zip')).sort(([a],[b])=>{const pa=a.split('/').pop().split('#'),pb=b.split('/').pop().split('#');return (ids.indexOf(pa[0])-ids.indexOf(pb[0]))||((Number(pa[2])||0)-(Number(pb[2])||0))});
+  const order=new Map(ids.map((id,i)=>[id,i]));
+  const objectArchives=[...files].filter(([path])=>path.startsWith(root+'shape/')&&path.endsWith('.zip')).sort(([a],[b])=>{const pa=a.split('/').pop().split('#'),pb=b.split('/').pop().split('#');return ((order.get(pa[0])??-1)-(order.get(pb[0])??-1))||((Number(pa[2])||0)-(Number(pb[2])||0))});
   for (const [path,bytes] of objectArchives) {
     if (!path.startsWith(root+'shape/')||!path.endsWith('.zip')) continue;
     const id=path.split('/').pop().split('#')[0], page=pages.get(id);
@@ -227,7 +315,7 @@ export async function importStarNote(outer,name) {
   model.recordings=recordings;
   const missing=sourceObjects.filter(o=>!o.outputs).length;
   if(missing) warnings.add(missing+' 个页面对象未导入');
-  if(recordings.length) warnings.add(recordings.length+' 段录音未写入目标笔记格式');
+
   model.warnings=[...warnings];
   return model;
 }

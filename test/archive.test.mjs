@@ -54,3 +54,27 @@ test('deferred keyed objects preserve shared references and reject invalid indic
 });
 
 test("small ZIP attachments are compressed and round-trip unchanged",async()=>{const {zipCompact}=await import("../src/archive.js");const input=new Uint8Array(100000).fill(42);const zip=await zipCompact([["small.pb",input]]);assert.ok(zip.length<2000);assert.deepEqual((await unzip(zip)).get("small.pb"),input);});
+
+test('ZIP CRC agrees across incremental chunks, unaligned views and every tail length',async()=>{
+  const {crc32}=await import('../src/archive.js');
+  const data=Uint8Array.from({length:4107},(_,i)=>i*53+(i>>>8));
+  assert.equal(crc32(new TextEncoder().encode('123456789')),0xcbf43926);
+  for(let n=0;n<8;n++){
+    const bytes=data.subarray(3,4099+n);
+    let expected=0;
+    for(let i=0;i<bytes.length;i+=255) expected=crc32(bytes.subarray(i,i+255),expected);
+    assert.equal(crc32(bytes),expected);
+    assert.equal(crc32(bytes.subarray(1501),crc32(bytes.subarray(0,1501))),expected);
+  }
+});
+
+test('legacy attachment filenames match the platform digest across padding boundaries',async()=>{
+  const {createHash}=await import('node:crypto');
+  const {default:digest}=await import('../src/vendor/md5.js');
+  for(const length of [0,1,3,4,55,56,57,63,64,65,119,120,127,128,129,65537]){
+    const bytes=Uint8Array.from({length:length+3},(_,i)=>i*33).subarray(3);
+    const original=bytes.slice();
+    assert.equal(Buffer.from(digest(bytes)).toString('hex'),createHash('md5').update(original).digest('hex'));
+    assert.deepEqual(bytes,original);
+  }
+});

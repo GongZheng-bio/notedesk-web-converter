@@ -1,10 +1,61 @@
 // StarNote stores feature coordinates before the object's affine transform.
 const samples = (n, fn) => Array.from({length:n+1}, (_,i)=>fn(i/n));
-function paths(geometry, subtype) {
+// Resolve StarNote's explicit dash lengths before the affine transform so
+// target apps can retain each visible segment as editable ink.
+function dashedPaths(points, pattern) {
+  const intervals=pattern?.dashLineIntervals;
+  if (!Array.isArray(intervals)||!intervals.length||!intervals.every(n=>Number.isFinite(n)&&n>0)) return [points];
+  const cycle=intervals.length%2 ? [...intervals,...intervals] : intervals;
+  const total=cycle.reduce((a,b)=>a+b,0);
+  let phase=((pattern.phase||0)%total+total)%total, index=0;
+  while(phase>=cycle[index]) {phase-=cycle[index];index=(index+1)%cycle.length;}
+  let remaining=cycle[index]-phase, current=[], result=[], steps=0;
+  for(let i=1;i<points.length;i++) {
+    const a=points[i-1],b=points[i],length=Math.hypot(b[0]-a[0],b[1]-a[1]);
+    let at=0;
+    while(at<length) {
+      if(++steps>100000) throw Error('StarNote 虚线路径过多');
+      const end=Math.min(length,at+remaining);
+      const point=t=>a.map((v,k)=>v+(b[k]-v)*t/length);
+      if(index%2===0) {if(!current.length) current.push(point(at));current.push(point(end));}
+      remaining-=end-at;at=end;
+      if(remaining<1e-9) {
+        if(current.length) {result.push(current);current=[];}
+        index=(index+1)%cycle.length;remaining=cycle[index];
+      }
+    }
+  }
+  if(current.length) result.push(current);
+  return result;
+}
+// Brace shoulders and hooks are measured after the affine transform.
+function bracePath([cusp,top,bottom],scaleX) {
+  const shift=(a,v,k)=>a.map((x,i)=>x+k*v[i]);
+  const unit=(a,b)=>{
+    const delta=b.map((x,i)=>x-a[i]);
+    const length=Math.hypot(...delta)||1;
+    return delta.map(x=>x/length);
+  };
+  const axis=unit(top,bottom);
+  const projection=shift(top,axis,axis.reduce((sum,x,i)=>sum+x*(cusp[i]-top[i]),0));
+  const opening=unit(cusp,projection);
+  function arm(base,sign) {
+    const shoulder=shift(projection,unit(projection,base),20);
+    const control=shift(base,axis,sign*8);
+    const end=shift(shift(base,axis,sign*10),opening,10*scaleX);
+    const hook=samples(12,t=>base.map((x,i)=>x+3*t*t*(1-t)*(control[i]-x)+t**3*(end[i]-x)));
+    return [shoulder,...hook];
+  }
+  return [...arm(top,-1).reverse(),cusp,...arm(bottom,1)];
+}
+function paths(geometry, subtype, shapeType) {
   const p=geometry.coordinates, [a,b,c]=p;
   if (Array.isArray(a[0])) {
     const lines=[];
-    for (const [start,end] of p) {
+    // StarNote stores a closing edge for angle hit testing. Only the two rays are painted.
+    const edges=shapeType==='angle' && geometry.type==='Polyline' && p.length===3 &&
+      p[2][1].every((v,i)=>v===p[0][0][i]) ? p.slice(0,2) : p;
+    for (const [start,end] of edges) {
       const last=lines.at(-1)?.at(-1);
       if (last && Math.hypot(last[0]-start[0],last[1]-start[1])<.001) lines.at(-1).push(end);
       else lines.push([start,end]);
@@ -24,14 +75,6 @@ function paths(geometry, subtype) {
       samples(12,t=>[u+r*Math.cos((i-1+t)*Math.PI/2),v+r*Math.sin((i-1+t)*Math.PI/2)]));
     return [[...line,line[0]]];
   }
-  if (subtype==='Bracket') {
-    // StarNote's bracket is a brace with a rounded center cusp. Preserve that
-    // contour with a sampled cubic transition instead of a sharp polyline.
-    const mid=[(a[0]+c[0])/2,(a[1]+c[1])/2], r=Math.min(18,Math.abs(dy)*.12);
-    const upper=[b[0],mid[1]-r], lower=[b[0],mid[1]+r];
-    const cubic=(p0,p1,p2,p3,n=12)=>samples(n,t=>{const u=1-t;return [0,1].map(i=>u**3*p0[i]+3*u*u*t*p1[i]+3*u*t*t*p2[i]+t**3*p3[i]);});
-    return [[ [b[0],y],upper, ...cubic(upper,[b[0],mid[1]-r*.2],[a[0],mid[1]-r*.2],mid), ...cubic(mid,[a[0],mid[1]+r*.2],[b[0],mid[1]+r*.2],lower).slice(1),[b[0],b[1]] ]];
-  }
   if (subtype==='WaveLine') {
     const n=Math.max(1,Math.round(Math.hypot(dx,dy)/32));
     return [samples(Math.min(n*12,2048),t=>[x+t*dx,y+t*dy+4*Math.sin(t*n*2*Math.PI)])];
@@ -40,23 +83,43 @@ function paths(geometry, subtype) {
   return [p];
 }
 
-export function drawFeatures(collection, transform, emit, depth=0) {
+// StarNote desktop keeps a minimum pitch for the built-in hidden edges
+// of reduced solids. Custom dashes still use local feature coordinates.
+const solids=new Set(['cube','cuboid','pentagonal_prism','hexagonal_prism','triangular_prism',
+  'triangular_prism_inverted','triangular_prism_right','square_pyramid','triangular_pyramid',
+  'pyramid_frustum','cone','cone_frustum','cylinder','cylinder_annular','sphere','regular_sphere','hemispheroid']);
+export function drawFeatures(collection, transform, emit, depth=0, solid=solids.has(collection.universalShapeType)) {
   if (depth>10) throw Error('StarNote 图形嵌套过深');
   for (const {geometry,properties} of collection.features) {
     if (geometry.features) {
-      drawFeatures(geometry,transform,emit,depth+1);
+      drawFeatures(geometry,transform,emit,depth+1,solid || solids.has(geometry.universalShapeType));
       continue;
     }
     const style=properties.strokeAttr;
     if (!style?.enableColor) continue;
     const subtype=properties.subType||geometry.type;
-    for (const line of paths(geometry,subtype)) {
-      const points=line.map(transform);
-      emit(points,style,{closed:['Circle','Oval','Polygon','Rectangle','Square','RoundRectangle','Stadium','Hexagon','Triangle','Star','Pentagon','Cylinder','Cone','Cube','Pyramid','Diamond','Parallelogram','Octagon'].includes(subtype),line:style.lineStyle==='dashed'?'dashed':style.lineStyle==='dotted'?'dotted':'solid'});
+    if (collection.universalShapeType==='three_dimensional_coordinate' && subtype==='MultiPoint') continue;
+    const explicitDash=properties.lineStyle?.dashLineIntervals?.length>0;
+    const brace=subtype==='Bracket' && geometry.coordinates.length===3 && geometry.coordinates.every(q=>q.length===2);
+    const lines=brace ? [bracePath(geometry.coordinates.map(transform),Math.abs(transform([1,0])[0]-transform([0,0])[0]))] : paths(geometry,subtype,collection.universalShapeType);
+    const pattern=properties.lineStyle;
+    const pageDash=solid && explicitDash && pattern.editable===false && pattern.type===1 &&
+      pattern.dashLineIntervals.length===2 && pattern.dashLineIntervals.every(n=>Math.abs(n-3*style.width)<.001);
+    let dash=pattern;
+    if(pageDash) {
+      const a=transform([0,0]),b=transform([1,0]),c=transform([0,1]);
+      const scale=Math.max(4/3,Math.sqrt(Math.abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]))));
+      dash={dashLineIntervals:pattern.dashLineIntervals.map(n=>n*scale),phase:(pattern.phase||0)*scale};
+    }
+    const strokes=explicitDash?lines.flatMap(p=>dashedPaths(pageDash?p.map(transform):p,dash)):lines;
+    for (const line of strokes) {
+      const points=brace||pageDash?line:line.map(transform);
+      emit(points,style,{closed:!explicitDash&&['Circle','Oval','Polygon','Rectangle','Square','RoundRectangle','Stadium','Hexagon','Triangle','Star','Pentagon','Cylinder','Cone','Cube','Pyramid','Diamond','Parallelogram','Octagon'].includes(subtype),line:explicitDash?'solid':style.lineStyle==='dashed'?'dashed':style.lineStyle==='dotted'?'dotted':'solid'});
       if (/DirectionLine|directionalLine|Arrow/.test(subtype)) {
         const tip=([x,y],[u,v])=>{
           const angle=Math.atan2(v-y,u-x);
-          const length=Math.max(6,Math.min(24,Math.hypot(x-u,y-v)*.24));
+          // Sampling a curve must not shrink its arrowhead to the last segment.
+          const length=Math.min(24,Math.hypot(points[0][0]-points.at(-1)[0],points[0][1]-points.at(-1)[1]));
           const wing=d=>[x+length*Math.cos(angle+d),y+length*Math.sin(angle+d)];
           emit([wing(-.48),[x,y],wing(.48)],style,{closed:false});
         };
@@ -65,4 +128,51 @@ export function drawFeatures(collection, transform, emit, depth=0) {
       }
     }
   }
+}
+
+// Both native encoders use the same transformed vertices and handles.
+const starPolygons=new Set(['square','rectangle','triangle','isosceles_triangle','regular_triangle',
+  'right_triangle','trapezoid','isosceles_trapezoid','right_trapezoid','parallelogram','rhombus',
+  'pentagon','hexagon','octagon','star']);
+export function starPrimitive(ink,transform) {
+  const type=ink.sourceType===406657105?'line':ink.starGeometry;
+  if(!type || ink.opacity!==1 || ink.tapePattern || ink.widthFactors?.some(n=>n!==1)) return;
+  const p=ink.points.map(transform);
+  const dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+  const midpoint=(a,b)=>a.map((v,i)=>(v+b[i])/2);
+  const orthogonal=(a,b,c)=>Math.abs((a[0]-b[0])*(c[0]-b[0])+(a[1]-b[1])*(c[1]-b[1]))<1e-5*dist(a,b)*dist(b,c);
+  let kind,geometry,bounds=p;
+  if((type==='line' && p.length===2) || (type==='curve' && p.length===65)) {
+    kind='line';
+    const a=p[0],b=p.at(-1);
+    geometry={startPt:a,endPt:b};
+    if(type==='curve') {
+      // Recover the exact quadratic handle from the t=1/2 sample.
+      const control=midpoint(a,b).map((v,i)=>2*p[32][i]-v);
+      geometry.controlPoint1=control;
+      bounds=[a,b];
+      for(const i of [0,1]) {
+        const t=(a[i]-control[i])/(a[i]-2*control[i]+b[i]);
+        if(t>0 && t<1) bounds.push(a.map((v,k)=>v*(1-t)**2+2*control[k]*t*(1-t)+b[k]*t*t));
+      }
+    }
+  } else if((type==='circle'||type==='oval') && p.length===73 && dist(p[0],p[72])<1e-5) {
+    const center=midpoint(p[0],p[36]);
+    if(!orthogonal(p[0],center,p[18])) return;
+    const corner=(a,b)=>p[a].map((v,i)=>v+p[b][i]-center[i]);
+    const corners=[corner(36,18),corner(0,18),corner(0,54),corner(36,54)];
+    kind=Math.abs(dist(center,p[0])-dist(center,p[18]))<1e-5?'circle':'ellipse';
+    geometry={rotatedRect:{corners}};
+    const radius=center.map((v,i)=>Math.hypot(p[0][i]-v,p[18][i]-v));
+    bounds=[-1,1].map(sign=>center.map((v,i)=>v+sign*radius[i]));
+  } else if(starPolygons.has(type) && p.length>=4 && p.length<=32 && dist(p[0],p.at(-1))<1e-5) {
+    const vertices=p.slice(0,-1);
+    kind=vertices.length===3?'triangle':'polygon';
+    if(['rectangle','square'].includes(type) && vertices.length===4 &&
+        vertices.every((v,i)=>orthogonal(v,vertices[(i+1)%4],vertices[(i+2)%4]))) {
+      kind=Math.abs(dist(p[0],p[1])-dist(p[1],p[2]))<1e-5?'square':'rectangle';
+    }
+    geometry={points:vertices,isClosed:true};
+  } else return;
+  return {kind,geometry,bounds};
 }

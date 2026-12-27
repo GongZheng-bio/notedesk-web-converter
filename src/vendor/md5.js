@@ -62,7 +62,7 @@ function md5ToHexEncodedArray(input) {
 */
 function wordsToMd5(x, len) {
   /* append padding */
-  x[len >> 5] |= 0x80 << (len % 32);
+  x[len >>> 5] |= 0x80 << (len % 32);
   x[(((len + 64) >>> 9) << 4) + 14] = len;
 
   var i;
@@ -162,18 +162,17 @@ function wordsToMd5(x, len) {
 * Convert an array bytes to an array of little-endian words
 * Characters >255 have their high-byte silently ignored.
 */
+// NoteDesk: preallocate complete 64-byte blocks, including the padding
+// written by wordsToMd5. Never modify the original attachment buffer.
 function bytesToWords(input) {
-  var i;
-  var output = [];
-  output[(input.length >> 2) - 1] = undefined;
-  for (i = 0; i < output.length; i += 1) {
-    output[i] = 0;
+  const output = new Int32Array(Math.ceil((input.length + 9) / 64) * 16);
+  if (new Uint8Array(new Uint32Array([1]).buffer)[0] === 1) {
+    new Uint8Array(output.buffer).set(input);
+  } else {
+    for (let i = 0; i < input.length; i++) {
+      output[i >>> 2] |= (input[i] & 255) << ((i & 3) * 8);
+    }
   }
-  var length8 = input.length * 8;
-  for (i = 0; i < length8; i += 8) {
-    output[i >> 5] |= (input[(i / 8)] & 0xFF) << (i % 32);
-  }
-
   return output;
 }
 
