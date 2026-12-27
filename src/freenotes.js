@@ -1,3 +1,5 @@
+import {starPrimitive} from './starnote-geometry.js';
+import {tapePaths} from './starnote-ink.js';
 import {imageSize} from './image-size.js';
 import {frame, freeText} from './objects.js';
 import {readPlist, writePlist, UID, PlistReal} from './plist.js';
@@ -159,11 +161,64 @@ function freeImageObject(item, dimensions, scale, page, seconds, order, assets) 
 // the Windows exporter and rendered as a thin line in the app test.
 const REFERENCE_PEN_DIAMETER = 2.285371780395508;
 
-function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01) {
+// The sampled path remains available alongside the editable snapped geometry.
+// FreeNotes smooths consecutive pen samples. Bracket sharp vertices with
+// close samples on both edges so straight sides stay straight in one stroke.
+function preserveStarCorners(ink,scale) {
+  const p=ink.points;
+  if(p.length<3 || p.length>33000 || ink.tapePattern || ink.blend) return ink;
+  const points=[],widthFactors=[];
+  const factor=i=>ink.widthFactors?.[i]??1;
+  function near(i,j,length) {
+    const t=Math.min(.25,.15/(length*scale));
+    points.push(p[i].map((v,k)=>v+t*(p[j][k]-v)));
+    widthFactors.push(factor(i)+t*(factor(j)-factor(i)));
+  }
+  for(let i=0;i<p.length;i++) {
+    const [x,y]=p[i],a=p[i-1],b=p[i+1];
+    const left=a && Math.hypot(x-a[0],y-a[1]),right=b && Math.hypot(b[0]-x,b[1]-y);
+    const corner=left && right && Math.max(left,right)*scale>1 &&
+      (x-a[0])*(b[0]-x)+(y-a[1])*(b[1]-y)<.97*left*right;
+    if(corner) near(i,i-1,left);
+    points.push(p[i]);widthFactors.push(factor(i));
+    if(corner) near(i,i+1,right);
+  }
+  return points.length===p.length?ink:{...ink,points,widthFactors};
+}
+
+function freeSnap(ink,scale) {
+  const primitive=starPrimitive(ink,([x,y])=>[x*scale,y*scale]);
+  if(!primitive) return;
+  const {kind,geometry:g}=primitive;
+  let type,values;
+  if(kind==='line'){
+    type=g.controlPoint1?1002:1001;
+    values=[...g.startPt,...g.endPt,...(g.controlPoint1??[])];
+  } else if(kind==='triangle'||kind==='rectangle'||kind==='square'){
+    type=kind==='triangle'?2004:2001;
+    const center=[0,1].map(i=>g.points.reduce((sum,p)=>sum+p[i],0)/g.points.length);
+    values=[...g.points.flat(),...center];
+  } else if(kind==='ellipse'||kind==='circle'){
+    const [a,b,c]=g.rotatedRect.corners;
+    const center=a.map((v,i)=>(v+c[i])/2);
+    const w=Math.hypot(b[0]-a[0],b[1]-a[1]),h=Math.hypot(c[0]-b[0],c[1]-b[1]);
+    const angle=Math.atan2(b[1]-a[1],b[0]-a[0])*180/Math.PI;
+    type=kind==='circle'?2003:2002;
+    values=type===2003?[...center,w/2]:[...center,w,h,angle];
+  } else return;
+  const data=new Uint8Array(values.length*8),view=new DataView(data.buffer);
+  values.forEach((n,i)=>view.setFloat64(i*8,n,true));
+  return f(4,join([f(1,type),f(2,data),real(3,ink.width*scale)]));
+}
+
+function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, snap=empty) {
   const key = uuid();
   const rgba = parseInt(ink.color.slice(1),16)*256+Math.round(ink.opacity*255);
-  const tool = ink.blend ? 4 : ink.brush === 'pencil' ? 3 : ink.brush === 'fine-pen' ? 5 : ink.opacity<0.99 ? 2 : 1;
-  const style = join([f(1,tool),f(2,rgba)]);
+  const tool = ink.freeTape || ink.blend ? 4 : ink.brush === 'pencil' ? 3 : ink.brush === 'fine-pen' ? 5 : ink.opacity<0.99 ? 2 : 1;
+  // FreeNotes texture IDs refer to local stickers. Use the source colour
+  // for native tape and reserve patterned strokes for appearance mode.
+  const style = join([f(1,tool),f(2,rgba),ink.freeTape ?
+    join([f(4,1),f(7,Math.floor(rgba/256)*256+128)]) : empty]);
   const variable = Array.isArray(ink.widthFactors);
   const peak = variable ? ink.widthFactors.reduce((max, factor) => Math.max(max, factor), 0) : 1;
   const width = variable && minDiameter > 0 && peak > 0
@@ -195,7 +250,7 @@ function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01) {
       fixed(33,(index-1.1)/120);
     }
   }
-  const path = join([f(1,uuid()),points,f(3,join([now,f(2,(order+1)*10000)])),f(6,4)]);
+  const path = join([f(1,uuid()),points,f(3,join([now,f(2,(order+1)*10000)])),snap,f(6,4)]);
   const obj = join([f(1,key),f(2,style),f(3,join([real(1,1),real(4,1)])),f(4,path)]);
   return join([f(1,key),f(2,join([f(1,obj),f(2,id),f(3,id)]))]);
 }
@@ -461,6 +516,14 @@ function snappedStroke(path) {
     return {points,width,straight:true,decoration:geometry.num(4),spacing:geometry.num(6),
       fineWidth:geometry.num(12),dashLength:geometry.num(8),dashGap:geometry.num(9)};
   }
+  if (type===1002 && values.length===6) {
+    const a=pair(0),b=pair(1),control=pair(2);
+    const points=Array.from({length:65},(_,i)=>{
+      const t=i/64;
+      return a.map((v,k)=>v*(1-t)**2+2*control[k]*t*(1-t)+b[k]*t*t);
+    });
+    return {points,width};
+  }
   if ((type === 2001 && values.length === 10) || (type === 2004 && values.length === 8)) {
     return {points:[...Array.from({length:values.length/2-1},(_,i)=>pair(i)),pair(0)],width};
   }
@@ -657,7 +720,7 @@ export async function importFreeNotes(files, name) {
   return model;
 }
 
-export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
+export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=false} = {}) {
   // Use native template pages for the known legacy grid, with an independent
   // vector paper asset. Keep the PDF-backed route for general input documents.
   const customGrid = model.pages.every(page => page.paperTemplate === 'notability-legacy-grid' && !page.paper &&
@@ -672,7 +735,7 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
   const gridTemplate = customGrid ? join([f(2,2),f(5,join([f(2,1),f(4,ref),f(5,asset),f(7,templateName),f(8,0xffffffff)]))]) : empty;
   let offset=0, nativeStrokes=0, nativeText=0, nativeImages=0, stackingChanged=false;
   let splitStrokes=0, outlineShapes=0, imageShapes=0, flattenedShapes=0, mappedBrushes=0;
-  let adjustedStrokes = 0, calibratedMarginStrokes = 0;
+  let nativeShapes=0, nativeTapes=0, adjustedStrokes = 0, calibratedMarginStrokes = 0;
   const isUnderlay = item =>
     (item.kind === 'stroke' && (item.blend || item.opacity < 0.99)) ||
     (item.kind === 'shape' && (item.fillOpacity || item.opacity) < 0.99);
@@ -706,7 +769,7 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
       // Tool 5 renders fine writing faintly. Use tool 1 for opaque Goodnotes
       // ink, including variable strokes that cross the fine-pen threshold.
       // 2.26 stored units give a visible floor of about 0.52 canvas units.
-      const goodPen=model.sourceFormat==='goodnotes' && !customGrid && pen && (!ink.brush || ink.brush==='fine-pen');
+      const goodPen=['goodnotes','starnote'].includes(model.sourceFormat) && !ink.freeTape && !customGrid && pen && (!ink.brush || ink.brush==='fine-pen');
       if (goodPen && ink.brush) ink={...ink,brush:undefined};
       if (ink.brush) mappedBrushes++;
       const minimum=goodPen ? 2.26 : marginPen ? 2.3 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER : 0.01;
@@ -720,7 +783,10 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
         }
         ink={...ink,width:encoded/scale,widthFactors:factors};
       }
-      entries.push(f(3,freeStrokeObject(ink,scale,id,now,entries.length,minimum)));
+      const snap=model.sourceFormat==='starnote'?freeSnap(ink,scale):undefined;
+      if(snap) nativeShapes++;
+      else if(model.sourceFormat==='starnote' && ink.sourceType===40) ink=preserveStarCorners(ink,scale);
+      entries.push(f(3,freeStrokeObject(ink,scale,id,now,entries.length,minimum,snap)));
       strokeCount++;
     }
     const underlay = customGrid ? isUnderlay : item => item.behindContent === true;
@@ -750,7 +816,13 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
       } else if (item.kind === 'stroke' && item.line === 'solid') {
         // The FreeNotes highlighter renders over text even if stored first.
         // Translucent pen strokes follow object order and retain their paths.
-        if (item.behindContent || (model.extractedPdf && item.opacity<.99)) {
+        if(model.sourceFormat==='starnote' && item.tapePattern) {
+          if(nativeTape){
+            const body=item.tapeRect?tapePaths({...item,tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'})[0]:item;
+            addStroke({...body,freeTape:true,tapePattern:item.tapePattern});
+            nativeTapes++;
+          }else for(const path of tapePaths(item)) addStroke(path);
+        } else if (item.behindContent || (model.extractedPdf && item.opacity<.99)) {
           // On the FreeNotes canvas, a broad translucent stroke paints close
           // to twice its stored diameter, minus roughly four canvas units.
           const encoded = diameter => Math.min(diameter,(diameter+4/scale)/2);
@@ -824,6 +896,7 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
   for (const name of ['Records/record.dat','WebVideos/webVideo.dat','AssetState/imageState.dat','AssetState/assetState.dat','Objects/Images/','Images/','FNPages/','FNPagesObject/']) include(name,empty);
   const warnings = [];
   if (calibratedMarginStrokes) warnings.push(calibratedMarginStrokes + ' 条笔迹按自由笔记的显示效果调整了笔宽，极细线可能偏粗');
+  if(nativeTapes) warnings.push('自由笔记原生胶带保留原色，不保留花纹');
   if (adjustedStrokes) warnings.push(adjustedStrokes + ' 个笔迹对象按自由笔记 4.1 的显示效果校准了笔宽');
   if (mappedBrushes) warnings.push(mappedBrushes + ' 条铅笔或细线使用自由笔记的对应笔刷，笔宽和深浅可能有差异');
   if (nativeText) warnings.push('原字体需在目标设备可用，否则自由笔记可能替换字体');
@@ -831,5 +904,5 @@ export async function exportFreeNotes(model, {vectorShapes=false} = {}) {
   if (splitStrokes) warnings.push(splitStrokes + ' 条虚线或点线已拆成笔迹段');
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
-  return {bytes:zipStore(files),nativeStrokes,nativeText,nativeImages,flattenedShapes,customGrid,warnings};
+  return {bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,customGrid,warnings};
 }
