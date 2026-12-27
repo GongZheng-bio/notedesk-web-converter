@@ -89,6 +89,15 @@ export function readRtf(raw) {
   if (!input.startsWith('{\\rtf')) throw Error('Goodnotes 文字样式无效');
   const destinations = new Set(['fonttbl','colortbl','stylesheet','info','pict','object','generator','fldinst','listtable','listoverridetable']);
   const fonts = new Map(), colors = [];
+  // Cocoa RTF can declare ANSI 1252 but switch to double-byte fonts mid-line.
+  const fontDecoders = new Map(), bytes = [];
+  let defaultDecoder = rtfDecoder;
+  function flushBytes() {
+    if (!bytes.length) return;
+    const decoder = fontDecoders.get(state.font) ?? defaultDecoder;
+    append(decoder.decode(Uint8Array.from(bytes)));
+    bytes.length = 0;
+  }
   const stack = [], spans = [];
   const defaults = {font:0,fontSize:16,colorIndex:0,bold:false,italic:false,underline:false,strikethrough:false,align:'left'};
   let state = {destination:'',uc:1,fontName:'',fontId:null,...defaults};
@@ -107,6 +116,12 @@ export function readRtf(raw) {
     }
   }
   for (const [,word,number,hex,symbol,brace,literal] of input.matchAll(rtfTokens)) {
+    if (hex && !state.destination) {
+      if (fallback) fallback--;
+      else bytes.push(parseInt(hex,16));
+      continue;
+    }
+    flushBytes();
     if (brace === '{') { stack.push(state); state = {...state}; continue; }
     if (brace === '}') { state = stack.pop() ?? state; continue; }
     if (word === 'uc') { state = {...state,uc:Math.max(0,Math.min(32,Number(number)||0))}; continue; }
@@ -115,7 +130,12 @@ export function readRtf(raw) {
     if (symbol === '*') { state={...state,destination:'skip'}; continue; }
     if (word) {
       const n = number === undefined ? 1 : Number(number);
+      if (word === 'ansicpg' && (n===936 || n===950)) defaultDecoder=new TextDecoder(n===936?'gbk':'big5');
       if (state.destination === 'fonttbl' && word === 'f') state.fontId=n;
+      if (state.destination === 'fonttbl' && word === 'fcharset' && state.fontId!==null) {
+        const encoding = {134:'gbk',136:'big5'}[n];
+        if (encoding) fontDecoders.set(state.fontId,new TextDecoder(encoding));
+      }
       if (state.destination === 'colortbl') {
         if (word === 'red') red=n;
         if (word === 'green') green=n;
@@ -139,6 +159,7 @@ export function readRtf(raw) {
       : symbol === '~' ? '\u00a0' : symbol && '{}\\'.includes(symbol) ? symbol : literal;
     if (ch !== undefined) { if (fallback) fallback--; else append(ch); }
   }
+  flushBytes();
   const align = spans[0]?.state.align ?? 'left';
   let text = '', offset = 0, base;
   const runs = [];
