@@ -1,6 +1,6 @@
 export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', freenotes: '自由笔记', marginpkg: 'MarginNote（实验）', hinote:'华为笔记（实验）', starnote:'StarNote（实验）'};
-export const inputFormats = {...formats, onenote:'OneNote（实验）'};
-export const preferredTarget = {onenote:'goodnotes', hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes', marginpkg:'goodnotes',starnote:'goodnotes'};
+export const inputFormats = formats;
+export const preferredTarget = {hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes', marginpkg:'goodnotes',starnote:'goodnotes'};
 export function defaultTarget(kind, selectedTarget) {
   if (!kind) return '';
   const target = selectedTarget ?? preferredTarget[kind];
@@ -8,9 +8,9 @@ export function defaultTarget(kind, selectedTarget) {
 }
 export function sourceKind(name) {
   const extension = name.split('.').pop().toLowerCase();
-  return name.includes('.') && extension==='one' ? 'onenote' : name.includes('.') && extension!=='note' && Object.hasOwn(formats, extension) ? extension : null;
+  return name.includes('.') && extension!=='note' && Object.hasOwn(inputFormats, extension) ? extension : null;
 }
-export function targets(kind) { return Object.keys(formats).filter(target => target !== kind); }
+export function targets(kind) { return Object.keys(inputFormats).filter(target => target !== kind); }
 
 export function outputName(name, target, used) {
   const dot = name.lastIndexOf('.');
