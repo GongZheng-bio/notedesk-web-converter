@@ -1,7 +1,7 @@
 import {wellnoteStatus} from './wellnote.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {english} from './language.js';
-import {inputFormats as formats, sourceKind, targets, outputName} from './formats.js';
+import {inputFormats as formats, defaultTarget, sourceKind, targets, outputName} from './formats.js';
 
 const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
@@ -20,7 +20,7 @@ const errors = [];
 let active = null;
 let batchBusy = false;
 let generation = 0;
-let selectedTarget = targetButtons.find(button => button.getAttribute('aria-pressed') === 'true').dataset.format;
+let selectedTarget = null;
 
 const element = (tag, text, className = '') => {
   const node = document.createElement(tag);
@@ -100,7 +100,7 @@ function chooseDestination(target) {
     button.setAttribute('aria-pressed', String(button.dataset.format === target));
   }
   for (const row of queue) {
-    if (row.kind) setRowTarget(row, targets(row.kind).includes(target) ? target : '');
+    if (row.kind) setRowTarget(row, defaultTarget(row.kind, target));
   }
   showStatus('');
   updateActions();
@@ -186,7 +186,7 @@ async function append(files) {
     remove.type = 'button';
     const reportLink = element('a', '报告', 'download');
     const download = element('a', '下载', 'download');
-    select.value = outputCandidates.includes(selectedTarget) ? selectedTarget : '';
+    select.value = defaultTarget(kind, selectedTarget);
     const row = {file, kind, select, remove, download, reportLink, status, target:select.value, result:null};
     if (kind==='freenotes' || kind==='goodnotes') {
       const label=element('label','');

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {gzipSync} from 'node:zlib';
 import {readFile} from 'node:fs/promises';
 import {convert,sourceKind,targets} from '../src/converter.js';
+import {defaultTarget} from '../src/formats.js';
 import {unzip,zipStore} from '../src/archive.js';
 import {importHiNote} from '../src/hinote.js';
 import {exportHiNote} from '../src/hinote-export.js';
@@ -59,6 +60,15 @@ test('HiNote conversion directions, pages sorted by number, deleted pages ignore
   const pdf=await readPdf((await convert(new File([bytes],'x.hinote'),'pdf')).bytes);
   assert.equal(pdf.getPageCount(),2);
   assert.equal(pdf.getPage(0).getHeight(),595.32);
+});
+
+test('preferred targets select StarNote to Goodnotes and honor explicit valid choices',()=>{
+  assert.equal(defaultTarget('starnote'),'goodnotes');
+  assert.equal(defaultTarget('goodnotes'),'note');
+  assert.equal(defaultTarget('pdf','starnote'),'starnote');
+  assert.equal(defaultTarget('starnote','pdf'),'pdf');
+  assert.equal(defaultTarget('starnote','starnote'),'');
+  assert.equal(defaultTarget(null,'starnote'),'');
 });
 
 test('HiNote rejects missing and invalid ink and duplicate page numbers',async()=>{
