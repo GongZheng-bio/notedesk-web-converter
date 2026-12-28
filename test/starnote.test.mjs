@@ -783,6 +783,35 @@ test('StarNote writes a filled triangle and an outlined rectangle as independent
     {objectIssue:{page:1,type:'stroke',object:1,sourceObjectId:pencil.id,reason:'无法在合入 PDF 底图时保留此对象的外观或层级'}});
 });
 
+test('StarNote to Notability preserves native polygon fill, border and layer order',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {importNotability}=await import('../src/notability.js');
+  const {stroke}=await import('../src/model.js');
+  const triangle={kind:'shape',closed:true,points:[[12,17],[42,27],[24,53]],
+    width:1.5,color:'#103050',opacity:170/255,fill:'#204080',fillOpacity:128/255};
+  const fillOnly={...triangle,width:0,opacity:0,points:triangle.points.map(([x,y])=>[x+50,y])};
+  const pen=stroke([[18,29],[35,29]],[1,1],'#bb1020',1);
+  const source=await exportStarNote(documentModel('Filled polygon test',[sheet([120,100],null,[pen,triangle,fillOnly])]));
+  const out=await convert(new File([source.bytes],'Filled polygon test.note'),'note');
+  assert.equal(out.report.nativeObjects.shape,2);
+  assert.equal(out.report.pdfBackgroundObjects,0);
+  const note=await importNotability(await unzip(out.bytes),'Filled polygon test');
+  const objects=note.pages[0].annotations;
+  assert.deepEqual(objects.map(item=>item.shapeType??item.kind),['stroke','triangle','triangle']);
+  for(const [index,expected] of [triangle,fillOnly].entries()) {
+    const item=objects[index+1];
+    assert.deepEqual(item.points.map(p=>p.map(value=>Math.round(value))),expected.points);
+    assert.ok(Math.abs(item.width-expected.width)<1e-6);
+    assert.deepEqual([item.color,item.opacity,item.fill,item.fillOpacity],
+      [expected.color,expected.opacity,expected.fill,expected.fillOpacity]);
+    assert.equal(out.report.objectEncoding[index+1].targetObjects[0].targetObjectId,item.targetObjectId);
+  }
+  const second=await exportNotability({...note,sourceFormat:'note'});
+  assert.equal(second.nativeShapes,2);
+  assert.ok(second.objectEncoding.filter(entry=>entry.modelKind==='shape')
+    .every(entry=>entry.targetObjects[0].nativeShapeReused));
+});
+
 test('StarNote keeps nearby pencil ink native when only the airbrush needs a PDF layer', async () => {
   const {exportStarNote}=await import('../src/starnote-export.js');
   const {stroke}=await import('../src/model.js');

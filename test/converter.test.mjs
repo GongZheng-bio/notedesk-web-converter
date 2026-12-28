@@ -121,6 +121,60 @@ test('PDF rendering failures identify the export and source pages after reorderi
   });
 });
 
+test('Notability PDF fallback reports the original model object after reordering',async()=>{
+  const ink=stroke([[100,100],[150,100]],[2,2],'#000000',1);
+  const image={kind:'image',sourceId:'broken-image',bytes:Uint8Array.of(1),rect:[10,10,30,30]};
+  const model=documentModel('Notability fallback error',[sheet([200,300]),sheet([200,300],null,[ink,image])]);
+  model.pageOrder=[2,1];
+  await assert.rejects(exportNotability(model),error=>{
+    const {reason,...location}=error.objectIssue;
+    assert.deepEqual(location,{page:1,type:'image',sourcePage:2,object:2,sourceObjectId:'broken-image'});
+    assert.match(reason,/无法保留图片/);
+    return true;
+  });
+});
+
+test('Notability paints a translucent fallback once on each copy of a repeated page',async()=>{
+  const highlighter=stroke([[20,30],[70,30]],[4,4],'#ffff00',0.4,true);
+  const ink=stroke([[20,80],[70,80]],[2,2],'#000000',1);
+  const model=documentModel('Repeated transparent ink',[sheet([200,300],null,[highlighter,ink])]);
+  model.pageOrder=[1,1];
+  const output=await exportNotability(model);
+  const reopened=await importNotability(await unzip(output.bytes),model.name);
+  assert.equal(reopened.pages.length,2);
+  assert.equal(output.flattenedObjects,2);
+  for (const page of reopened.pages) {
+    assert.equal(page.annotations.length,1);
+    assert.deepEqual(page.annotations[0].points.map(point=>point.map(Math.round)),ink.points);
+    const {pdf,index}=page.paper;
+    const streams=pdf.getPage(index).node.Contents().asArray().map(ref=>{
+      const stream=pdf.context.lookup(ref);
+      return Buffer.from(stream.dict.has(PDFName.of('Filter'))?decodePDFRawStream(stream).decode():stream.getContents()).toString();
+    });
+    assert.equal(streams.join('\n').match(/\bDo\b/g)?.length,1);
+  }
+});
+
+test('Notability preserves normal compositing for overlapping native ink',async()=>{
+  const blue=stroke([[20,50],[80,50]],[8,8],'#0000ff',1);
+  const yellow=stroke([[50,20],[50,80]],[8,8],'#ffff00',128/255);
+  const model=documentModel('Translucent normal ink',[sheet([100,100],null,[blue,yellow])]);
+  const output=await exportNotability(model);
+  const reopened=await importNotability(await unzip(output.bytes),model.name);
+  assert.equal(output.nativeStrokes,2);
+  assert.equal(reopened.pages[0].annotations.length,2);
+  assert.deepEqual(reopened.pages[0].annotations.map(ink=>ink.blend),[false,false]);
+  assert.equal(reopened.pages[0].annotations[1].opacity,128/255);
+  assert.deepEqual(reopened.pages[0].annotations.map(ink=>ink.color),[blue.color,yellow.color]);
+  assert.deepEqual(reopened.pages[0].annotations.map(ink=>ink.points.map(point=>point.map(Math.round))),
+    [blue.points,yellow.points]);
+  const second=await exportNotability(reopened);
+  assert.equal(second.nativeStrokes,2);
+  const reopenedAgain=await importNotability(await unzip(second.bytes),model.name);
+  assert.equal(reopenedAgain.pages[0].annotations.length,2);
+  assert.deepEqual(reopenedAgain.pages[0].annotations.map(ink=>ink.blend),[false,false]);
+});
+
 test('PDF export keeps links aligned on rotated pages with offset media boxes',async()=>{
   const original=await PDFDocument.create();
   const first=original.addPage([200,300]);
@@ -750,6 +804,27 @@ test('Notability keeps ink before an image, including on a reordered sheet', asy
   assert.equal(line.color,ink.color);
 });
 
+test('Notability keeps late StarNote under-content ink below overlapping native images', async()=>{
+  const png=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
+  const image={kind:'image',bytes:png,rect:[30,20,70,60]};
+  const marker={...stroke([[10,40],[90,40]],[8,8],'#ffcc00',0.4),behindContent:true};
+  const pen=stroke([[15,40],[85,40]],[2,2],'#000000',1);
+  const doc=documentModel('StarNote underlay',[sheet([120,100],null,[image,pen,marker])]);
+  doc.sourceFormat='starnote';
+  const output=await exportNotability(doc);
+  const trace=new Map(output.objectEncoding.map(item=>[item.modelObject,item.method]));
+  assert.equal(trace.get(1),'native-layer');
+  assert.equal(trace.get(2),'native-layer');
+  assert.equal(trace.get(3),'pdf-background');
+  const reopened=await importNotability(await unzip(output.bytes),doc.name);
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.kind),['image','stroke']);
+  const {pdf}=reopened.pages[0].paper;
+  const operators=pdf.context.enumerateIndirectObjects().map(([,object])=>object)
+    .filter(object=>String(object.dict?.get(PDFName.of('Subtype')))==='/Form')
+    .map(form=>new TextDecoder().decode(decodePDFRawStream(form).decode())).join('\n');
+  assert.match(operators,/1 0\.8 0 rg/);
+});
+
 test('Notability keeps overlapping predecessors in the PDF and independent ink editable', async()=>{
   const line=(a,b,color)=>stroke([a,b],[3,3],color,1);
   const under=line([10,30],[32,30],'#ff0000');
@@ -1050,32 +1125,71 @@ test('A failed export reports the unrecognized source object on the companion PD
   const inkLayer=[...files.keys()].find(path=>path.includes('/FNPages/') && new Wire(files.get(path)).all(3).length);
   const imagePath=[...files.keys()].find(path=>path.includes('/Objects/Images/'));
   assert.ok(inkLayer && imagePath);
+  const sourceImageId=(await importFreeNotes(files,model.name)).pages[1].annotations[0].sourceId;
   files.set(inkLayer,concat([files.get(inkLayer),field(4,field(1,'unrecognized-object'))]));
-  files.set(imagePath,Uint8Array.of(1));
-  const file=new File([zipStore([...files])],'Mixed failure.freenotes');
   const pdf=await PDFDocument.create();
   pdf.addPage([321,456]).drawRectangle({x:15,y:30,width:37,height:9});
-  pdf.addPage([321,456]);
-  const appearancePdf=new Blob([await pdf.save()]);
-  await assert.rejects(convert(file,'starnote',{appearancePdf}),error=>{
-    const {report}=error;
+  const secondPage=pdf.addPage([321,456]);
+  const blankCompanion=new Blob([await pdf.save()]);
+  const archiveFile=()=>new File([zipStore([...files])],'Mixed failure.freenotes');
+  files.set(imagePath,Uint8Array.of(1));
+  await assert.rejects(convert(archiveFile(),'starnote',{appearancePdf:blankCompanion}),({report})=>{
     assert.equal(report.status,'failed');
-    assert.equal(report.pages,2);
-    assert.equal(report.visualPreservation,'failed');
     assert.equal(report.appearancePages,undefined);
-    assert.deepEqual(report.failureObjects.map(({page,type})=>[page,type]),[[1,'FreeNotes 对象'],[2,'image']]);
-    assert.equal(report.failureObjects[0].sourceObjectId,'unrecognized-object');
-    assert.match(report.failureObjects[0].reason,/无法识别对象内容/);
+    assert.deepEqual(report.failureObjects.map(({page,type,sourceObjectId})=>[page,type,sourceObjectId]),
+      [[1,'FreeNotes 对象','unrecognized-object'],[2,'FreeNotes 图片',sourceImageId],
+        [2,'FreeNotes 手写 PDF',undefined]]);
+    assert.match(report.failureObjects[1].reason,/图片头或尺寸无效/);
     return true;
   });
+  files.delete(imagePath);
+  const file=archiveFile();
+  await assert.rejects(convert(file,'starnote'),error=>{
+    assert.equal(error.report.visualPreservation,'failed');
+    assert.deepEqual(error.report.failureObjects.map(({page,type})=>[page,type]),[[1,'FreeNotes 对象'],[2,'FreeNotes 图片']]);
+    assert.equal(error.report.failureObjects[0].sourceObjectId,'unrecognized-object');
+    assert.equal(error.report.failureObjects[1].sourceObjectId,sourceImageId);
+    return true;
+  });
+  await assert.rejects(convert(file,'goodnotes',{appearancePdf:blankCompanion}),({report})=>{
+    assert.deepEqual(report.failureObjects.map(({page,type})=>[page,type]),
+      [[1,'FreeNotes 对象'],[2,'FreeNotes 图片'],[2,'FreeNotes 手写 PDF']]);
+    assert.match(report.error,/对应页没有绘制内容/);
+    return true;
+  });
+  secondPage.drawImage(await pdf.embedPng(bytes),{x:25,y:381,width:50,height:50});
+  const appearancePdf=new Blob([await pdf.save()]);
+  const withAppearance=await convert(file,'goodnotes',{appearancePdf});
+  assert.deepEqual(withAppearance.report.appearancePages.map(({page})=>page),[1,2]);
+  assert.deepEqual(withAppearance.report.failureObjects,[]);
+  assert.deepEqual(withAppearance.report.appearancePages.flatMap(({objects})=>objects.map(({sourceObjectId})=>sourceObjectId)),
+    ['unrecognized-object',sourceImageId]);
+  const reopened=await importGoodNotes(await unzip(withAppearance.bytes),model.name);
+  assert.deepEqual(reopened.pages.map(({size})=>size),[[321,456],[321,456]]);
+  assert.ok(reopened.pages.every(page=>page.paper && !page.annotations.length));
+  files.set(imagePath,bytes.subarray(0,bytes.length-12));
+  await assert.rejects(convert(archiveFile(),'starnote'),({report})=>{
+    const issue=report.failureObjects[1];
+    assert.equal(issue.sourceObjectId,sourceImageId);
+    assert.match(issue.reason,/图片数据不完整/);
+    return true;
+  });
+  const recovered=await convert(archiveFile(),'starnote',{appearancePdf});
+  assert.equal(recovered.report.appearancePages[1].objects[0].sourceObjectId,sourceImageId);
+  assert.match(recovered.report.appearancePages[1].objects[0].reason,/图片数据不完整/);
+  const starNote=await importStarNote(await unzip(recovered.bytes),model.name);
+  assert.equal(starNote.pages.length,2);
+  assert.ok(starNote.pages.every(({size:[width,height]})=>Math.abs(width-321)<1e-6 && Math.abs(height-456)<1e-6));
+  assert.ok(starNote.pages.every(page=>page.paper && !page.annotations.length));
 });
 
 test('FreeNotes reports a missing image and can retain its page from a companion PDF', async()=>{
-  const pdf=await readPdf(await matrixPdf);
   const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
   const image={kind:'image',bytes,rect:[25,25,75,75]};
-  const model=documentModel('Missing image',pdf.getPages().map((page,index)=>
-    sheet(pageSize(page),{pdf,index},index===1?[image]:[])));
+  const model=documentModel('Missing image',[
+    sheet([321,456],null,[stroke([[12,20],[40,35]],[2,2],'#1740a0',1)]),
+    sheet([321,456],null,[image]),
+  ]);
   const archive=await exportFreeNotes(model);
   const files=await unzip(archive.bytes);
   const asset=[...files.keys()].find(path=>path.includes('/Objects/Images/') && path.endsWith('.png'));
@@ -1088,13 +1202,17 @@ test('FreeNotes reports a missing image and can retain its page from a companion
     assert.equal(error.report.visualPreservation,'failed');
     assert.deepEqual(error.report.failureObjects,[{
       page:2,type:'FreeNotes 图片',reason:'缺少图片资源，无法确认 PDF 底图包含该图片',
+      sourceObjectId:reimported.pages[1].annotations[0].sourceId,
     }]);
     return true;
   });
-  const companion=await readPdf(await matrixPdf);
+  const companion=await PDFDocument.create();
+  companion.addPage([321,456]).drawRectangle({x:18,y:38,width:32,height:8});
+  companion.addPage([321,456]);
   const imageRef=await companion.embedPng(bytes);
   companion.getPage(1).drawImage(imageRef,{x:25,y:25,width:50,height:50});
-  const result=await convert(file,'goodnotes',{appearancePdf:new Blob([await companion.save()])});
+  const appearanceBytes=await companion.save();
+  const result=await convert(file,'goodnotes',{appearancePdf:new Blob([appearanceBytes])});
   const [fallback]=result.report.appearancePages;
   assert.equal(fallback.page,2);
   assert.equal(fallback.flattenedObjects,1);
@@ -1106,6 +1224,12 @@ test('FreeNotes reports a missing image and can retain its page from a companion
   const {pdf:appearance,index}=reopened.pages[1].paper;
   const contents=appearance.getPage(index).node.Contents().asArray();
   assert.ok(contents.some(ref=>Buffer.from(decodePDFRawStream(appearance.context.lookup(ref)).decode()).toString().includes(' Do')));
+  assert.equal(result.report.modelObjects.stroke,1);
+  assert.equal(result.report.nativeObjects.stroke,1);
+  assert.equal(result.report.pdfBackgroundObjects,1);
+  assert.equal(reopened.pages[0].annotations.length,1);
+  assert.equal(reopened.pages[0].annotations[0].kind,'stroke');
+  assert.ok(result.report.objectEncoding.some(entry=>entry.page===1 && entry.method==='native-layer'));
 });
 
 test('Notability preserves both image and ink stacking orders and image opacity', async()=>{
@@ -1296,6 +1420,27 @@ test('StarNote recordings and interactive tape can be selected independently',as
       assert.ok(Math.max(...xs)-Math.min(...xs)>5);
     }
   }
+});
+
+test('Notability keeps a solid rectangular StarNote tape in the PDF by default',async()=>{
+  const pen=stroke([[20,20],[60,20]],[2,2],'#000000',1);
+  const tape={...stroke([[20,75],[60,75]],[10,10],'#90dedd',1),
+    tapeRect:[20,70,60,80],tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const doc=documentModel('Rectangular tape',[sheet([200,300],null,[pen,tape])]);
+  doc.sourceFormat='starnote';
+  const out=await exportNotability(doc);
+  const reopened=await importNotability(await unzip(out.bytes),doc.name);
+  assert.equal(out.nativeStrokes,1);
+  assert.equal(reopened.pages[0].annotations.length,1);
+  assert.equal(out.flattenedObjects,1);
+  assert.equal(out.objectEncoding[1].method,'pdf-background');
+  assert.match(out.objectEncoding[1].reason,/矩形边界/);
+  const {pdf,index}=reopened.pages[0].paper;
+  const streams=pdf.getPage(index).node.Contents().asArray().map(ref=>{
+    const stream=pdf.context.lookup(ref);
+    return Buffer.from(stream.dict.has(PDFName.of('Filter'))?decodePDFRawStream(stream).decode():stream.getContents()).toString();
+  }).join('\n');
+  assert.match(streams,/20 -230 m\s+60 -230 l\s+60 -220 l\s+20 -220 l/);
 });
 
 test('StarNote Goodnotes tape preserves separate controls without tagging adjacent pen strokes',async()=>{

@@ -1,6 +1,6 @@
 import {starPrimitive} from './starnote-geometry.js';
 import {tapePaths} from './starnote-ink.js';
-import {imageSize} from './image-size.js';
+import {hasCompletePictureData,imageSize} from './image-size.js';
 import {frame, freeText} from './objects.js';
 import {readPlist, writePlist, UID, PlistReal} from './plist.js';
 import md5 from './vendor/md5.js';
@@ -838,9 +838,19 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       let item;
       if (obj.data(7).length) {
         const asset=obj.sub(7).sub(2);
-        const bytes = files.get(root+'Objects/Images/'+asset.text(2)+'.'+asset.text(3));
+        const extension=asset.text(3);
+        const bytes = files.get(root+'Objects/Images/'+asset.text(2)+'.'+extension);
         if (!bytes?.length) {
           throw objectFailure(pageNumber,'FreeNotes 图片','缺少图片资源，无法确认 PDF 底图包含该图片');
+        }
+        if (/^(png|jpe?g)$/i.test(extension)) {
+          if (!imageSize(bytes)) {
+            throw objectFailure(pageNumber,'FreeNotes 图片','图片头或尺寸无效，无法读取原图片');
+          }
+          // Older notes may contain PNGs that render despite a bad chunk CRC.
+          if (!hasCompletePictureData(bytes,bytes[0]===255?'jpg':'png',{verifyChecksum:false})) {
+            throw objectFailure(pageNumber,'FreeNotes 图片','图片数据不完整，无法读取原图片');
+          }
         }
         item = {kind:'image',bytes,rect:frame(x,y,w,h),rotation};
       } else {
@@ -865,9 +875,9 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     const addObject = (raw, fullPage = false) => {
       try { readObject(raw, fullPage); }
       catch (error) {
-        if (!appearancePdf || !error.objectIssue) throw error;
+        if (!error.objectIssue) throw error;
         const record = new Wire(raw);
-        const sourceObjectId = record.sub(2).sub(1).text(1) || record.text(1);
+        const sourceObjectId = error.objectIssue.sourceObjectId || record.sub(2).sub(1).text(1) || record.text(1);
         appearanceIssues.push({...error.objectIssue,...(sourceObjectId ? {sourceObjectId} : {})});
       }
     };
@@ -937,7 +947,6 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         } catch (error) {
           const failure = objectFailure(pageNumber,'FreeNotes 笔迹',error.message);
           if (sourceObjectId) failure.objectIssue.sourceObjectId = sourceObjectId;
-          if (!appearancePdf) throw failure;
           appearanceIssues.push(failure.objectIssue);
         }
       }
@@ -1028,15 +1037,15 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   try {
     for (const raw of entries) await readPage(raw);
   } catch (error) {
-    const masks = [...appearancePages.flatMap(page => page.objects), ...appearanceIssues];
-    if (masks.length) error.objectIssues = error.objectIssue ? [...masks, error.objectIssue] : masks;
-    if (masks.length || error.objectIssue?.type === 'FreeNotes 手写 PDF') error.pageCount = entries.length;
+    const issues = [...appearancePages.flatMap(page => page.objects), ...appearanceIssues];
+    if (issues.length) error.objectIssues = error.objectIssue ? [...issues, error.objectIssue] : issues;
+    if (issues.length || error.objectIssue?.type === 'FreeNotes 手写 PDF') error.pageCount = entries.length;
     throw error;
   }
   if (appearanceIssues.length) {
     const {page,type,reason} = appearanceIssues[0];
     const failure = objectFailure(page,type,reason);
-    failure.message += '。如需保留页面外观，请在自由笔记中将当前笔记导出为包含手写的 PDF，再上传该 PDF 进行转换。';
+    failure.message += '。错误页码 '+[...new Set(appearanceIssues.map(issue=>issue.page))].join('、')+'；请在自由笔记中将当前笔记导出为包含手写的 PDF，添加到当前文件行的手写 PDF 栏后重试。';
     failure.objectIssues = appearanceIssues;
     failure.pageCount = entries.length;
     throw failure;

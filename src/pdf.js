@@ -174,7 +174,7 @@ function pagePoint(page, [u,v]) {
 
 async function embedPicture(pdf, bytes) {
   if (bytes[0] === 137) return pdf.embedPng(bytes);
-  if (bytes[0] === 255 && bytes[1] === 216) return pdf.embedJpg(bytes.slice());
+  if (bytes[0] === 255 && bytes[1] === 216) return pdf.embedJpg(Uint8Array.from(bytes));
   const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
   const box = (type, start, end) => {
     for (let at=start; at+8<=end;) {
@@ -497,7 +497,23 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
     for (const [index,item] of ordered) {
       try {
         for (const ink of displayPaths(item)) {
+          if (ink.kind==='stroke' && ink.tapeRect && ink.tapePattern==='TAPE_FILL_STYLE_PURE_COLOR') {
+            const [left,top,right,bottom]=ink.tapeRect;
+            const corners=[[left,top],[right,top],[right,bottom],[left,bottom]].map(point);
+            const path=corners.map((p,i)=>(i?'L ':'M ')+p.x+' '+(-p.y)).join(' ')+' Z';
+            output.drawSvgPath(path,{x:0,y:0,color:rgbHex(ink.color),opacity:ink.opacity});
+            continue;
+          }
           if (ink.kind==='shape') {
+            // Use the same outline as freehand ink for an unfilled native rectangle.
+            // PDF viewers can snap thin stroked rectangles to the pixel grid.
+            if (ink.notabilityShape && ['rectangle','square'].includes(ink.shapeType) &&
+                ink.closed && !ink.path && ink.line==='solid' && ink.width>0 &&
+                ink.opacity===1 && !ink.fillOpacity && ink.reviewPattern===undefined) {
+              const scale=Math.min(display[0]/page.size[0],display[1]/page.size[1]);
+              output.pushOperators(inkPath([...ink.points,ink.points[0]],point,()=>ink.width*scale/2,rgbHex(ink.color)));
+              continue;
+            }
             const points=ink.points.map(point);
             const path=ink.path ? ink.path.map(command => command.code + ' ' + command.points.map(pos=>{const p=point(pos);return p.x+' '+(-p.y);}).join(' ')).join(' ')
               : points.map((p,i)=>(i?'L ':'M ')+p.x+' '+(-p.y)).join(' ')+(ink.closed?' Z':'');

@@ -184,7 +184,7 @@ async function addObject(row,page,files,root,points,warnings) {
     });
     // Only mark an intact single feature. A dash or a projected edge must
     // not be mistaken for the entire figure by a native shape exporter.
-    if(collection.features.length===1 && target.length===start+1 && target[start].kind==='stroke' &&
+    if(collection.features.length===1 && target.length===start+1 &&
         !collection.features[0].properties?.lineStyle?.dashLineIntervals?.length) {
       target[start].starGeometry=collection.universalShapeType;
     }
