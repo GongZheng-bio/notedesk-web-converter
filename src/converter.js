@@ -13,6 +13,7 @@ import {importStarNote} from './starnote.js';
 import {exportStarNote} from './starnote-export.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {sourceKind, targets} from './formats.js';
+import {importOneNote} from './onenote.js';
 
 const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote], starnote: [importStarNote, exportStarNote]};
 export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName} from './formats.js';
@@ -116,7 +117,8 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
     .map(item=>[item.targetObjectId??item.sourceId,item]))) : [];
   const objectIssues=[];
   const strokeComparison={comparedRecords:0,comparedPoints:0,uncomparedRecords:0,
-    maxPositionDeltaPt:null,maxWidthDeltaPt:null,maxPositionSample:null,maxWidthSample:null};
+    maxPositionDeltaPt:null,maxWidthDeltaPt:null,maxPositionSample:null,maxWidthSample:null,
+    attributeDifferences:[]};
   for (const {direct, ...record} of trackedStrokes) {
     const actual=strokesByPage[record.page-1]?.get(record.targetObjectId);
     if (!actual) {
@@ -132,6 +134,16 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
     }
     strokeComparison.comparedRecords++;
     strokeComparison.comparedPoints+=actual.points.length;
+    const sourceAttributes={color:original.color??'#000000',opacity:original.opacity??1,blend:!!original.blend,
+      brush:original.brush??'standard-ink',line:original.line??'solid'};
+    const targetAttributes={color:actual.color??'#000000',opacity:actual.opacity??1,blend:!!actual.blend,
+      brush:actual.brush??'standard-ink',line:actual.line??'solid'};
+    for (const key of Object.keys(sourceAttributes)) {
+      if (sourceAttributes[key]!==targetAttributes[key]) strokeComparison.attributeDifferences.push({
+        page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,targetObjectId:record.targetObjectId,
+        property:key,before:sourceAttributes[key],after:targetAttributes[key],
+      });
+    }
     for (const [i,[x,y]] of actual.points.entries()) {
       const [sourceX,sourceY]=original.points[i];
       const width=actual.width*(actual.widthFactors?.[i]??1);
@@ -166,7 +178,10 @@ export async function convert(file, target, options) {
     error.report={version:1,status:'failed',...failureState,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
       editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'},
       failureObjects:[...(appearancePages??[]).flatMap(page=>page.objects),...exportIssues],pageMismatches:error.pageMismatches??[],error:error.message,
-      readbackVerification:state.readbackVerification??'not-run',appVerification:'not-tested'};
+      readbackVerification:state.readbackVerification==='failed'
+        ? {status:'failed',pageMismatches:error.pageMismatches??[],objectIssues:exportIssues}
+        : 'not-run',
+      appVerification:'not-tested'};
     throw error;
   }
 }
@@ -190,6 +205,9 @@ async function runConversion(file,target,options,state) {
     } else if (options?.editablePdf) {
       await liftPdfObjects(model,pdf,options);
     }
+  } else if (source === 'onenote') {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    model = importOneNote(bytes, name);
   } else {
     const archive=await unzip(file);
     if (source==='freenotes' && options?.appearancePdf) {
@@ -264,7 +282,7 @@ async function runConversion(file,target,options,state) {
   delete state.readbackVerification;
   const encodedObjects=objectEncoding?.reduce((n,item)=>n+item.targetObjects.length,0)??null;
   const tracedPdfObjects=objectEncoding?.filter(item=>item.method==='pdf-background'||item.method==='pdf-layer').length;
-  const flattened=tracedPdfObjects==null
+  const flattened=tracedPdfObjects===undefined
     ? (target==='pdf'?total+appearanceObjects:output.flattenedObjects==null?null:output.flattenedObjects+appearanceObjects)
     : tracedPdfObjects+(output.appearancePages?.length?0:appearanceObjects);
   const report={version:1,status:'exported',...state,
@@ -274,7 +292,8 @@ async function runConversion(file,target,options,state) {
     ...(appearancePages ? {appearancePages} : {}),
     ...(output.pdfLinkTargetPagesAdded?.length ? {pdfLinkTargetPagesAdded:output.pdfLinkTargetPagesAdded} : {}),
     ...(model.pdfInkFallbacks?.length ? {pdfInkFallbacks:model.pdfInkFallbacks} : {}),
-    pdfLayerObjects:flattened,approximateObjects:output.approximateObjects??null,
+    pdfLayerObjects:flattened,
+    approximateObjects:output.approximateObjects??null,
     unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:[],widthUnit:'page-pt',widthChanges,widthQuantization,
     adjustedStrokeObjects:countWidthObjects(widthChanges),
     ...(target==='freenotes'?{

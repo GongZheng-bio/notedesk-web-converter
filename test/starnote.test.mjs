@@ -701,6 +701,9 @@ test('Goodnotes → StarNote maps a fine pen and pencil without widening the fin
   assert.equal(result.report.brushMappingObjects,1);
   assert.deepEqual(result.report.brushChanges.map(({page,object,from,to})=>({page,object,from,to})),
     [{page:1,object:2,from:'fine-pen',to:'ballpoint'}]);
+  const attributeDifferences=result.report.readbackVerification.strokeComparison.attributeDifferences;
+  assert.deepEqual(attributeDifferences.map(({property,before,after})=>({property,before,after})),
+    [{property:'brush',before:'fine-pen',after:'standard-ink'}]);
 });
 
 test('StarNote writes both rails of a double line and uses the visible fine pen diameter', async () => {

@@ -393,6 +393,7 @@ test('MarginNote reports absent, empty and corrupt PDF resources',async()=>{
     else damaged.set('second.pdf',payload);
     await assert.rejects(convert(new File([zipStore([...damaged])],'background.marginpkg'),'pdf'),error=>{
       assert.equal(error.report.visualPreservation,'failed');
+      assert.equal(error.report.readbackVerification,'not-run');
       const [issue]=error.report.failureObjects;
       assert.equal(issue.page,page);
       assert.equal(issue.type,'MarginNote PDF 底图');
@@ -415,6 +416,7 @@ for (const [kind,label] of Object.entries({goodnotes:'Goodnotes',freenotes:'Free
       else damaged.delete(background);
       await assert.rejects(convert(new File([zipStore([...damaged])],name),'pdf'),error=>{
         assert.equal(error.report.visualPreservation,'failed');
+        assert.equal(error.report.readbackVerification,'not-run');
         const [issue]=error.report.failureObjects;
         assert.ok(issue.page===1 || issue.page===2);
         assert.equal(issue.type,label+' PDF 底图');
