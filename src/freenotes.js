@@ -933,6 +933,8 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           if (tool === 3) pen.brush = 'pencil';
           if (tool === 5) pen.brush = 'fine-pen';
           if (tool === 1 && style.num(3) === 2) pen.line = 'dashed';
+          // Snapped figures use a native geometry record but are rendered as paths in the model.
+          if (geometry) pen.freeNotesSnappedGeometry = true;
           if (geometry?.straight) {
             // These display parameters are stored in the same units as the centerline.
             const {decoration,spacing,fineWidth,dashLength,dashGap} = geometry;
