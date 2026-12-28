@@ -497,7 +497,7 @@ function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, snap=e
         y=previous ? previous[1]+(current[1]-previous[1])*t : current[1];
       const factor=variable ? (ink.widthFactors[i-1] ?? ink.widthFactors[i] ?? 1)+
         ((ink.widthFactors[i] ?? 1)-(ink.widthFactors[i-1] ?? ink.widthFactors[i] ?? 1))*t : 1;
-      const diameter=Math.max(minDiameter,width*factor*scale), index=at/51;
+      const diameter=factor<=0 ? 0 : Math.max(minDiameter,width*factor*scale), index=at/51;
       points[at++]=18;points[at++]=49;
       points[at++]=10;points[at++]=18;fixed(9,x*scale);fixed(17,y*scale);
       points[at++]=26;points[at++]=18;fixed(9,diameter);fixed(17,diameter);
@@ -1200,7 +1200,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       if(marginPen || goodPen) {
         const encode=d=>Math.max(minimum,d,2+d/2);
         const peak=ink.width*scale, encoded=encode(peak);
-        const factors=ink.widthFactors?.map(f=>encode(peak*f)/encoded);
+        const factors=ink.widthFactors?.map(f=>f<=0 ? 0 : encode(peak*f)/encoded);
         penAdjusted=encoded!==peak || Boolean(factors?.some((f,i)=>Math.abs(f-ink.widthFactors[i])>1e-9));
         ink={...ink,width:encoded/scale,widthFactors:factors};
       }
@@ -1228,12 +1228,17 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       const snap=model.sourceFormat==='starnote' || ink.goodnotesStraight?freeSnap(ink,scale):undefined;
       if(snap && sourceItem.kind==='stroke') nativeShapes++;
       const previousWidthChanges=widthChanges.length;
-      recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,encoded,minimum/scale);
+      const reportedWidth = {...encoded,width:1,widthFactors:encoded.points.map((_,index)=>{
+        const width=encoded.width*(encoded.widthFactors?.[index]??1);
+        return width<=0 ? 0 : Math.max(width,minimum/scale);
+      })};
+      recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,reportedWidth);
       // Report width changes at source points before inserting interpolated corner samples.
       if(ink.goodnotesStraight || (!snap && model.sourceFormat==='starnote' && ink.sourceType===40)) ink=preserveStarCorners(ink,scale);
       addNative(snap?'shape':ink.freeTape?'tape':'stroke', key=>freeStrokeObject(ink,scale,id,now,entries.length,minimum,snap,key));
       if (widthChanges.length>previousWidthChanges) {
         const change=widthChanges.at(-1);
+        change.minimum=minimum/scale;
         change.minimumAppliedPoints=change.after.reduce((count,width,index)=>count+Number(
           change.before[index]<change.minimum-1e-8 && Math.abs(width-change.minimum)<1e-8
         ),0);

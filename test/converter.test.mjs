@@ -2440,3 +2440,24 @@ test('FreeNotes preserves StarNote underlays and translucent pen without substit
   const modes=gs.entries().map(([,state])=>String(pdf.context.lookup(state).get(PDFName.of('BM'))));
   assert.deepEqual(modes,['/Multiply','undefined']);
 });
+
+test('FreeNotes keeps zero-width pressure tips while calibrating StarNote pen samples',async()=>{
+  const ink={...stroke([[10,20],[20,20],[30,20],[40,20]],[0,.5,1,3],'#123456',1),width:3,widthFactors:[0,1/6,1/3,1]};
+  const source=documentModel('Pressure tips',[sheet([610,900],null,[ink])]);
+  source.sourceFormat='starnote';
+  const output=await exportFreeNotes(source);
+  const restored=await importFreeNotes(await unzip(output.bytes),'Pressure tips');
+  assert.equal(restored.pages[0].annotations.length,1);
+  const [actual]=restored.pages[0].annotations;
+  assert.equal(actual.points[0][0],ink.points[0][0]);
+  assert.equal(actual.points.at(-1)[0],ink.points.at(-1)[0]);
+  const widths=actual.widthFactors.map(factor=>actual.width*factor);
+  assert.equal(widths[0],0);
+  assert.ok(Math.max(...widths)>2);
+  assert.deepEqual(output.widthChanges[0].before,[0,.5,1,3]);
+  assert.deepEqual(widths.map(n=>n.toFixed(8)),output.widthChanges[0].after.map(n=>n.toFixed(8)));
+  assert.equal(output.widthChanges[0].after[0],0);
+  assert.ok(output.widthChanges[0].after[1]>0);
+  assert.ok(output.widthChanges[0].after[2]>1.4);
+  assert.ok(output.widthChanges[0].after[3]>2.9);
+});
