@@ -477,8 +477,10 @@ async function goodNotesTapeAppearance(model, appearancePdf) {
 }
 
 export async function exportStarNote(model, {appearancePdf}={}) {
-  const goodNotesAppearance=model.sourceFormat==='goodnotes';
-  if (goodNotesAppearance) model=await goodNotesTapeAppearance(model,appearancePdf);
+  const suppliedTapeAppearance=model.sourceFormat==='goodnotes'
+    ? await goodNotesTapeAppearance(model,appearancePdf) : model;
+  const tapeAppearancePages=suppliedTapeAppearance===model ? undefined : suppliedTapeAppearance.appearancePages;
+  model=suppliedTapeAppearance;
   const doc=identifier(), revision=identifier(), time=Date.now(), pageInfoMap={}, pageNameList=[], files=[];
   files.push([doc+'/'+doc+'.png',coverPng]);
   const objectEncoding=[], widthQuantization=[], widthChanges=[], brushChanges=[], resources=[], omittedPageLinks=[];
@@ -519,7 +521,20 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   for (const page of reusablePdfs.keys()) {
     if (linkedPdfs.has(page.paper.pdf)) reusablePdfs.delete(page);
   }
-  const groupPdf=page=>linkedPdfs.get(page.paper?.pdf)??page.paper?.pdf;
+  // Companion pages can link to a page whose editable contents still come
+  // from the notebook. Group that page's own paper (or a blank page) with
+  // the companion PDF so makePdf can remap the destination.
+  const companionTargets=new Map();
+  for (const {page} of model.appearancePages??[]) {
+    const paper=model.pages[model.pageOrder[page-1]-1]?.paper;
+    if (!paper) continue;
+    let targets=companionTargets.get(paper.pdf);
+    if (!targets) companionTargets.set(paper.pdf,targets=new Set());
+    for (const index of pdfLinkTargetPages(paper.pdf,[paper.index])) targets.add(index);
+  }
+  const linkedCompanion=page=>companionTargets.get(page.linkSource?.pdf)?.has(page.linkSource.index)
+    ? page.linkSource.pdf : undefined;
+  const groupPdf=page=>linkedCompanion(page)??linkedPdfs.get(page.paper?.pdf)??page.paper?.pdf;
   const groups=new Map(), groupSlots=new Map();
   for (const [index,physical] of model.pageOrder.entries()) {
     const page=model.pages[physical-1];
@@ -549,10 +564,10 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     const rect={left:0,top:0,right:page.size[0]*units,bottom:page.size[1]*units};
     const templatePath='template/json/'+id+'.template_json';
     let contentType='geo_layout', contentPath='/document/'+doc+'/'+templatePath, contentPageId=id;
-    if (page.paperTemplate || page.paper || pdfObjects.length) {
+    if (page.paperTemplate || page.paper || pdfObjects.length || linkedCompanion(page)) {
       const group=groups.get(groupPdf(page));
       try {
-        const original=pdfObjects.length ? null : reusablePdfs.get(page);
+        const original=pdfObjects.length || linkedCompanion(page) ? null : reusablePdfs.get(page);
         const resourceKey=original ?? group ?? page;
         let filename=pdfResources.get(resourceKey);
         if (!filename) {
@@ -755,7 +770,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   for (const trace of recordingEncoding.filter(item=>item.status==='omitted')) {
     warnings.push('第 '+trace.object+' 段录音未导出：'+trace.reason);
   }
-  return {bytes,appearancePages:goodNotesAppearance?model.appearancePages:undefined,
+  return {bytes,appearancePages:tapeAppearancePages,
     pdfLinkTargetPagesAdded:model.pdfLinkTargetPagesAdded,nativeStrokes:nativeStrokes-nativeTapes,nativeImages,nativeShapes,nativeText,nativeTags,nativeTapes,objectEncoding,widthQuantization,
     widthChanges,brushChanges,approximateObjects,fontSubstitutions,flattenedObjects,pdfBackgroundPages,pdfBackgrounds,omittedLinks,omittedPageLinks,
     nativeRecordings,recordingEncoding,warnings};
