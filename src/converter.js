@@ -13,7 +13,6 @@ import {importStarNote} from './starnote.js';
 import {exportStarNote} from './starnote-export.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {sourceKind, targets} from './formats.js';
-import {importOneNote} from './onenote.js';
 
 const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote], starnote: [importStarNote, exportStarNote]};
 export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName} from './formats.js';
@@ -205,9 +204,6 @@ async function runConversion(file,target,options,state) {
     } else if (options?.editablePdf) {
       await liftPdfObjects(model,pdf,options);
     }
-  } else if (source === 'onenote') {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    model = importOneNote(bytes, name);
   } else {
     const archive=await unzip(file);
     if (source==='freenotes' && options?.appearancePdf) {
@@ -307,7 +303,6 @@ async function runConversion(file,target,options,state) {
     ...(output.recordingEncoding?{recordingEncoding:output.recordingEncoding}:{}),
     omittedSourceRecordings:omittedSourceRecordings.map(({page,sourceId,reason})=>({page,sourceObjectId:sourceId,reason})),
     ...(model.omittedAttachments ? {omittedAttachments:model.omittedAttachments} : {}),
-    ...(model.attachments ? {attachments:model.attachments.map(({bytes,...attachment})=>({...attachment,byteLength:bytes?.length??0}))} : {}),
     ...(output.omittedLinks===undefined?{}:{omittedLinks:output.omittedLinks,omittedPageLinks:output.omittedPageLinks}),
     pagesWithPdfBackground:model.pages.filter(page=>page.paper).length,
     ...(source==='marginpkg'?{marginNoteLayout:{sourcePdfPages:model.sourcePages,heightUnit:'page-pt',
