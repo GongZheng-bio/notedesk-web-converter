@@ -17,6 +17,48 @@ import {sourceKind, targets} from './formats.js';
 const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote], starnote: [importStarNote, exportStarNote]};
 export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName} from './formats.js';
 
+async function readExportedModel(bytes,target,name) {
+  if (target==='pdf') {
+    const pdf=await readPdf(bytes);
+    return documentModel(name,pdf.getPages().map((page,index)=>sheet(pageSize(page),{pdf,index})));
+  }
+  const identifiedNote=target==='note'||target==='starnote' ? await identifyNoteArchive(bytes) : null;
+  const archive=await unzip(bytes);
+  if (target==='note') {
+    if (identifiedNote!=='note') throw Error('导出文件重新识别为 '+(identifiedNote??'未知格式'));
+  } else if (target==='starnote') {
+    if (identifiedNote!=='starnote') throw Error('导出文件重新识别为 '+(identifiedNote??'未知格式'));
+  }
+  if (target==='starnote') return importStarNote(archive,name,{collectObjectFailures:true});
+  return target==='marginpkg'
+    ? adapters[target][0](archive,name,{linkedPdf:true})
+    : adapters[target][0](archive,name);
+}
+
+async function verifyExportReadback(bytes,target,name,model,objectEncoding) {
+  const restored=await readExportedModel(bytes,target,name);
+  const pages=restored.pages.map(page=>page.size);
+  const expected=(model.pageOrder??model.pages.map((_,index)=>index+1)).map(page=>model.pages[page-1].size);
+  if (pages.length!==expected.length) throw Error('导出回读页数不一致，预期 '+expected.length+' 页，实际 '+pages.length+' 页');
+  const mismatches=[];
+  for (let index=0;index<expected.length;index++) {
+    if (expected[index].some((value,axis)=>Math.abs(value-pages[index][axis])>0.02)) {
+      mismatches.push({page:index+1,expected:expected[index],actual:pages[index]});
+    }
+  }
+  if (mismatches.length) throw Object.assign(Error('导出回读页面尺寸不一致'),{pageMismatches:mismatches});
+  const trackedStrokes=objectEncoding?.flatMap(trace=>trace.targetObjects
+    .filter(item=>item.kind==='stroke' && item.targetObjectId)
+    .map(item=>({page:item.page,type:'笔迹',sourceObjectId:trace.sourceObjectId,
+      targetObjectId:item.targetObjectId,reason:'未在导出笔记的对应页回读到此笔迹'})))??[];
+  if (trackedStrokes.length) {
+    const idsByPage=restored.pages.map(page=>new Set(page.annotations.filter(item=>item.points?.length).map(item=>item.targetObjectId??item.sourceId)));
+    const objectIssues=trackedStrokes.filter(item=>!idsByPage[item.page-1]?.has(item.targetObjectId));
+    if (objectIssues.length) throw Object.assign(Error('导出回读缺少 '+objectIssues.length+' 条笔迹记录'),{objectIssues});
+  }
+  return {status:'passed',format:target,pages:pages.length,pageSizes:pages,matchedStrokeRecords:trackedStrokes.length,modelObjects:restored.pages.reduce((count,page)=>count+page.annotations.length,0)};
+}
+
 export async function convert(file, target, options) {
   const state={source:sourceKind(file.name),target};
   try { return await runConversion(file,target,options,state); }
@@ -25,8 +67,8 @@ export async function convert(file, target, options) {
     const exportIssues=error.objectIssues??(error.objectIssue?[error.objectIssue]:[]);
     error.report={version:1,status:'failed',...failureState,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
       editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'},
-      failureObjects:[...(appearancePages??[]).flatMap(page=>page.objects),...exportIssues],error:error.message,
-      readbackVerification:'not-run',appVerification:'not-tested'};
+      failureObjects:[...(appearancePages??[]).flatMap(page=>page.objects),...exportIssues],pageMismatches:error.pageMismatches??[],error:error.message,
+      readbackVerification:state.readbackVerification??'not-run',appVerification:'not-tested'};
     throw error;
   }
 }
@@ -119,6 +161,9 @@ async function runConversion(file,target,options,state) {
     const replaced=output.appearancePages.flatMap(({page})=>backgroundTrace(page,model.pageOrder[page-1]));
     objectEncoding=[...objectEncoding,...replaced].sort((a,b)=>a.page-b.page || a.modelObject-b.modelObject);
   }
+  state.readbackVerification='failed';
+  const readback=await verifyExportReadback(output.bytes??output,target,name,model,objectEncoding);
+  delete state.readbackVerification;
   const encodedObjects=objectEncoding?.reduce((n,item)=>n+item.targetObjects.length,0)??null;
   const tracedPdfObjects=objectEncoding?.filter(item=>item.method==='pdf-background'||item.method==='pdf-layer').length;
   const flattened=tracedPdfObjects==null
@@ -155,13 +200,15 @@ async function runConversion(file,target,options,state) {
           insertedSpace:page.marginNoteGaps}] : [])}}:{}),
     ...(output.pdfBackgroundPages===undefined?{}:{exportedPdfBackgroundPages:output.pdfBackgroundPages}),
     ...(pdfBackgrounds ? {pdfBackgrounds} : {}),
-    visualPreservation:'not-compared',readbackVerification:'not-run',appVerification:'not-tested',
+    visualPreservation:'not-compared',readbackVerification:readback,appVerification:'not-tested',
     editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'}, warnings};
   const details=[
     '转换模型对象 '+total+' 个（笔迹 '+modelObjects.stroke+'、文本 '+modelObjects.text+'、图片 '+modelObjects.image+'、图形 '+modelObjects.shape+'）',
     (encodedObjects===null?'原生对象 '+nativeTotal+' 个':'原生对象写入 '+encodedObjects+' 条记录（含拆分）')+(flattened>0?'，合入 PDF 底图 '+flattened+' 个':''),
     (state.unidentifiedObjects===undefined?'未识别对象未全面统计':'未识别对象 '+state.unidentifiedObjects+' 个')+'。视觉效果及选择、擦除和编辑能力未完成实际软件验证',
+    '输出已重新解析并核对 '+readback.pages+' 页的页面尺寸，回读模型对象 '+readback.modelObjects+' 个',
   ];
+  if (readback.matchedStrokeRecords) details.push('按页核对 '+readback.matchedStrokeRecords+' 条笔迹记录');
   if (output.nativeCards) details.push(output.nativeCards+' 个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中');
   if (output.pdfBackgroundPages>0) details.push(output.pdfBackgroundPages+' 页带有导出的 PDF 底图');
   if (output.pdfBackgrounds?.length) {

@@ -452,6 +452,10 @@ test('Goodnotes → StarNote exports a distinct .note archive and reads back nat
   assert.equal(result.report.objectEncoding[0].targetObjects[0].targetObjectId,actual.sourceId);
   assert.equal(result.report.adjustedStrokeObjects,0);
   assert.equal(result.report.quantizedStrokeObjects,1);
+  assert.deepEqual(result.report.readbackVerification,{
+    status:'passed',format:'starnote',pages:2,pageSizes:[[320,460],[460,320]],matchedStrokeRecords:1,modelObjects:1,
+  });
+  assert.equal(result.report.appVerification,'not-tested');
   assert.match(result.note,/1 个笔迹对象有编码精度差异/);
 });
 

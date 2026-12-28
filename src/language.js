@@ -87,6 +87,10 @@ function detail(value) {
   }
   const unknown = value.match(/^未识别对象 (\d+) 个。视觉效果及选择、擦除和编辑能力未完成实际软件验证$/);
   if (unknown) return unknown[1] + ' unrecognized objects. Appearance, selection, erasing and editing have not been verified in the target app.';
+  const readback = value.match(/^输出已重新解析并核对 (\d+) 页的页面尺寸，回读模型对象 (\d+) 个$/);
+  if (readback) return 'Re-imported output, checked dimensions for ' + readback[1] + ' pages and read ' + readback[2] + ' model objects.';
+  const strokes = value.match(/^按页核对 (\d+) 条笔迹记录$/);
+  if (strokes) return 'Matched ' + strokes[1] + ' stroke records by page.';
   const appearance = value.match(/^第 (\d+(?:、\d+)*) 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹$/);
   if (appearance) return 'The supplied PDF replaces the following pages because of partial erasure masks: ' + appearance[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check that the PDF shows the ink as it appeared after erasing.';
   const unresolved = value.match(/^第 (\d+(?:、\d+)*) 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象$/);
