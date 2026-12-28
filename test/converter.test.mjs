@@ -437,6 +437,31 @@ for(const a of Object.keys(formats)) {
       const mappings=report.readbackVerification.pdfBackgroundMappings;
       assert.deepEqual(mappings.map(({page,sourcePage})=>[page,sourcePage]),[[1,1],[2,2]]);
       assert.ok(mappings.every(({resourcePage})=>Number.isInteger(resourcePage) && resourcePage>0));
+      if (b==='goodnotes') {
+        const files=await unzip(bytes);
+        assert.equal(report.exportedPdfBackgroundPages,2);
+        assert.equal(new Set(mappings.map(({resource})=>resource)).size,2);
+        for (const [index,{resource,resourcePage}] of mappings.entries()) {
+          assert.match(resource,/^attachments\//);
+          assert.equal(resource,report.pdfBackgrounds[index].resource);
+          assert.equal(resourcePage,1);
+          assert.equal((await readPdf(files.get(resource))).getPageCount(),1);
+        }
+      }
+      if (b==='freenotes') {
+        const files=await unzip(bytes);
+        const resource=mappings[0].resource;
+        assert.match(resource,/^PDFs\/[^/]+\.pdf$/);
+        assert.deepEqual(mappings.map(m=>[m.resource,m.resourcePage]),[[resource,1],[resource,2]]);
+        assert.equal(report.exportedPdfBackgroundPages,2);
+        const paper=[...files].find(([path])=>path.endsWith('/'+resource))[1];
+        assert.equal((await readPdf(paper)).getPageCount(),2);
+        if (a==='pdf') {
+          assert.deepEqual(paper,await matrixPdf);
+          assert.deepEqual(report.readbackVerification.originalPdfVerifiedPages,[1,2]);
+          assert.ok(report.pdfBackgrounds.every(entry=>entry.method==='original-bytes'));
+        }
+      }
     }
     await checkMatrixPaper(b,bytes);
   });
@@ -616,6 +641,10 @@ test('FreeNotes legacy grid is shared paper, separate from the page objects', as
   assert.ok(records.every(record => record.sub(5).sub(5).text(5) === paperId && !record.data(4).length));
   assert.equal((await readPdf([...files].find(([name]) => name.endsWith('/'+paperId+'.pdf'))[1])).getPageCount(),1);
   const reopened = await importFreeNotes(files,model.name);
+  assert.deepEqual(reopened.pages.map(page=>[page.paper.resource,page.paper.index]),
+    [[`PDFs/${paperId}.pdf`,0],[`PDFs/${paperId}.pdf`,0]]);
+  assert.deepEqual(result.pdfBackgrounds,[1,2].map(page=>({page,resource:`PDFs/${paperId}.pdf`,
+    resourcePage:1,method:'rebuilt',flattenedObjects:0})));
   assert.deepEqual(reopened.pages.map(page => page.annotations.find(item=>item.kind==='text').text),['脂','糖']);
   assert.deepEqual(reopened.pages[1].annotations.find(item=>item.kind==='image').bytes,picture.bytes);
   const ink = reopened.pages[1].annotations.filter(item=>item.kind==='stroke');

@@ -70,6 +70,7 @@ const counts = new Map(Object.entries({
   '条铅笔或细线使用自由笔记的对应笔刷，笔宽和深浅可能有差异':'strokes mapped to FreeNotes brushes (width and tone may vary)',
   '条虚线或点线已拆成笔迹段':'dashed or dotted lines split into segments', '个轮廓图形已转为笔迹':'outlines converted to strokes',
   '个复杂图形已转为独立图片，图形节点无法编辑':'complex shapes converted to images with fixed outlines',
+  '个 StarNote SVG 对象已按位图保留，路径无法单独编辑，详见报告':'StarNote SVG objects kept as bitmap images with fixed paths. See the report.',
   '个字使用本地字体转成独立图片，不能直接改字':'characters rendered as non-editable images', '条胶带按原路径铺印花并转成独立图片':'patterned tapes converted to images',
   '个 Goodnotes 带文字的形状已拆成形状和文本框':'Goodnotes labels separated from shapes', '条对象连线已近似绘制':'approximated connectors',
   '条双线各写入两条可编辑笔迹':'double lines split into editable strokes', '张大图保留像素尺寸并重新编码为高质量 JPEG':'images re-encoded as full-resolution JPEGs',
@@ -99,6 +100,8 @@ function detail(value) {
   if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum width difference ' + comparison[4] + ' pt, including width adjustments.';
   const minimum = value.match(/^(\d+) 个笔迹对象的 (\d+) 个极细采样点由 ([\d.]+) pt 调至 ([\d.]+) pt，详见报告$/);
   if (minimum) return minimum[2] + ' very fine sample points across ' + minimum[1] + ' strokes changed from ' + minimum[3] + ' pt to ' + minimum[4] + ' pt.';
+  const starAppearance=value.match(/^第 ([\d、]+) 页改用提供的 StarNote 整页 PDF，页内对象不可单独编辑，尚未逐对象核对外观$/);
+  if (starAppearance) return 'Pages '+starAppearance[1].replaceAll('、',', ')+' use the supplied StarNote PDF. Individual editing is unavailable on those pages and their appearance has yet to be compared.';
   const uncompared = value.match(/^([0-9]+) 条已回读的笔迹未逐点对照$/);
   if (uncompared) return uncompared[1] + ' matched stroke records were left out of the point-by-point comparison.';
   const appearance = value.match(/^第 (\d+(?:、\d+)*) 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹$/);

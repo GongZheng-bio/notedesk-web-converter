@@ -65,6 +65,9 @@ function labelRow(row) {
   if (row.appearanceLabel) row.appearanceLabel.textContent = row.kind==='goodnotes'
     ? (en ? 'Optional PDF of this Goodnotes notebook with all pages in order and the desired tape appearance'
       : '可选：同一本 Goodnotes 笔记的 PDF，须包含全部页面、保持页序并显示所需的胶带状态')
+    : row.kind==='starnote'
+    ? (en ? 'Optional PDF exported from this StarNote notebook with all objects visible and all pages in order'
+      : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序')
     : en
     ? 'Optional PDF of this same FreeNotes notebook, exported with handwriting and all pages in order'
     : '可选：同一份自由笔记导出的手写 PDF，须包含全部页面并保持原页序';
@@ -188,7 +191,7 @@ async function append(files) {
     const download = element('a', '下载', 'download');
     select.value = defaultTarget(kind, selectedTarget);
     const row = {file, kind, select, remove, download, reportLink, status, target:select.value, result:null};
-    if (kind==='freenotes' || kind==='goodnotes') {
+    if (['freenotes','goodnotes','starnote'].includes(kind)) {
       const label=element('label','');
       row.appearanceInput=label;
       label.hidden=kind==='goodnotes' && row.target!=='starnote';
@@ -269,7 +272,7 @@ $('convert').addEventListener('click', async () => {
     showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
     updateRow(row, '转换中…');
     try {
-      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.kind==='freenotes'||row.target==='starnote'?row.appearancePdf?.files[0]:undefined,editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.appearanceInput && !row.appearanceInput.hidden ? row.appearancePdf.files[0] : undefined,editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
       if (run !== generation) return;
       const name = outputName(row.file.name, row.target, used);
       const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});

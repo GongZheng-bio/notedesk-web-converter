@@ -2,7 +2,7 @@ import {exportHiNote} from './hinote-export.js';
 import {importHiNote} from './hinote.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
-import {makePdfWithLinkReport, readPdf, pageSize, sameBytes} from './pdf.js';
+import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, sameBytes, samePdfPage} from './pdf.js';
 import {sheet, documentModel, objectFailure} from './model.js';
 import {importFreeNotes, exportFreeNotes} from './freenotes.js';
 
@@ -35,17 +35,17 @@ async function readExportedModel(bytes,target,name) {
     : adapters[target][0](archive,name);
 }
 
-function verifyPdfBackgroundMappings(model,restored,backgrounds) {
-  const mappedPages=[];
+function verifyPdfBackgroundMappings(model,restored,backgrounds,readbackMappings) {
   const originalPdfVerifiedPages=[];
   const objectIssues=[];
   const comparedResources=new Map();
   for (const {page,resource,resourcePage,method} of backgrounds ?? []) {
     const sourcePage=model.pageOrder[page-1];
     const source=model.pages[sourcePage-1]?.paper;
+    const mapping=readbackMappings.get(page);
     const actual=restored.pages[page-1]?.paper;
     let reason;
-    if (!actual || actual.resource!==resource || actual.index+1!==resourcePage) {
+    if (!mapping || mapping.resource!==resource || mapping.resourcePage!==resourcePage) {
       reason='导出回读的 PDF 底图资源或页码与导出计划不一致';
     } else if (method==='original-bytes') {
       if (!source?.originalBytes || !actual.originalBytes) reason='无法回读原始 PDF 底图字节';
@@ -58,13 +58,10 @@ function verifyPdfBackgroundMappings(model,restored,backgrounds) {
       }
     }
     if (reason) objectIssues.push({page,sourcePage,type:'PDF 底图',reason});
-    else {
-      mappedPages.push({page,sourcePage,resource,resourcePage});
-      if (method==='original-bytes') originalPdfVerifiedPages.push(page);
-    }
+    else if (method==='original-bytes') originalPdfVerifiedPages.push(page);
   }
   if (objectIssues.length) throw Object.assign(Error(objectIssues[0].reason),{objectIssues});
-  return {mappedPages,originalPdfVerifiedPages};
+  return originalPdfVerifiedPages;
 }
 
 async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds) {
@@ -85,7 +82,7 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
   for (const trace of objectEncoding??[]) {
     if (trace.method==='pdf-background' || trace.method==='pdf-layer') generatedBackgroundPages.add(trace.page);
   }
-  const verifiedPdfBackgroundPages=[];
+  const verifiedPdfBackgroundPages=new Map();
   // A standalone PDF has no separate background reference to verify.
   for (const [index,page] of (target==='pdf'?[]:restored.pages).entries()) {
     const sourcePage=model.pageOrder?.[index]??index+1;
@@ -94,19 +91,14 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
     if (paper?.pdf && Number.isInteger(paper.index) && paper.index>=0 && paper.index<paper.pdf.getPageCount()) {
       if (expectedBackground) {
         backgroundPages.push(index+1);
-        verifiedPdfBackgroundPages.push({page:index+1,sourcePage,resource:paper.resource??null,resourcePage:paper.index+1});
+        verifiedPdfBackgroundPages.set(index+1,{page:index+1,sourcePage,resource:paper.resource??null,resourcePage:paper.index+1});
       }
     } else if (expectedBackground) {
       missingBackgrounds.push({page:index+1,sourcePage,type:'PDF 底图',reason:'导出回读缺少有效的 PDF 底图页引用'});
     }
   }
   if (missingBackgrounds.length) throw Object.assign(Error('导出回读缺少 PDF 底图'),{objectIssues:missingBackgrounds});
-  const {mappedPages,originalPdfVerifiedPages}=verifyPdfBackgroundMappings(model,restored,pdfBackgrounds);
-  const missingMappings=(pdfBackgrounds??[]).filter(entry=>!verifiedPdfBackgroundPages.some(actual=>
-    actual.page===entry.page && actual.resource===entry.resource && actual.resourcePage===entry.resourcePage));
-  if (missingMappings.length) throw Object.assign(Error('导出 PDF 底图映射未能全部回读核对'),{objectIssues:missingMappings.map(entry=>({
-    page:entry.page,sourcePage:model.pageOrder[entry.page-1],type:'PDF 底图',reason:'报告中的底图资源或资源页未在导出文件中回读到',
-  }))});
+  const originalPdfVerifiedPages=verifyPdfBackgroundMappings(model,restored,pdfBackgrounds,verifiedPdfBackgroundPages);
   const trackedStrokes=objectEncoding?.flatMap(trace=>trace.targetObjects
     .filter(item=>item.kind==='stroke' && item.targetObjectId)
     .map(item=>({page:item.page,type:'笔迹',sourceObjectId:trace.sourceObjectId,
@@ -166,7 +158,7 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
   }
   return {status:'passed',format:target,pages:pages.length,pageSizes:pages,matchedStrokeRecords:trackedStrokes.length,
     ...(backgroundPages.length ? {pdfBackgroundReferencePages:backgroundPages} : {}),
-    ...(verifiedPdfBackgroundPages.length ? {pdfBackgroundMappings:verifiedPdfBackgroundPages} : {}),
+    ...(verifiedPdfBackgroundPages.size ? {pdfBackgroundMappings:[...verifiedPdfBackgroundPages.values()]} : {}),
     ...(originalPdfVerifiedPages.length ? {originalPdfVerifiedPages} : {}),
     ...(trackedStrokes.length ? {strokeComparison} : {}),
     modelObjects:restored.pages.reduce((count,page)=>count+page.annotations.length,0),
@@ -191,6 +183,43 @@ export async function convert(file, target, options) {
   }
 }
 
+async function preserveStarNotePages(model, file, issues) {
+  const pdf=await readPdf(new Uint8Array(await file.arrayBuffer()));
+  const type='StarNote 外观 PDF';
+  if (pdf.getPageCount()!==model.pages.length) throw objectFailure(null,type,'PDF 页数与原笔记不一致');
+  const byPage=new Map();
+  for (const issue of issues) {
+    if (!byPage.has(issue.page)) byPage.set(issue.page,[]);
+    byPage.get(issue.page).push(issue);
+  }
+  const replacements=[];
+  for (const [index,page] of model.pages.entries()) {
+    const reference=pdf.getPage(index), number=index+1;
+    if (pageSize(reference).some((size,axis)=>Math.abs(size-page.size[axis])>0.5)) {
+      throw objectFailure(number,type,'页面尺寸或方向与原笔记不一致');
+    }
+    const objects=byPage.get(number);
+    if (!objects) continue;
+    try {
+      if (page.paper && await samePdfPage(page.paper,pdf,index)) throw Error('提供的 PDF 对应页与原底图相同');
+      const blank=isBlankPdfContent(reference);
+      const foldedAnnotationCount=foldPdfAnnotationAppearances(reference,undefined,{preserveLinks:true});
+      if (blank && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
+      replacements.push({page:number,objects,foldedAnnotations:foldedAnnotationCount>0,
+        foldedAnnotationCount,flattenedObjects:page.annotations.length+objects.length});
+    } catch (error) { throw objectFailure(number,type,error.message); }
+  }
+  for (const [index,page] of model.pages.entries()) {
+    if (byPage.has(index+1)) {
+      model.pages[index]={...sheet(page.size,{pdf,index}),...(page.paper ? {linkSource:page.paper} : {})};
+    } else {
+      page.linkSource={pdf,index};
+    }
+  }
+  model.originalPdf=null;
+  model.appearancePages=replacements;
+}
+
 async function runConversion(file,target,options,state) {
   let source=state.source;
   if (!file.size) throw Error('文件为空，请选择有内容的文件');
@@ -203,9 +232,8 @@ async function runConversion(file,target,options,state) {
   if (source === 'pdf') {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const pdf = await readPdf(bytes);
-    model = documentModel(name, pdf.getPages().map((page, index) => sheet(pageSize(page), {pdf,index})), bytes);
+    model = documentModel(name, pdf.getPages().map((page, index) => sheet(pageSize(page), {pdf,index,originalBytes:bytes})), bytes);
     if (target==='starnote') {
-      for (const page of model.pages) page.paper.originalBytes=bytes;
       model.warnings=[options?.editablePdf ? 'StarNote 暂不提取 PDF 对象，已保留完整 PDF 底图' : '已保留完整 PDF 底图'];
     } else if (options?.editablePdf) {
       await liftPdfObjects(model,pdf,options);
@@ -230,10 +258,22 @@ async function runConversion(file,target,options,state) {
     if (unresolved.length) {
       const issues=unresolved.map(item=>({page:item.page,type:'StarNote 对象 '+item.sourceType,
         sourceObjectId:item.sourceId,reason:item.reason}));
-      const first=issues[0];
-      const error=objectFailure(first.page,first.type,first.reason);
-      error.objectIssues=issues;
-      throw error;
+      if (source==='starnote' && options?.appearancePdf && issues.every(issue=>model.pages[issue.page-1])) {
+        try { await preserveStarNotePages(model,options.appearancePdf,issues); }
+        catch (error) {
+          error.objectIssues=[...issues,...(error.objectIssue ? [error.objectIssue] : [])];
+          throw error;
+        }
+        state.appearancePages=model.appearancePages;
+        for (const item of unresolved) item.representation='companion-pdf-page';
+        const pages=model.appearancePages.map(page=>page.page).join('、');
+        model.warnings.push('第 '+pages+' 页改用提供的 StarNote 整页 PDF，页内对象不可单独编辑，尚未逐对象核对外观');
+      } else {
+        const first=issues[0];
+        const error=objectFailure(first.page,first.type,first.reason);
+        error.objectIssues=issues;
+        throw error;
+      }
     }
   }
   let exportOptions;
@@ -267,6 +307,7 @@ async function runConversion(file,target,options,state) {
   const pdfBackgrounds=output.pdfBackgrounds?.map(entry=>({...entry,
     flattenedObjects:entry.flattenedObjects+(appearanceCounts.get(entry.page)??0)}));
   const parsedRecordings=model.recordings?.length??0;
+  const rasterizedSvgObjects=model.sourceObjects?.filter(item=>item.representation==='rasterized-svg').length??0;
   const exportedRecordings=output.nativeRecordings??0;
   const omittedSourceRecordings=model.omittedRecordings ??
     (model.sourceObjects??[]).filter(item=>item.kind==='recording' && item.status==='omitted');
@@ -318,6 +359,7 @@ async function runConversion(file,target,options,state) {
     quantizedStrokeObjects:new Set(widthQuantization.map(({page,object})=>page+'/'+object)).size,
     brushChanges,brushMappingObjects:output.brushChanges?new Set(brushChanges.map(({page,object})=>page+'/'+object)).size:null,
     fontSubstitutions:output.fontSubstitutions??null,omittedRecordings,
+    ...(rasterizedSvgObjects ? {rasterizedSvgObjects} : {}),
     recordingCounts:{parsed:parsedRecordings,exported:exportedRecordings,omittedAtImport:omittedSourceRecordings.length},
     ...(output.recordingEncoding?{recordingEncoding:output.recordingEncoding}:{}),
     omittedSourceRecordings:omittedSourceRecordings.map(({page,sourceId,reason})=>({page,sourceObjectId:sourceId,reason})),
@@ -342,6 +384,7 @@ async function runConversion(file,target,options,state) {
   ];
   if (readback.readbackObjectKinds) details.push('回读对象分类：笔迹 '+readback.readbackObjectKinds.stroke+'、文本 '+readback.readbackObjectKinds.text+'、图片 '+readback.readbackObjectKinds.image+'、图形 '+readback.readbackObjectKinds.shape);
   if (readback.readbackRecordings) details.push('回读录音 '+readback.readbackRecordings+' 段');
+  if (rasterizedSvgObjects) details.push(rasterizedSvgObjects+' 个 StarNote SVG 对象已按位图保留，路径无法单独编辑，详见报告');
   if (readback.matchedStrokeRecords) details.push('按页核对 '+readback.matchedStrokeRecords+' 条笔迹记录');
   if (readback.pdfBackgroundReferencePages) details.push('回读确认 '+readback.pdfBackgroundReferencePages.length+' 页有有效的 PDF 底图引用');
   const comparison=readback.strokeComparison;

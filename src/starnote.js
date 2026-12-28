@@ -236,9 +236,10 @@ async function addObject(row,page,files,root,points,warnings) {
     const path=json(row,14).relativePath?.split('/').pop();
     let bytes=files.get(root+'resource/data/'+path);
     if (!bytes) throw Error('StarNote 图片缺失');
-    if (/\.svg$/i.test(path)) bytes=await vectorImage(bytes);
+    const rasterizedSvg=/\.svg$/i.test(path);
+    if (rasterizedSvg) bytes=await vectorImage(bytes);
     if (!bytes || !imageSize(bytes)) return '图片编码无法读取或当前环境不能渲染该图片';
-    target.push({kind:'image',rect:[rect[0]*scale,rect[1]*scale,rect[2]*scale,rect[3]*scale],bytes});
+    target.push({kind:'image',rect:rect.map(value=>value*scale),bytes,...(rasterizedSvg ? {rasterizedSvg} : {})});
     if (type===41 || type===42) warnings.add('摘录转为图片，未保留跳转');
   } else if (type===16 || type===45 || type===48 || type===33) {
     const style=json(row,9), tag=type===45;
@@ -391,7 +392,8 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
         if (reason) warnings.add(reason);
         const emitted=page?.annotations.slice(start)??[];
         for(const item of emitted) Object.assign(item,{sourceId:source.sourceId,sourceType:source.sourceType,sourceGroup:source.sourceGroup});
-        const trace={...source,kind,status,reason,outputs:emitted.length};
+        const trace={...source,kind,status,reason,outputs:emitted.length,
+          ...(emitted.some(item=>item.rasterizedSvg) ? {representation:'rasterized-svg'} : {})};
         sourceObjects.push(trace);
         if (reference) references.push({...reference,trace});
       }
@@ -412,6 +414,7 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
     const image=referenceTargets.get(ref.pageId).get(ref.shapeId);
     if (image) {
       item.bytes=image.bytes;
+      if (image.rasterizedSvg) trace.representation='rasterized-svg';
       continue;
     }
     const reason=image===null?'跨页引用对应多张图片':'跨页引用未找到对应图片';

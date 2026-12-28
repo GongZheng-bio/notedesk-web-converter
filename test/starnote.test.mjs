@@ -150,6 +150,60 @@ test('StarNote blocks export and rolls back a geometry object with an unknown vi
   }
 });
 
+test('StarNote uses a supplied full-page PDF for an unresolved object and keeps the other page editable',async()=>{
+  const {PDFDocument,StandardFonts,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
+  const {importFreeNotes}=await import('../src/freenotes.js');
+  const {english}=await import('../src/language.js');
+  const pageInfoMap={a:{width:1000,height:1500},b:{width:1000,height:1500}};
+  const info=field(1,concat([field(12,jsonBytes({pageInfoMap})),field(20,jsonBytes({pageNameList:['a','b']}))]));
+  const row=(id,type,...rest)=>field(1,concat([field(1,id),field(12,type),
+    field(7,jsonBytes({left:50,top:50,right:300,bottom:150})),...rest]));
+  const caption=row('caption',16,field(9,jsonBytes({textSize:24,fontFace:'Helvetica'})),field(10,'Editable'));
+  const size=[1000,1500].map(n=>n*72/254);
+  const background=async({missingPage=false,wrongSize=false,blank=false,overlay=false}={})=>{
+    const pdf=await PDFDocument.create();
+    pdf.addPage(size);
+    if (!missingPage) {
+      const page=pdf.addPage(wrongSize ? [...size].reverse() : size);
+      if (!blank) page.drawText(overlay ? 'Unresolved object PDF appearance' : 'Source background',
+        {font:await pdf.embedFont(StandardFonts.Helvetica),x:20,y:100});
+    }
+    return pdf.save();
+  };
+  const sourcePaper=await background();
+  const virtual=field(1,concat([field(1,'b'),field(9,'import_pdf'),
+    field(10,'document/doc/resource/content/paper.pdf'),field(11,jsonBytes({pageIndex:1}))]));
+  const source=new File([zipStore([
+    ['doc/note/pb/note_info',info],['doc/virtual/page/pb/pages',virtual],['doc/resource/content/paper.pdf',sourcePaper],
+    ['doc/shape/a#x#1.zip',zipStore([['rows',caption]])],
+    ['doc/shape/b#x#1.zip',zipStore([['rows',concat([caption,row('unknown',999)])]])],
+  ])],'unknown.note');
+  for (const [bytes,reason] of [[sourcePaper,/与原底图相同/],
+    [await background({blank:true}),/没有绘制内容/],[await background({missingPage:true}),/页数/],
+    [await background({wrongSize:true}),/尺寸或方向/]]) {
+    await assert.rejects(convert(source,'freenotes',{appearancePdf:new File([bytes],'reference.pdf')}),({report})=>{
+      assert.equal(report.failureObjects[0].sourceObjectId,'unknown');
+      assert.equal(report.failureObjects[1].type,'StarNote 外观 PDF');
+      assert.match(report.failureObjects[1].reason,reason);
+      return true;
+    });
+  }
+  const result=await convert(source,'freenotes',{appearancePdf:new File([await background({overlay:true})],'reference.pdf')});
+  assert.equal(result.report.unidentifiedObjects,1);
+  assert.equal(result.report.pdfBackgroundObjects,2);
+  assert.equal(result.report.appearancePages[0].page,2);
+  assert.equal(result.report.appearancePages[0].objects[0].sourceObjectId,'unknown');
+  assert.equal(result.report.sourceObjects.find(item=>item.sourceId==='unknown').representation,'companion-pdf-page');
+  assert.match(english('2 页 · '+result.note),/Pages 2 use the supplied StarNote PDF/);
+  const restored=await importFreeNotes(await unzip(result.bytes),'unknown');
+  assert.equal(restored.pages[0].annotations[0].text,'Editable');
+  assert.equal(restored.pages[1].annotations.length,0);
+  const {pdf,index}=restored.pages[1].paper;
+  const content=pdf.getPage(index).node.Contents().asArray().map(ref=>
+    new TextDecoder().decode(decodePDFRawStream(pdf.context.lookup(ref)).decode())).join(' ');
+  assert.match(content,new RegExp(Buffer.from('Unresolved object PDF appearance').toString('hex'),'i'));
+});
+
 test('StarNote angles omit the closing edge while triangles keep it',()=>{
   const geometry={type:'Polyline',coordinates:[[[200,0],[0,200]],[[0,200],[200,200]],[[200,200],[200,0]]]};
   const features=[{geometry,properties:{strokeAttr:{enableColor:true}}}];
@@ -403,6 +457,26 @@ test('StarNote SVG round-trip preserves sliced viewBox geometry and stroke caps'
   assert.equal(output.report.pdfBackgroundObjects,0);
   assert.equal(output.report.visualPreservation,'not-compared');
   assert.equal(output.report.appVerification,'not-tested');
+});
+
+test('StarNote SVG attachments identify the loss of editable paths after export', {
+  skip: typeof OffscreenCanvas==='undefined' || typeof Path2D==='undefined',
+}, async () => {
+  const index=field(1,concat([field(12,jsonBytes({pageInfoMap:{p:{width:1000,height:1000}}})),
+    field(20,jsonBytes({pageNameList:['p']}))]));
+  const row=field(1,concat([field(1,'vector'),field(12,35),
+    field(7,jsonBytes({left:10,top:20,right:210,bottom:220})),
+    field(14,jsonBytes({relativePath:'asset.svg'}))]));
+  const svg=new TextEncoder().encode('<svg width="50" height="50"><circle cx="25" cy="25" r="24" fill="#123456"/></svg>');
+  const archive=zipStore([['doc/note/pb/note_info',index],['doc/resource/data/asset.svg',svg],
+    ['doc/shape/p#r#1.zip',zipStore([['rows',row]])]]);
+  const output=await convert(new File([archive],'vector.note'),'goodnotes');
+  const [source]=output.report.sourceObjects;
+  assert.deepEqual([source.page,source.sourceId,source.sourceType,source.representation],[1,'vector',35,'rasterized-svg']);
+  assert.equal(output.report.rasterizedSvgObjects,1);
+  assert.equal(output.report.unidentifiedObjects,0);
+  assert.equal(output.report.readbackVerification.readbackObjectKinds.image,1);
+  assert.match(output.note,/1 个 StarNote SVG 对象已按位图保留/);
 });
 
 test('StarNote reports SVG backgrounds with unsupported drawing instructions', async () => {
@@ -675,7 +749,7 @@ test('StarNote remaps a PDF link to the rebuilt destination page',async()=>{
   assert.ok(rebuilt.getPage(0).node.Contents());
 });
 
-test('FreeNotes → StarNote retains cross-page links in a rebuilt PDF',async()=>{
+test('FreeNotes → StarNote retains cross-page links and original PDF bytes',async()=>{
   const {PDFDocument,PDFName}=await import('../src/vendor/pdf-lib.mjs');
   const pdf=await PDFDocument.create();
   const first=pdf.addPage([320,460]);
@@ -684,10 +758,12 @@ test('FreeNotes → StarNote retains cross-page links in a rebuilt PDF',async()=
   first.node.addAnnot(pdf.context.register(pdf.context.obj({
     Type:'Annot',Subtype:'Link',Rect:[10,20,40,50],Dest:[second.ref,'Fit'],
   })));
-  const free=await convert(new File([await pdf.save()],'linked.pdf'),'freenotes');
+  const original=await pdf.save();
+  const free=await convert(new File([original],'linked.pdf'),'freenotes');
   const star=await convert(new File([free.bytes],'linked.freenotes'),'starnote');
   assert.equal(star.report.omittedLinks,0);
-  assert.deepEqual(star.report.pdfBackgrounds.map(page=>page.method),['rebuilt','rebuilt']);
+  assert.deepEqual(star.report.pdfBackgrounds.map(page=>page.method),['original-bytes','original-bytes']);
+  assert.deepEqual(star.report.readbackVerification.originalPdfVerifiedPages,[1,2]);
   assert.deepEqual(star.report.readbackVerification.pdfBackgroundReferencePages,[1,2]);
   assert.deepEqual(star.report.readbackVerification.pdfBackgroundMappings,[1,2].map(page=>({
     page,sourcePage:page,resource:'background-1.pdf',resourcePage:page,
@@ -695,6 +771,7 @@ test('FreeNotes → StarNote retains cross-page links in a rebuilt PDF',async()=
   const {pages}=await importStarNote(await unzip(star.bytes),'linked');
   const [start,end]=pages.map(page=>page.paper);
   assert.equal(start.pdf,end.pdf);
+  assert.deepEqual(start.originalBytes,original);
   assert.deepEqual([start.index,end.index],[0,1]);
   const entry=start.pdf.getPage(start.index).node.Annots().get(0);
   const link=start.pdf.context.lookup(entry);

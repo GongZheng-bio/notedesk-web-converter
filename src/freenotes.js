@@ -812,15 +812,18 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     if (!(scale > 0 && scale < 1e6)) throw Error('自由笔记页面比例无效');
     let paper = null, size;
     if (asset) {
+      const resource='PDFs/' + asset + '.pdf';
+      let originalBytes;
       try {
-        if (!papers.has(asset)) papers.set(asset, await readPdf(read('PDFs/' + asset + '.pdf')));
+        originalBytes=read(resource);
+        if (!papers.has(asset)) papers.set(asset, await readPdf(originalBytes));
       } catch (error) {
         throw objectFailure(pages.length+1,'FreeNotes PDF 底图',error.message);
       }
       const pdf = papers.get(asset);
       if (!Number.isInteger(index) || index < 0 || index >= pdf.getPageCount())
         throw objectFailure(pages.length+1,'FreeNotes PDF 底图','自由笔记底图页码无效');
-      paper = {pdf, index};
+      paper = {pdf, index, resource, originalBytes};
       const dimensions = row?.sub(1);
       size = attachedPdf || !dimensions ? pageSize(pdf.getPage(index)) : [dimensions.num(1), dimensions.num(2)];
     } else {
@@ -1057,7 +1060,10 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       else page.linkSource={pdf,index};
     });
   }
-  const model=documentModel(name,pages);
+  const candidate=pages[0].paper?.originalBytes;
+  const originalPdf=candidate && !appearancePages.length && pages.every(page=>page.paper?.originalBytes===candidate)
+    ? candidate : null;
+  const model=documentModel(name,pages,originalPdf);
   const audio = new Map([...files].filter(([path, bytes]) =>
     path.startsWith(root+'Records/') && bytes.length && /[.](m4a|wav|caf|mp3|aac)$/i.test(path)));
   model.recordings = [];
@@ -1400,7 +1406,13 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   const {bytes:paperPdf,omittedLinks,omittedPageLinks,warnings}=customGrid
     ? await makePdfWithLinkReport({...model,originalPdf:null,pages:background},[1])
     : await makePdfWithLinkReport({...model,pages:background});
-  include('PDFs/'+asset+'.pdf',paperPdf);
+  const resource='PDFs/'+asset+'.pdf';
+  include(resource,paperPdf);
+  const method=paperPdf===model.originalPdf ? 'original-bytes' : 'rebuilt';
+  const pdfBackgrounds=model.pageOrder.map((physical,index)=>({
+    page:index+1,resource,resourcePage:customGrid ? 1 : index+1,
+    method,flattenedObjects:background[physical-1].annotations.length,
+  }));
   include('document.dat',join([f(1,2),f(2,doc),f(4,join([...pages,f(2,state),f(5,customGrid ? 1 : 4)])),f(6,now),f(7,2)]));
   include('metadata.dat',join([f(1,doc),f(3,model.name),f(4,model.name),f(6,now),f(8,now),f(11,6)]));
   include('layout.dat',join([f(1,doc),real(2,width),...rows,...[...bands].map(([b,values])=>f(4,join([b?real(1,b*3000):empty,...values])))]));
@@ -1424,5 +1436,5 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (splitStrokes) warnings.push(splitStrokes + ' 条虚线或点线已拆成笔迹段');
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
-  return {...audio,bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
+  return {...audio,bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
 }
