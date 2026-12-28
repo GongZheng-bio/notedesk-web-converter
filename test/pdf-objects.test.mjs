@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PDFDocument,PDFName,degrees,rgb,decodePDFRawStream} from '../src/vendor/pdf-lib.mjs';
 import {convert} from '../src/converter.js';
-import {makePdf,readPdf} from '../src/pdf.js';
+import {makePdf,readPdf,samePdfPage} from '../src/pdf.js';
 import {documentModel,sheet} from '../src/model.js';
 import {liftPdfObjects} from '../src/pdf-objects.js';
 import {pageSize} from '../src/pdf.js';
@@ -11,6 +11,22 @@ import {importHiNote} from '../src/hinote.js';
 import {importGoodNotes} from '../src/goodnotes.js';
 import {importNotability} from '../src/notability.js';
 import {importFreeNotes} from '../src/freenotes.js';
+
+test('a re-encoded background is still the same PDF page', async()=>{
+  const source=await PDFDocument.create();
+  source.addPage([321,456]).drawLine({start:{x:10,y:20},end:{x:40,y:50}});
+  source.addPage([321,456]);
+  const original=await readPdf(await source.save());
+  const edited=await readPdf(await source.save());
+  const ref=edited.getPage(0).node.Contents().get(0);
+  const commands=decodePDFRawStream(edited.context.lookup(ref)).decode();
+  edited.context.assign(ref,edited.context.stream(commands));
+  edited.getPage(1).drawText('A different page');
+  assert.equal(await samePdfPage({pdf:original,index:0},await readPdf(await edited.save()),0),true);
+
+  edited.getPage(0).drawLine({start:{x:5,y:5},end:{x:50,y:50}});
+  assert.equal(await samePdfPage({pdf:original,index:0},await readPdf(await edited.save()),0),false);
+});
 
 test('PDF-backed images fail with object location when embedding would omit pages or annotations',async()=>{
   for (const annotated of [true,false]) {

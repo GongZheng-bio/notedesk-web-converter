@@ -30,6 +30,22 @@ export async function samePdfPage(left, right, rightIndex) {
     const pdf = await PDFDocument.create();
     const [page] = await pdf.copyPages(source, [index]);
     pdf.addPage(page);
+    // Compare page commands independently of how a PDF editor compressed them.
+    // Keep the copied resources and annotations in the comparison.
+    const content = page.node.Contents();
+    const streams = content instanceof PDFArray ? content.asArray() : content ? [page.node.get(PDFName.of('Contents'))] : [];
+    for (const ref of streams) {
+      const stream = pdf.context.lookup(ref);
+      if (!(ref instanceof PDFRef) || !(stream instanceof PDFRawStream)) continue;
+      try {
+        const bytes = decodePDFRawStream(stream).decode();
+        const dict = stream.dict.clone();
+        for (const key of ['Filter','DecodeParms','Length']) dict.delete(PDFName.of(key));
+        pdf.context.assign(ref,PDFRawStream.of(dict,bytes));
+      } catch {
+        // Unsupported encodings can still be compared as exact stored bytes.
+      }
+    }
     return pdf;
   };
   const pages = await Promise.all([isolate(left.pdf,left.index),isolate(right,rightIndex)]);
