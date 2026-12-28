@@ -51,6 +51,9 @@ export function readStarPageIndex(bytes, virtualPages = new Map()) {
   }
   if (!Array.isArray(ids) || !ids.length || ids.length > 3000 || new Set(ids).size !== ids.length ||
       !ids.every(id => typeof id === 'string' && id)) throw Error('StarNote 页序无效');
+  // StarNote can leave deleted pages in pageNameList after removing their dimensions.
+  ids = ids.filter(id => virtualPages.get(id)?.num(5) !== 1);
+  if (!ids.length) throw Error('StarNote 没有有效页面');
   const sizes = Object.create(null);
   for (const [i,id] of ids.entries()) {
     const width = dimension(metadata[id]?.width), height = dimension(metadata[id]?.height);

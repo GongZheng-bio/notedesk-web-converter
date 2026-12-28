@@ -33,8 +33,8 @@ function pointIndex(bytes) {
 }
 
 async function pdfPaper(row,files,root,cache) {
-  const prefix='/document/'+root+'resource/content/';
-  const path=row.text(10);
+  const prefix='document/'+root+'resource/content/';
+  const path=row.text(10).replace(/^[/]/,'');
   const filename=path.startsWith(prefix) ? path.slice(prefix.length) : '';
   if (!filename || /[/\\]/.test(filename) || filename==='.' || filename==='..') throw Error('PDF 底图路径无效');
   const bytes=files.get(root+'resource/content/'+filename);
@@ -72,10 +72,16 @@ async function paper(page,files,root,id,contentPath,warnings,pageNumber) {
   }
   const pdf=await PDFDocument.create(), p=pdf.addPage(page.size);
   const [width,height]=page.size;
-  p.drawRectangle({width,height,color:rgb(...[16,8,0].map(n=>((color>>>n)&255)/255))});
+  if (color>>>24) p.drawRectangle({width,height,opacity:alpha(color),color:rgb(...[16,8,0].map(n=>((color>>>n)&255)/255))});
   const resource=files.get(root+path);
   if (resource && ((path.endsWith("/template_cornell_wide_spacing.svg") && ruledPaper(p,resource)) ||
       (path.endsWith("/cover_simple_seal.svg") && sealCover(p,resource)))) {
+    page.paper={pdf,index:0};
+    return;
+  }
+  if (resource && imageSize(resource)) {
+    const bitmap=resource[0]===0x89 ? await pdf.embedPng(resource) : await pdf.embedJpg(resource);
+    p.drawImage(bitmap,{width,height});
     page.paper={pdf,index:0};
     return;
   }
@@ -225,26 +231,34 @@ async function addObject(row,page,files,root,points,warnings) {
       if(info.note) emit([[x-14,y-37],[x+14,y-37],[x+14,y-17],[x+3,y-17],[x,y-12],[x-3,y-17],[x-14,y-17],[x-14,y-37]],{...style,width:8});
     }
     warnings.add('摘录以范围线标注，未保留备注内容和跳转');
-  } else if ([19,35,41].includes(type)) {
+  } else if ([19,35,41,42].includes(type)) {
     const path=json(row,14).relativePath?.split('/').pop();
     let bytes=files.get(root+'resource/data/'+path);
     if (!bytes) throw Error('StarNote 图片缺失');
     if (/\.svg$/i.test(path)) bytes=await vectorImage(bytes);
     if (!bytes || !imageSize(bytes)) return '图片编码无法读取或当前环境不能渲染该图片';
     target.push({kind:'image',rect:[rect[0]*scale,rect[1]*scale,rect[2]*scale,rect[3]*scale],bytes});
-    if (type===41) warnings.add('摘录转为图片，未保留跳转');
-  } else if (type===16 || type===45) {
+    if (type===41 || type===42) warnings.add('摘录转为图片，未保留跳转');
+  } else if (type===16 || type===45 || type===48 || type===33) {
     const style=json(row,9), tag=type===45;
+    const link=type===33 ? json(row,10) : null;
+    if (type===33 && (link?.key!=='NOTE' || typeof link.docBean?.title!=='string')) throw Error('无法识别笔记链接');
     const tagData=tag ? json(row,10) : null;
-    const text=tag ? tagData.tagList.map(t=>'# '+t.content).join(' ') : row.text(10).replace(/\n$/,'');
+    const text=link ? link.docBean.title : tag ? tagData.tagList.map(t=>'# '+t.content).join(' ') : row.text(10).replace(/\n$/,'');
     if (!text) return '空文本框未保留';
     if (tag) {
       const [x,y,u,v]=rect;
       target.push({kind:'image',starTagPlate:true,rect:rect.map(q=>q*scale),bytes:await backplate(0xffffeb40,(u-x)/(v-y))});
       warnings.add('标签转为普通文字');
     }
-    target.push({kind:'text',text,rect:rect.map(v=>v*scale),fontSize:(tag?30:style.textSize)*scale,
-      fontKey:tag?'PingFangSC-Regular':style.fontFace,color:tag?'#bd9c28':hexColor(color),opacity:tag?1:alpha(color),
+    let fontSize=tag?30:style.textSize;
+    if (type===48 || link) {
+      const [x,y,u,v]=rect;
+      fontSize=Math.min(fontSize??Infinity,v-y,(u-x)/Array.from(text).length);
+      warnings.add(link?'笔记链接转为标题文字，未保留跳转':'手写识别文字转为普通文字，字体和间距可能有差异');
+    }
+    target.push({kind:'text',text,rect:rect.map(v=>v*scale),fontSize:fontSize*scale,
+      fontKey:tag || type===48 || link?'PingFangSC-Regular':style.fontFace,color:tag?'#bd9c28':hexColor(color),opacity:tag?1:alpha(color),
       bold:!!style.textBold,italic:!!style.textItalic,underline:!!style.textUnderline,align:tag?'center':'left',
       ...(tag?{starTag:{data:tagData,style,matrix:[a,b,c,d,e,f],color}}:{})});
   } else if (type===298997141) {
@@ -297,12 +311,14 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
     if (!points.has(id)) points.set(id,new Map());
     points.get(id).set(key,pointIndex(bytes));
   }
+  const references=[];
   let budget=256*1024**2;
   const order=new Map(ids.map((id,i)=>[id,i]));
   const objectArchives=[...files].filter(([path])=>path.startsWith(root+'shape/')&&path.endsWith('.zip')).sort(([a],[b])=>{const pa=a.split('/').pop().split('#'),pb=b.split('/').pop().split('#');return ((order.get(pa[0])??-1)-(order.get(pb[0])??-1))||((Number(pa[2])||0)-(Number(pb[2])||0))});
   for (const [path,bytes] of objectArchives) {
     if (!path.startsWith(root+'shape/')||!path.endsWith('.zip')) continue;
     const id=path.split('/').pop().split('#')[0], page=pages.get(id);
+    if (virtualPages.get(id)?.num(5)===1) continue;
     const pageNumber=page ? order.get(id)+1 : null;
     for (const raw of (await unzip(bytes)).values()) {
       if ((budget-=raw.length)<0) throw Error('StarNote 对象数据过大');
@@ -324,6 +340,18 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
             } else {
               status='omitted';
               reason='StarNote 录音资源缺失或为空';
+            }
+          } else if (page && source.sourceType===2000) {
+            const ref=json(row,26).shapeReferenceBean, {left,top,right,bottom}=json(row,7);
+            const rect=[left,top,right,bottom].map(n=>n*scale);
+            if (!ref?.shapeId || !ref.pageId || !rect.every(Number.isFinite) || !(left<right && top<bottom)) throw Error('跨页引用无效');
+            if (rect[2]<=0 || rect[3]<=0 || rect[0]>=page.size[0] || rect[1]>=page.size[1]) {
+              status='omitted';
+              reason='已忽略完全位于页面外的跨页引用';
+            } else {
+              const item={kind:'image',rect};
+              references.push({item,ref,pageNumber});
+              page.annotations.push(item);
             }
           } else if (page) {
             reason=await addObject(row,page,files,root,points.get(id)??new Map(),warnings);
@@ -348,6 +376,12 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
         sourceObjects.push({...source,kind,status,reason,outputs:emitted.length});
       }
     }
+  }
+  // A clipped image may refer forward to the following page. Keep its original drawing order.
+  for (const {item,ref,pageNumber} of references) {
+    const image=pages.get(ref.pageId)?.annotations.find(a=>a.sourceId===ref.shapeId && a.kind==='image' && a.sourceType!==2000);
+    if (!image?.bytes) throw objectFailure(pageNumber,'StarNote 跨页引用','未找到对应图片');
+    item.bytes=image.bytes;
   }
   for(const page of pages.values()) {
     const backs=new Map(page.annotations.filter(a=>a.sourceGroup && a.sourceType===298997141).map(a=>[a.sourceGroup,a]));

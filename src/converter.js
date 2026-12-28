@@ -21,9 +21,11 @@ export async function convert(file, target, options) {
   const state={source:sourceKind(file.name),target};
   try { return await runConversion(file,target,options,state); }
   catch (error) {
-    error.report={version:1,status:'failed',...state,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
+    const {appearancePages,...failureState}=state;
+    const exportIssues=error.objectIssues??(error.objectIssue?[error.objectIssue]:[]);
+    error.report={version:1,status:'failed',...failureState,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
       editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'},
-      failureObjects:error.objectIssues??(error.objectIssue?[error.objectIssue]:[]),error:error.message,
+      failureObjects:[...(appearancePages??[]).flatMap(page=>page.objects),...exportIssues],error:error.message,
       readbackVerification:'not-run',appVerification:'not-tested'};
     throw error;
   }
@@ -60,6 +62,7 @@ async function runConversion(file,target,options,state) {
   }
   model.sourceFormat ??= source;
   state.pages=model.pages.length;
+  if (model.appearancePages?.length) state.appearancePages=model.appearancePages;
   if (model.sourceObjects) {
     state.sourceObjects=model.sourceObjects;
     const unresolved=model.sourceObjects.filter(item=>item.status==='unrecognized' || item.status==='failed');
@@ -87,6 +90,9 @@ async function runConversion(file,target,options,state) {
   const nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
   const appearancePages=output.appearancePages??model.appearancePages;
   const appearanceObjects=appearancePages?.reduce((n,page)=>n+page.flattenedObjects,0)??0;
+  const appearanceCounts=new Map(appearancePages?.map(({page,flattenedObjects})=>[page,flattenedObjects]));
+  const pdfBackgrounds=output.pdfBackgrounds?.map(entry=>({...entry,
+    flattenedObjects:entry.flattenedObjects+(appearanceCounts.get(entry.page)??0)}));
   const parsedRecordings=model.recordings?.length??0;
   const exportedRecordings=output.nativeRecordings??0;
   const omittedSourceRecordings=model.omittedRecordings ??
@@ -108,6 +114,8 @@ async function runConversion(file,target,options,state) {
   let objectEncoding=target==='pdf' ? model.pageOrder.flatMap((sourcePage,index)=>backgroundTrace(index+1,sourcePage))
     : output.objectEncoding??null;
   if (output.appearancePages?.length && objectEncoding) {
+    const replacedPages=new Set(output.appearancePages.map(({page})=>page));
+    objectEncoding=objectEncoding.filter(item=>!replacedPages.has(item.page));
     const replaced=output.appearancePages.flatMap(({page})=>backgroundTrace(page,model.pageOrder[page-1]));
     objectEncoding=[...objectEncoding,...replaced].sort((a,b)=>a.page-b.page || a.modelObject-b.modelObject);
   }
@@ -146,7 +154,7 @@ async function runConversion(file,target,options,state) {
         ? [{page:index+1,originalHeight:page.originalHeight,modelHeight:page.size[1],
           insertedSpace:page.marginNoteGaps}] : [])}}:{}),
     ...(output.pdfBackgroundPages===undefined?{}:{exportedPdfBackgroundPages:output.pdfBackgroundPages}),
-    ...(output.pdfBackgrounds ? {pdfBackgrounds:output.pdfBackgrounds} : {}),
+    ...(pdfBackgrounds ? {pdfBackgrounds} : {}),
     visualPreservation:'not-compared',readbackVerification:'not-run',appVerification:'not-tested',
     editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'}, warnings};
   const details=[

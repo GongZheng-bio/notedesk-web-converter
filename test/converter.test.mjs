@@ -51,6 +51,8 @@ for (const withOriginalPaper of [false,true]) test('Goodnotes to StarNote retain
   const result=await convert(file,'starnote',{appearancePdf:new Blob([await pdf.save()])});
   assert.equal(result.report.pdfLayerObjects,1);
   assert.equal(result.report.pdfBackgroundObjects,1);
+  assert.equal(result.report.objectEncoding.filter(({page})=>page===2).length,1);
+  assert.deepEqual(result.report.pdfBackgrounds.map(({page,flattenedObjects})=>[page,flattenedObjects]),[[1,0],[2,1]]);
   assert.equal(result.report.nativeObjects.stroke,1);
   assert.equal(result.report.appearancePages[0].page,2);
   assert.equal(result.report.appearancePages[0].objects[0].type,'Goodnotes 胶带');
@@ -911,6 +913,11 @@ test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
     assert.deepEqual(result.report.appearancePages.map(row=>row.page),[1]);
     assert.equal(result.report.appearancePages[0].flattenedObjects,2);
     assert.equal(result.report.modelObjects.stroke,1);
+    assert.equal(result.report.pdfLayerObjects,['pdf','marginpkg'].includes(target)?3:2,target);
+    assert.equal(result.report.visualPreservation,'not-compared',target);
+    if (target==='starnote') {
+      assert.deepEqual(result.report.pdfBackgrounds.map(({page,flattenedObjects})=>[page,flattenedObjects]),[[1,2],[2,0]]);
+    }
     if (target==='pdf') {
       const pdf=await readPdf(result.bytes);
       assert.equal(pdf.getPageCount(),2);
@@ -1032,6 +1039,35 @@ test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
   }
   reference.removePage(1);
   await assert.rejects(convert(source,'note',{appearancePdf:new Blob([await reference.save()])}),/PDF 页数与原笔记不一致/);
+});
+
+test('A failed export reports the unrecognized source object on the companion PDF page',async()=>{
+  const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
+  const ink=stroke([[10,10],[40,20]],[2,2],'#000000',1);
+  const image={kind:'image',bytes,rect:[25,25,75,75]};
+  const model=documentModel('Mixed failure',[sheet([321,456],null,[ink]),sheet([321,456],null,[image])]);
+  const files=await unzip((await exportFreeNotes(model)).bytes);
+  const inkLayer=[...files.keys()].find(path=>path.includes('/FNPages/') && new Wire(files.get(path)).all(3).length);
+  const imagePath=[...files.keys()].find(path=>path.includes('/Objects/Images/'));
+  assert.ok(inkLayer && imagePath);
+  files.set(inkLayer,concat([files.get(inkLayer),field(4,field(1,'unrecognized-object'))]));
+  files.set(imagePath,Uint8Array.of(1));
+  const file=new File([zipStore([...files])],'Mixed failure.freenotes');
+  const pdf=await PDFDocument.create();
+  pdf.addPage([321,456]).drawRectangle({x:15,y:30,width:37,height:9});
+  pdf.addPage([321,456]);
+  const appearancePdf=new Blob([await pdf.save()]);
+  await assert.rejects(convert(file,'starnote',{appearancePdf}),error=>{
+    const {report}=error;
+    assert.equal(report.status,'failed');
+    assert.equal(report.pages,2);
+    assert.equal(report.visualPreservation,'failed');
+    assert.equal(report.appearancePages,undefined);
+    assert.deepEqual(report.failureObjects.map(({page,type})=>[page,type]),[[1,'FreeNotes 对象'],[2,'image']]);
+    assert.equal(report.failureObjects[0].sourceObjectId,'unrecognized-object');
+    assert.match(report.failureObjects[0].reason,/无法识别对象内容/);
+    return true;
+  });
 });
 
 test('FreeNotes reports a missing image and can retain its page from a companion PDF', async()=>{

@@ -1308,3 +1308,37 @@ test('StarNote to HiNote recovers missing size and keeps native ink on unknown p
   files.delete([...files.keys()].find(p=>p.includes('/virtual/page/pb/')));
   await assert.rejects(identifyNoteArchive(zipStore([...files])),/第 1 页尺寸无效/);
 });
+
+test('StarNote ignores stale deleted page IDs and resolves cross-page excerpts in order',async()=>{
+  const {backplate}=await import('../src/starnote-art.js');
+  const {PDFDocument}=await import('../src/vendor/pdf-lib.mjs');
+  const pdf=await PDFDocument.create();
+  pdf.addPage([72,144]);
+  const png=await backplate(0xff010203);
+  const size={width:254,height:508};
+  const info=field(1,concat([field(12,jsonBytes({pageInfoMap:{a:size,b:size}})),
+    field(20,jsonBytes({pageNameList:['a','gone','b']}))]));
+  const row=(id,...fields)=>field(1,concat([field(1,id),...fields]));
+  const box={left:5,top:10,right:100,bottom:50};
+  const shape=(id,type,...fields)=>row(id,field(7,jsonBytes(box)),field(12,type),...fields);
+  const ref=field(26,jsonBytes({shapeReferenceBean:{pageId:'b',shapeId:'quote'}}));
+  const bytes=zipStore([
+    ['doc/note/pb/note_info',info],
+    ['doc/virtual/page/pb/v',concat([row('gone',field(3,2),field(5,1)),row('gone',field(3,1)),
+      row('a',field(9,'geo_layout')),row('b',field(9,'import_pdf'),field(10,'document/doc/resource/content/p.pdf'),field(11,jsonBytes({pageIndex:0})))])],
+    ['doc/resource/content/p.pdf',await pdf.save()],['doc/resource/data/img.png',png],
+    ['doc/template/json/a.template_json',jsonBytes({properties:{fillAttr:{color:0},imageAttr:{relativePath:'resource/data/img.png'}}})],
+    ['doc/shape/a#x#1.zip',zipStore([['a',concat([shape('ref',2000,ref),shape('char',48,field(9,jsonBytes({textSize:30})),field(10,'字')),
+      shape('link',33,field(10,jsonBytes({key:'NOTE',docBean:{title:'Title'}})))])]])],
+    ['doc/shape/b#x#1.zip',zipStore([['b',shape('quote',42,field(14,jsonBytes({relativePath:'img.png'})))]])]
+  ]);
+  assert.equal(await identifyNoteArchive(bytes),'starnote');
+  const model=await importStarNote(await unzip(bytes),'fixture');
+  assert.equal(model.pages.length,2);
+  const [a,b]=model.pages;
+  assert.ok(a.paper.pdf.getPage(0).node.Contents());
+  assert.equal(b.paper.index,0);
+  assert.equal(a.annotations[0].bytes,b.annotations[0].bytes);
+  assert.deepEqual(a.annotations.slice(1).map(x=>x.text),['字','Title']);
+  assert.ok(model.sourceObjects.every(o=>o.status==='parsed'));
+});
