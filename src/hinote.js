@@ -3,7 +3,7 @@ import {hiText} from './hinote-text.js';
 // Huawei stores gzip JSON inside the ZIP, with big-endian PENCILENGINE attachments.
 import {concat, jsonValue} from './archive.js';
 import {objectFailure,documentModel, sheet, stroke, hexColor} from './model.js';
-import {pageSize, readPdf} from './pdf.js';
+import {pageSize, readPdf, originalPdfForPages} from './pdf.js';
 
 async function metadata(bytes, budget) {
   const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
@@ -64,7 +64,7 @@ function addInk(bytes, page, ratio, warnings, budget) {
       darkness += Math.max(.15,clamp(pressure*2.4));
     }
     pos=end;
-    if (!n) continue;
+    if (!n) throw Error('华为笔迹记录不含采样点');
     const opacity = pen===4 ? 1-(1-alpha)**8 : pen===11 ? alpha*darkness/n : alpha;
     const ink = stroke(points,diameters,color,opacity);
     ink.hinotePenCode=pen;
@@ -80,8 +80,10 @@ function addInk(bytes, page, ratio, warnings, budget) {
       remaining===40 || remaining===72)) throw Error('华为笔迹尾部不完整');
 }
 
+const assetPath=path=>'files/'+path?.split('/').pop();
+
 function asset(files, path) {
-  const bytes = files.get('files/'+path?.split('/').pop());
+  const bytes = files.get(assetPath(path));
   if (!bytes) throw Error('华为笔记缺少引用的附件');
   return bytes;
 }
@@ -93,6 +95,7 @@ function exportedTextPadding(data) {
 
 function addElement(item,page,files,warnings) {
   const [w,h]=page.size, scale=item.scale??1;
+  if (![0,1].includes(item.elementType)) throw Error('未识别的华为页面对象类型 '+String(item.elementType));
   const x=(item.positionX+item.width/2)*w, y=(item.positionY+item.height/2)*h;
   const dx=item.width*w*scale/2, dy=item.height*h*scale/2;
   const rotation=(item.angle??0)*180/Math.PI;
@@ -162,15 +165,19 @@ export async function importHiNote(files,name) {
       const attachment=implicit ? attachments[0] : attachments.find(a=>a.id===record.bkgAttachmentId);
       try {
         if (!attachment) throw Error('华为笔记找不到对应的 PDF 背景');
-        if (!pdfs.has(attachment)) pdfs.set(attachment,await readPdf(asset(files,attachment.filePath)));
+        if (!pdfs.has(attachment)) {
+          const originalBytes=asset(files,attachment.filePath);
+          pdfs.set(attachment,{pdf:await readPdf(originalBytes),originalBytes,resource:assetPath(attachment.filePath)});
+        }
       } catch (error) {
         throw objectFailure(pages.length+1,'华为笔记 PDF 底图',error.message);
       }
-      const pdf=pdfs.get(attachment), index=implicit ? number-1 : record.bkgAttachmentIndex??0;
-      if (!Number.isInteger(index) || index<0 || index>=pdf.getPageCount())
+      const background=pdfs.get(attachment);
+      const index=implicit ? number-1 : record.bkgAttachmentIndex??0;
+      if (!Number.isInteger(index) || index<0 || index>=background.pdf.getPageCount())
         throw objectFailure(pages.length+1,'华为笔记 PDF 底图','华为笔记 PDF 背景页码无效');
-      size=pageSize(pdf.getPage(index));
-      paper={pdf,index};
+      size=pageSize(background.pdf.getPage(index));
+      paper={...background,index};
     }
     const page=sheet(size,paper);
     if (!paper) {
@@ -208,7 +215,7 @@ export async function importHiNote(files,name) {
     pages.push(page);
   }
   reportAttachments(note,null);
-  return {...documentModel(name,pages),sourceFormat:'hinote',recordings,omittedRecordings,omittedAttachments,warnings:[...warnings]};
+  return {...documentModel(name,pages,originalPdfForPages(pages)),sourceFormat:'hinote',recordings,omittedRecordings,omittedAttachments,warnings:[...warnings]};
 }
 
 // Only use referenced M4A attachments. Read the movie time scale rather

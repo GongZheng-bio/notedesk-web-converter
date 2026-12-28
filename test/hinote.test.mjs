@@ -35,6 +35,19 @@ test('HiNote reports unreadable recordings and their owning pages',async()=>{
   ]);
 });
 
+test('HiNote keeps translucent images in the PDF background',async()=>{
+  const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
+  const image={kind:'image',bytes,rect:[20,30,60,70],opacity:.35};
+  const model={name:'Huawei image alpha',pages:[{size:[100,120],paper:null,edits:[],annotations:[image]}],pageOrder:[1]};
+  const output=await exportHiNote(model);
+  assert.equal(output.nativeImages,0);
+  assert.equal(output.objectEncoding[0].method,'pdf-background');
+  assert.equal(output.objectEncoding[0].reason,'华为笔记原生图片元素无法保留透明度，已合入 PDF 底图');
+  const reopened=await importHiNote(await unzip(output.bytes),model.name);
+  assert.equal(reopened.pages[0].annotations.length,0);
+  assert.ok(reopened.pages[0].paper?.pdf);
+});
+
 test('HiNote reports unhandled document and page attachments',async()=>{
   const note=['root.jhinote',gzip({customNoteContent:{pageRatio:.75,attachment:[
     {id:'document-resource',attachType:6,filePath:'/note/metadata.json'},
@@ -50,6 +63,19 @@ test('HiNote reports unhandled document and page attachments',async()=>{
     {page:null,sourceObjectId:'document-resource',sourceType:6,reason:'未识别为可迁移的华为笔记附件'},
   ]);
   assert.ok(report.warnings.includes('2 项附件未随笔记导出'));
+});
+
+test('HiNote fails with page and object type for an unknown page element',async()=>{
+  const bytes=zipStore([root,['pages/a.jhinote',record(1,{pageElement:[{
+    id:'future-object',positionX:.1,positionY:.2,width:.3,height:.2,elementType:7,positionZ:2,
+  }]})]]);
+  await assert.rejects(convert(new File([bytes],'unknown-element.hinote'),'pdf'),error=>{
+    assert.equal(error.report.status,'failed');
+    assert.equal(error.report.visualPreservation,'failed');
+    assert.deepEqual(error.report.failureObjects,[{page:1,type:'华为对象 7',sourceObjectId:'future-object',
+      reason:'未识别的华为页面对象类型 7'}]);
+    return true;
+  });
 });
 
 test('HiNote conversion directions, pages sorted by number, deleted pages ignored',async()=>{
@@ -96,6 +122,35 @@ test('HiNote identifies unreadable ink on its sorted page in the failure report'
     });
     files.set('files/x.bin',new Uint8Array(20));
   }
+});
+
+test('HiNote reports a zero-sample stroke with its page and source ID',async()=>{
+  const ink=new Uint8Array(404);
+  const view=new DataView(ink.buffer);
+  ink.set(new TextEncoder().encode('PENCILENGINE'));
+  view.setUint32(16,65536);
+  view.setUint32(112,1);
+  view.setUint32(128,600);
+  const start=136;
+  view.setUint32(start,48);
+  view.setUint32(start+8,65536);
+  view.setUint32(start+12,180);
+  view.setUint32(start+116,2);
+  view.setFloat32(start+136,1);
+  view.setFloat32(start+144,2);
+  view.setUint32(start+168,0);
+  view.setUint32(start+172,36);
+  view.setUint32(364,40);
+  view.setUint32(368,3);
+  view.setUint32(376,0);
+  const source=zipStore([root,['pages/a.jhinote',record(1,{attachment:[{id:'empty-ink',filePath:'/empty.bin'}]})],
+    ['files/empty.bin',ink]]);
+  await assert.rejects(convert(new File([source],'empty-ink.hinote'),'pdf'),error=>{
+    assert.equal(error.report.status,'failed');
+    assert.deepEqual(error.report.failureObjects,[{page:1,type:'华为笔迹',sourceObjectId:'empty-ink',
+      reason:'华为笔迹记录不含采样点'}]);
+    return true;
+  });
 });
 
 const sample=process.env.HINOTE_SAMPLE ? await readFile(process.env.HINOTE_SAMPLE) : null;
@@ -223,7 +278,7 @@ test('HiNote 1.0.5 native sample across all target formats',{skip:!sample},async
       assert.equal(report.nativeCards,1);
       assert.match(note,/1 个文本对象另写入 MarginNote 卡片/);
       const localized=english(pages+' 页 · '+note);
-      assert.match(localized,/0 native page objects, 20 objects merged into the PDF background/);
+      assert.match(localized,/0 native page objects, 20 complete objects merged into the PDF background, 1 object is also partly retained in the PDF background/);
       assert.match(localized,/1 text object also saved as a MarginNote card/);
       assert.ok(!/\p{Script=Han}/u.test(localized),localized);
       const initSql=(await import('../src/vendor/sql-wasm-node.js')).default;
