@@ -3,7 +3,7 @@ import {imageSize} from './image-size.js';
 import {frame, keyedValues} from './objects.js';
 import {concat, zipStore} from './archive.js';
 import {PlistObjectTable, readPlist, writePlist, PlistReal, UID} from './plist.js';
-import {objectFailure,recordInkChange,displayPaths, documentModel, sheet, stroke, hexColor} from './model.js';
+import {objectFailure,recordInkChange,displayPaths,documentModel,sheet,stroke,hexColor,paintBounds,mayOverlap} from './model.js';
 import {readNotabilitySession} from './note-kind.js';
 import {makePdf, readPdf, pageSize} from './pdf.js';
 import {uuid, empty} from './wire.js';
@@ -62,6 +62,84 @@ function readShapePath(bytes) {
     commands.push({code: 'MLQCZ'[code], points});
   }
   return offset === bytes.length ? commands : null;
+}
+
+const uuidBytes=()=>Uint8Array.from(uuid().replaceAll('-','').match(/../g),part=>parseInt(part,16));
+function archiveId(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length!==16 || !bytes.some(Boolean)) return {};
+  const hex=Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('').toUpperCase();
+  const id=[hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
+  return {sourceId:id,targetObjectId:id};
+}
+
+function shapeAppearance(item) {
+  return JSON.stringify([item.kind,item.points,item.path,item.shapeType,item.closed,item.color,item.opacity,item.fill,
+    item.fillOpacity,item.width,item.line,item.centerPath,item.penWidth,item.reviewPattern,
+    item.rotation,item.blend,item.shadow,item.widthFactors]);
+}
+
+function relocateShape(original, top) {
+  const {record}=original;
+  const dy=top-original.top;
+  if (Math.abs(dy)<1e-7) return record;
+  // Only relocate geometry whose document-coordinate fields are understood.
+  const pointKeys=['startPt','endPt','controlPoint1','controlPoint2'];
+  const pathKeys=['strokePath','outlinePath'];
+  const knownKeys=new Set([...pointKeys,...pathKeys,'points','rotatedRect','extremePoints',
+    'rect','isClosed','options','appearance','uuid']);
+  if (Object.keys(record).some(key=>!knownKeys.has(key)) || (record.options??0)!==0) return null;
+  const moved={...record};
+  const pair=([x,y])=>[x,new PlistReal((y instanceof PlistReal?y.value:y)+dy)];
+  const isPair=value=>Array.isArray(value) && value.length===2 &&
+    value.every(n=>Number.isFinite(n instanceof PlistReal?n.value:n));
+  const isPoints=value=>Array.isArray(value) && value.every(isPair);
+  for (const key of pointKeys) {
+    if (!(key in record)) continue;
+    if (!isPair(record[key])) return null;
+    moved[key]=pair(record[key]);
+  }
+  if ('points' in record) {
+    if (!isPoints(record.points)) return null;
+    moved.points=record.points.map(pair);
+  }
+  for (const [key,field] of [['rotatedRect','corners'],['extremePoints','points']]) {
+    if (!(key in record)) continue;
+    const value=record[key];
+    if (!value || Object.keys(value).length!==1 || !isPoints(value[field])) return null;
+    moved[key]={[field]:value[field].map(pair)};
+  }
+  for (const key of pathKeys) {
+    if (!(key in record)) continue;
+    const commands=readShapePath(record[key]);
+    if (!commands) return null;
+    const bytes=record[key].slice();
+    const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
+    for (let y=16+commands.length;y<bytes.length;y+=16) {
+      view.setFloat64(y,view.getFloat64(y,true)+dy,true);
+    }
+    if (!readShapePath(bytes)) return null;
+    moved[key]=bytes;
+  }
+  moved.rect=[pair(record.rect[0]),record.rect[1]];
+  return moved;
+}
+
+function appendCurve(samples,diameters,a,b,c,d,leftWidth,rightWidth,depth=0) {
+  const third=(start,end)=>(2*start+end)/3;
+  const deviation=Math.max(Math.hypot(b[0]-third(a[0],d[0]),b[1]-third(a[1],d[1])),
+    Math.hypot(c[0]-third(d[0],a[0]),c[1]-third(d[1],a[1])));
+  // Straight segments already have an endpoint and a pressure sample at each end.
+  if (deviation<=.04 || depth===8) {
+    if (samples.length>=100000) throw Error('Notability 曲线采样点过多');
+    samples.push(d);
+    diameters.push(rightWidth);
+    return;
+  }
+  const mid=(p,q)=>[(p[0]+q[0])/2,(p[1]+q[1])/2];
+  const ab=mid(a,b),bc=mid(b,c),cd=mid(c,d),left=mid(ab,bc),right=mid(bc,cd),center=mid(left,right);
+  const diameter=(leftWidth+rightWidth)/2;
+  appendCurve(samples,diameters,a,ab,left,center,leftWidth,diameter,depth+1);
+  appendCurve(samples,diameters,center,right,cd,d,diameter,rightWidth,depth+1);
 }
 
 export async function importNotability(files, name) {
@@ -173,10 +251,15 @@ export async function importNotability(files, name) {
     const file=get(entry,'kPageLayoutPDFFileNameKey');
     if(file) {
       const raw=files.get(root+'PDFs/'+file)??[...files].find(([key])=>key.endsWith('/PDFs/'+file))?.[1];
-      if(!raw) throw Error('Notability 缺少 PDF 底图');
-      if(!papers.has(file)) papers.set(file,await readPdf(raw));
+      try {
+        if(!raw) throw Error('Notability 缺少 PDF 底图');
+        if(!papers.has(file)) papers.set(file,await readPdf(raw));
+      } catch (error) {
+        throw objectFailure(pages.length+1,'Notability PDF 底图',error.message);
+      }
       const pdf=papers.get(file), index=get(entry,'kPageLayoutPDFPageNumberKey')-1;
-      if(!Number.isInteger(index)||index<0||index>=pdf.getPageCount()) throw Error('Notability 底图页码无效');
+      if(!Number.isInteger(index)||index<0||index>=pdf.getPageCount())
+        throw objectFailure(pages.length+1,'Notability PDF 底图','Notability 底图页码无效');
       pages.push(sheet(pageSize(pdf.getPage(index)),{pdf,index}));
     } else pages.push(makeBlank());
     const {size}=pages.at(-1);
@@ -193,6 +276,7 @@ export async function importNotability(files, name) {
   const xy=raw=>String(value(raw)??'').match(/[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?/gi)?.map(Number)??[];
   const textLayout={kind:'text',color:'#000000'};
   for(const item of array(rich.mediaObjects).sort((a,b)=>(value(a.zIndex)??0)-(value(b.zIndex)??0))) {
+    const ids=archiveId(value(dict(item.UUID)['NS.uuidbytes']));
     const [u,v]=xy(item.documentContentOrigin??item.documentOrigin), [w,h]=xy(item.unscaledContentSize);
     const {page,scale,top}=metrics(v);
     const angle = value(item.rotationDegrees);
@@ -204,13 +288,13 @@ export async function importNotability(files, name) {
       const {text,runs}=attributed(store);
       const align=['left','center','right','justify'][value(store.formattedStringTextAlignmentKey)];
       const dx = Math.cos(radians), dy = Math.sin(radians);
-      if(text) pages[page].annotations.push({...textLayout,text,...(align?{align}:{}),notabilityCaption:true,...captionStyles(item,runs,text,scale),
+      if(text) pages[page].annotations.push({...textLayout,...ids,text,...(align?{align}:{}),notabilityCaption:true,...captionStyles(item,runs,text,scale),
         rect:frame(x+5*(dx-dy)*scale,y+5*(dy+dx)*scale,w*scale,h*scale),rotation});
     } else {
       const figure=dict(item.figure), image=dict(figure.FigureBackgroundObjectKey), snapshot=dict(image.kImageObjectSnapshotKey);
       const path=value(snapshot.relativePath), raw=files.get(root+path);
       if(!raw?.length) throw objectFailure(page+1,'Notability 图片或媒体','缺少可读取的快照，无法确认 PDF 底图含有该对象');
-      pages[page].annotations.push({kind:'image',bytes:raw,rect:frame(x,y,w*scale,h*scale),rotation});
+      pages[page].annotations.push({kind:'image',...ids,bytes:raw,rect:frame(x,y,w*scale,h*scale),rotation});
     }
   }
   const lines=attributed(rich).text.split('\n');
@@ -223,14 +307,17 @@ export async function importNotability(files, name) {
   const decodeMeta = raw => raw instanceof Uint8Array ? (raw.length ? readPlist(raw) : {}) : raw ?? {};
   function readInk(ink, resolve, transform = [1,0,0,1,0,0], depth = 0) {
     if (depth>=12) throw Error('笔迹组层级过深');
-    const shapeTable=decodeMeta(resolve(ink.shapes));
+    const rawShapes=resolve(ink.shapes);
+    const shapeTable=decodeMeta(rawShapes);
+    const originalShapes=depth===0 && rawShapes instanceof Uint8Array && rawShapes.length
+      ? readPlist(rawShapes,{preserveReals:true}).shapes : undefined;
     const review = decodeMeta(resolve(ink.reviewPattern)).reviewPattern ?? {};
     const dashTable=decodeMeta(resolve(ink.dashStyles)).objectPatterns??{};
     const slots=new Map();
     for(const [i,shape] of (shapeTable.shapes??[]).entries()) {
       const index=shapeTable.indices?.[i]??i;
       if(!slots.has(index)) slots.set(index,[]);
-      slots.get(index).push([shapeTable.kinds?.[i],shape]);
+      slots.get(index).push([shapeTable.kinds?.[i],shape,originalShapes?.[i]]);
     }
     const [a,b,c,d,tx,ty]=transform;
     const mapped=([x,y])=>[a*x+c*y+tx,b*x+d*y+ty];
@@ -261,7 +348,7 @@ export async function importNotability(files, name) {
       if (!Array.isArray(rgba) || rgba.length!==4) return fallback;
       return [hexColor(rgba.slice(0,3).reduce((v,c)=>256*v+Math.round(Math.max(0,Math.min(1,c))*255),0)),Math.max(0,Math.min(1,rgba[3]))];
     };
-    function addShape(kind,shape) {
+    function addShape(kind,shape,original) {
       const appearance=shape.appearance??{};
       let points=shape.startPt&&shape.endPt?[shape.startPt,shape.endPt]:shape.points;
       // Notability also stores quadratic and cubic Béziers as line objects.
@@ -309,9 +396,19 @@ export async function importNotability(files, name) {
       const dash = appearance.dashStyle?.pattern;
       const line = dash === 1 ? 'dashed' : dash === 2 ? 'dotted' : 'solid';
       const partial = kind === 'partialshape' ? {centerPath:mapPath(centerPath), penWidth} : {};
-      pages[page].annotations.push({kind:'shape',shapeType:kind,points:points.map(place),path,closed,color,opacity,
+      // Notability can save a straight review tape in the shape table.
+      const reviewPattern = appearance.reviewPattern ?? (appearance.style === 6 ? 1 : undefined);
+      if (reviewPattern !== undefined) tapeCount++;
+      const item={kind:'shape',...archiveId(shape.uuid),shapeType:kind,points:points.map(place),path,closed,color,opacity,
         fill:silhouette?color:fill,fillOpacity:silhouette?opacity:fillOpacity,
-        ...partial, line, width:silhouette?0:penWidth});
+        ...partial, ...(reviewPattern === undefined ? {} : {reviewPattern}), line, width:silhouette?0:penWidth};
+      if (original && typeof kind==='string' && shape.rect?.length===2 &&
+          shape.rect.every(pair=>Array.isArray(pair) && pair.length===2 && pair.every(Number.isFinite))) {
+        const [[x,y],[w,h]]=shape.rect;
+        item.notabilityShape={kind,record:original,top,scale,width,signature:shapeAppearance(item),
+          bounds:[...place([x,y]),...place([x+w,y+h])]};
+      }
+      pages[page].annotations.push(item);
     }
     const flushShapes = order => {
       for (const item of slots.get(order)??[]) addShape(...item);
@@ -322,6 +419,7 @@ export async function importNotability(files, name) {
     const data=k=>{const raw=bytes(k);return new DataView(raw.buffer,raw.byteOffset,raw.byteLength);};
     const lengths=data('curvesnumpoints'), points=data('curvespoints'), widths=data('curveswidth'), weights=data('curvesfractionalwidths');
     const colors=bytes('curvescolors'), styles=bytes('curvesstyles');
+    const ids=bytes('curveUUIDs');
     let at=0, pressure=0, order=0;
     for(let i=0;i<lengths.byteLength/4;i++) {
       while(slots.has(order)||groups.has(order)) flushShapes(order++);
@@ -331,16 +429,44 @@ export async function importNotability(files, name) {
       const samples=[], diameters=[];
       let low=Infinity, high=-Infinity;
       const base=widths.getFloat32(i*4,true);
+      const firstPoint=at, firstPressure=pressure;
+      const point=n=>{
+        const p=mapped([points.getFloat32((at+n)*8,true),points.getFloat32((at+n)*8+4,true)]);
+        if (!p.every(v=>Number.isFinite(v)&&Math.abs(v)<1e9)) throw Error('Notability 笔迹坐标无效');
+        return p;
+      };
       for(let n=0;n<count;n+=step) {
-        const [x,y]=mapped([points.getFloat32((at+n)*8,true),points.getFloat32((at+n)*8+4,true)]);
-        low=Math.min(low,y);high=Math.max(high,y);samples.push([x,y]);
-        diameters.push(base*(pressure*4<weights.byteLength?weights.getFloat32(pressure*4,true):1));pressure++;
+        const endpoint=point(n), y=endpoint[1];
+        low=Math.min(low,y);high=Math.max(high,y);
+        const diameter=base*(pressure*4<weights.byteLength?weights.getFloat32(pressure*4,true):1);
+        pressure++;
+        if (step===3 && n>0) appendCurve(samples,diameters,samples.at(-1),point(n-2),point(n-1),endpoint,diameters.at(-1),diameter);
+        else {
+          samples.push(endpoint);
+          diameters.push(diameter);
+        }
       }
       at+=count;
       const y=(low+high)/2;
       const {page,scale,top}=metrics(y);
       const color=(colors[i*4]<<16)|(colors[i*4+1]<<8)|colors[i*4+2];
       const item=stroke(samples.map(([x,y])=>[(x+width/38.4)*scale,(y-top)*scale]),diameters.map(d=>d*scale*thickness),hexColor(color),colors[i*4+3]/255,styles[i]===4);
+      if (step===3 && samples.length>pressure-firstPressure && pressure*4<=weights.byteLength) {
+        item.notabilityCurve={
+          controls:Array.from({length:count},(_,n)=>{
+            const offset=(firstPoint+n)*8;
+            const [x,y]=mapped([points.getFloat32(offset,true),points.getFloat32(offset+4,true)]);
+            return [(x+width/38.4)*scale,(y-top)*scale];
+          }),
+          width:base*scale*thickness,
+          fractions:Array.from({length:pressure-firstPressure},(_,n)=>weights.getFloat32((firstPressure+n)*4,true)),
+          points:item.points.map(point=>point.slice()),
+          widthFactors:item.widthFactors.slice(), peak:item.width,
+        };
+      }
+      if (ids instanceof Uint8Array && ids.length===lengths.byteLength*4) {
+        Object.assign(item,archiveId(ids.subarray(i*16,i*16+16)));
+      }
       if (styles[i] === 6 || Object.hasOwn(review,i)) {
         item.reviewPattern = review[i] ?? 1;
         tapeCount++;
@@ -353,6 +479,7 @@ export async function importNotability(files, name) {
   }
   readInk(ink,value);
   const model=documentModel(name,pages);
+  model.notabilityPageWidth=width;
   model.warnings=[];
   const grid = value(attributes.lineStyle2) === 'Grid:true:false:0.5';
   const oldGrid = value(session.paperIndex) === 12 && value(session.paperLineStyle) === 5;
@@ -366,7 +493,7 @@ export async function importNotability(files, name) {
   }
   model.recordings = [...files].filter(([path]) => path.startsWith(root+'Recordings/') &&
     /[.](m4a|wav|caf|mp3|aac)$/i.test(path)).map(([path,bytes]) => ({name:path.split('/').at(-1),bytes}));
-  if (tapeCount) model.warnings.push(tapeCount+' 条遮字胶带转为普通笔迹，无法点击揭开');
+  if (tapeCount) model.warnings.push(tapeCount+' 条遮字胶带按笔迹或形状读取，跨格式转换后可能无法点击揭开');
   if (pages.some(page => page.bookmarked)) model.warnings.push('页面书签未随笔记导出');
   return model;
 }
@@ -402,53 +529,134 @@ function starShape(ink,scale,top,pageWidth) {
   const size=low.map((v,i)=>Math.max(...bounds.map(q=>q[i]))+pen/2-v);
   const rgba=ink.color.slice(1).match(/../g).map(s=>parseInt(s,16)/255);
   const appearance={style:3,strokeWidth:real(pen),strokeColor:{rgba:[...rgba,1].map(real)}};
-  const id=Uint8Array.from(uuid().replaceAll('-','').match(/../g),s=>parseInt(s,16));
+  const id=uuidBytes();
   return {kind,shape:{...geometry,rect:[pair(low),pair(size)],appearance,options:0,uuid:id}};
 }
 
+function notabilityPaintBounds(ink,scale) {
+  if(ink.shadow) return [null];
+  if(ink.notabilityShape) return [paintBounds(ink),ink.notabilityShape.bounds];
+  if(ink.kind==='text') {
+    if(!ink.rect) return [null];
+    // Cover both the original layout box and Notability's padded container.
+    // Reflow on save can also grow the box by a line.
+    const [x,y,right,bottom]=ink.rect;
+    const pad=12*scale;
+    const font=(ink.runs??[]).reduce((size,run)=>Math.max(size,run.fontSize??0),ink.fontSize??16);
+    const container=paintBounds({...ink,glyphBounds:undefined,rect:[x,y,right,bottom+font],width:pad});
+    if(!container) return [null];
+    const angle=(ink.rotation??0)*Math.PI/180;
+    const dx=(right-x)/2, dy=(bottom+font-y)/2;
+    // The PDF renderer rotates about the box center. Native media uses its origin.
+    const shiftX=(Math.cos(angle)-1)*dx-Math.sin(angle)*dy;
+    const shiftY=Math.sin(angle)*dx+(Math.cos(angle)-1)*dy;
+    return [paintBounds(ink),[
+      container[0]+Math.min(0,shiftX),container[1]+Math.min(0,shiftY),
+      container[2]+Math.max(0,shiftX),container[3]+Math.max(0,shiftY),
+    ]];
+  }
+  return displayPaths(ink).map(path=>{
+    const factor=path.widthFactors?.reduce((max,value)=>Math.max(max,value),1)??1;
+    return paintBounds({...path,width:(path.width??0)*factor});
+  });
+}
+
 export async function exportNotability(model, {editableText = false, includeRecordings = false, nativeTape = false} = {}) {
-  const recordings = includeRecordings ? (model.recordings ?? []).filter(recording =>
-    recording.bytes?.length && (/[.]m4a$/i.test(recording.name) || (model.sourceFormat==='starnote' && /[.]mp3$/i.test(recording.name))) && Number.isFinite(recording.duration) &&
-    recording.duration > 0 && recording.recordedAt > 0 && recording.recordedAt <= 8.64e15).map((recording, index) => ({
-      ...recording,
-      filepath:'录音 '+(index+1)+recording.name.slice(-4).toLowerCase(),
-      title:(recording.title || '录音 '+(index+1)).replace(/[\x00-\x1f\ufffe\uffff]/g, ''),
-    })) : [];
-  const width=610, points=[], lengths=[], colors=[], widths=[], styles=[], pressures=[];
+  const recordings=[], recordingEncoding=[];
+  for (const [index,recording] of (model.recordings??[]).entries()) {
+    const trace={object:index+1,page:recording.page??null,sourceObjectId:recording.sourceId??null,
+      status:'omitted',targetFile:null,timingPreserved:null,pageAssociationPreserved:null};
+    recordingEncoding.push(trace);
+    if (!includeRecordings) trace.reason='未启用录音迁移';
+    else if (!recording.bytes?.length) trace.reason='录音资源缺失或为空';
+    else if (!(/[.]m4a$/i.test(recording.name) ||
+      (model.sourceFormat==='starnote' && /[.]mp3$/i.test(recording.name)))) trace.reason='目标录音编码未支持';
+    else if (!Number.isFinite(recording.duration) || recording.duration<=0) trace.reason='录音时长缺失或无效';
+    else if (!(recording.recordedAt>0 && recording.recordedAt<=8.64e15)) trace.reason='录音创建时间缺失或无效';
+    else {
+      const label='录音 '+(recordings.length+1);
+      const filepath=label+recording.name.slice(-4).toLowerCase();
+      const title=(recording.title || label).replace(/[\x00-\x1f\ufffe\uffff]/g, '') || label;
+      recordings.push({...recording,filepath,title});
+      Object.assign(trace,{status:'exported',targetFile:filepath,durationSeconds:recording.duration,
+        timingPreserved:false,pageAssociationPreserved:recording.page==null?null:false});
+    }
+  }
+  const width=model.sourceFormat==='note' && model.notabilityPageWidth>=100 &&
+    model.notabilityPageWidth<=10000 ? model.notabilityPageWidth : 610;
+  const points=[], lengths=[], colors=[], widths=[], styles=[], pressures=[];
   const reviewPattern={};
   const shapeTable={indices:[],kinds:[],shapes:[]};
-  const pictures=[], objects=[], widthChanges=[], brushChanges=[];
+  const pictures=[], objects=[], widthChanges=[], brushChanges=[], objectEncoding=[], curveIds=[];
   let nativeText=0;
   let nativeStrokes=0;
+  let flattenedForOrder=0;
   let top=0;
   const base={...model,pages:model.pages.map(page=>({...page,annotations:[]}))};
   for(const [pageIndex,n] of model.pageOrder.entries()) {
     const page=model.pages[n-1], scale=page.size[0]/width;
-    for(const [objectIndex,ink] of page.annotations.entries()) {
+    const planned=page.annotations.map(ink=>{
+      let text=false;
       if(editableText && ink.kind==='text' && ink.text && !ink.backgroundColor) {
         // A text box has a rotated five-unit inset. Do not let its origin fall on the previous page.
         const angle=(ink.rotation??0)*Math.PI/180;
         const originY=ink.rect[1]-5*scale*(Math.sin(angle)+Math.cos(angle));
-        if(originY>=0 && originY<page.size[1]) {
-          objects.push({ink,scale,top});
-          nativeText++;
-          continue;
-        }
+        text=originY>=0 && originY<page.size[1];
       }
-      const pixels=ink.kind==='image' && imageSize(ink.bytes);
-      if(pixels && ink.rect[1]>=0 && ink.rect[1]<page.size[1]) {
-        objects.push({ink,pixels,scale,top});
-        continue;
-      }
-      if(ink.kind!=='stroke'||ink.line!=='solid'||ink.blend||ink.points.some(([x,y])=>x<0||x>page.size[0]||y<0||y>=page.size[1])) {
+      const pixels=ink.kind==='image' && (ink.opacity??1)===1 &&
+        ink.rect[1]>=0 && ink.rect[1]<page.size[1] && imageSize(ink.bytes);
+      const nativeInk=ink.kind==='stroke' && ink.line==='solid' && !ink.blend &&
+        !ink.points.some(([x,y])=>x<0||x>page.size[0]||y<0||y>=page.size[1]);
+      const original=ink.notabilityShape;
+      const shapeRecord=model.sourceFormat==='note' && original?.width===width &&
+        original.scale===scale && original.signature===shapeAppearance(ink) ? relocateShape(original,top) : null;
+      const nativeShape=shapeRecord ? {kind:original.kind,record:shapeRecord} : null;
+      return {ink,text,pixels,nativeInk,nativeShape,canLift:text||pixels||nativeInk||!!nativeShape};
+    });
+    // The PDF sits below all native objects. Keep earlier overlapping objects
+    // with later PDF objects, including overlaps through intermediate objects.
+    const pdfBounds=[];
+    const mediaBounds=[];
+    let comparisons=0;
+    const overlaps=(bounds,others)=>others.some(later=>++comparisons>100000 ||
+      bounds.some(box=>later.some(other=>mayOverlap(box,other))));
+    for(let i=planned.length-1;i>=0;i--) {
+      const entry=planned[i], {ink}=entry;
+      const bounds=notabilityPaintBounds(ink,scale);
+      // Notability displays native ink above canvas media.
+      entry.pdf=!entry.canLift || overlaps(bounds,pdfBounds) ||
+        ((entry.nativeInk||entry.nativeShape) && overlaps(bounds,mediaBounds));
+      if(entry.pdf) {
+        pdfBounds.push(bounds);
+        if(entry.canLift) flattenedForOrder++;
+      } else if(entry.text || entry.pixels) mediaBounds.push(bounds);
+    }
+    for(const [objectIndex,{ink,text,pixels,pdf,canLift,nativeShape:originalShape}] of planned.entries()) {
+      const trace={page:pageIndex+1,sourcePage:n,modelObject:objectIndex+1,sourceObjectId:ink.sourceId,
+        modelKind:ink.kind,method:pdf?'pdf-background':'native-layer',targetObjects:[],appVerification:'not-tested'};
+      objectEncoding.push(trace);
+      const track=(kind,id)=>trace.targetObjects.push({page:trace.page,kind,targetObjectId:archiveId(id).targetObjectId});
+      if(pdf) {
+        if(canLift) trace.reason='保留与后续对象的遮挡顺序';
+        else if(model.sourceFormat==='note' && ink.notabilityShape) trace.reason='图形数据或页面坐标已变化，原生记录无法安全复用';
         base.pages[n-1].annotations.push(ink);
         continue;
       }
-      const nativeShape=model.sourceFormat==='starnote' && starShape(ink,scale,top,width);
+      if(text || pixels) {
+        const id=uuidBytes();
+        track(ink.kind,id);
+        objects.push({ink,pixels,scale,top,id});
+        if(text) nativeText++;
+        continue;
+      }
+      const nativeShape=originalShape ? {kind:originalShape.kind,shape:{...originalShape.record,uuid:uuidBytes()}} :
+        model.sourceFormat==='starnote' && starShape(ink,scale,top,width);
       if(nativeShape) {
         shapeTable.indices.push(lengths.length+shapeTable.shapes.length);
         shapeTable.kinds.push(nativeShape.kind);
         shapeTable.shapes.push(nativeShape.shape);
+        track('shape',nativeShape.shape.uuid);
+        if (originalShape) trace.targetObjects.at(-1).nativeShapeReused=true;
         continue;
       }
       nativeStrokes++;
@@ -458,13 +666,28 @@ export async function exportNotability(model, {editableText = false, includeReco
         ? tapePaths(ink).map(path=>({...path,tapePattern:undefined}))
         : displayPaths(ink);
       for(const path of paths) {
-        const xy=path.points.map(([x,y])=>[x/scale-width/38.4,y/scale+top]);
-        points.push(...xy[0]);
-        for(let i=1;i<xy.length;i++) {
-          const a=xy[i-1], b=xy[i];
-          points.push(...a.map((v,k)=>(v*2+b[k])/3),...a.map((v,k)=>(v+b[k]*2)/3),...b);
+        const id=uuidBytes();
+        curveIds.push(id);
+        const nativeCurve=path.notabilityCurve;
+        const reuseCurve=nativeCurve && !review && model.sourceFormat==='note' &&
+          nativeCurve.peak===path.width && nativeCurve.points.length===path.points.length &&
+          path.points.every(([x,y],i)=>x===nativeCurve.points[i][0] && y===nativeCurve.points[i][1] &&
+            (path.widthFactors?.[i]??1)===nativeCurve.widthFactors[i]);
+        track(review?'tape':'stroke',id);
+        if (reuseCurve) trace.targetObjects.at(-1).nativeCurveReused=true;
+        const locate=([x,y])=>[x/scale-width/38.4,y/scale+top];
+        if (reuseCurve) {
+          for (const control of nativeCurve.controls) points.push(...locate(control));
+          lengths.push(nativeCurve.controls.length);
+        } else {
+          const xy=path.points.map(locate);
+          points.push(...xy[0]);
+          for(let i=1;i<xy.length;i++) {
+            const a=xy[i-1], b=xy[i];
+            points.push(...a.map((v,k)=>(v*2+b[k])/3),...a.map((v,k)=>(v+b[k]*2)/3),...b);
+          }
+          lengths.push(1+3*(xy.length-1));
         }
-        lengths.push(1+3*(xy.length-1));
         // Lift thin Goodnotes samples in document units, preserving taper and zero tips.
         const diameter=path.width/scale;
         const lift=model.sourceFormat==='goodnotes' && !ink.tapePattern && ink.opacity===1;
@@ -473,12 +696,14 @@ export async function exportNotability(model, {editableText = false, includeReco
         if (lift) recordInkChange(widthChanges,pageIndex+1,objectIndex+1,path,{
           ...path,width:peak*scale,widthFactors:path.widthFactors?.map(factor=>adjust(diameter*factor)/peak),
         });
-        widths.push(peak);
+        widths.push(reuseCurve ? nativeCurve.width/scale : peak);
         const color=path.color??ink.color, alpha=Math.round((path.opacity??ink.opacity)*255);
         colors.push(...color.slice(1).match(/../g).map(hex=>parseInt(hex,16)),alpha);
         if(review) reviewPattern[styles.length]=1;
         styles.push(review?6:alpha===255?3:4);
-        xy.forEach((_,i)=>{
+        if (reuseCurve) {
+          for (const fraction of nativeCurve.fractions) pressures.push(fraction);
+        } else path.points.forEach((_,i)=>{
           const factor=path.widthFactors?.[i]??1;
           pressures.push(lift && peak>0 ? adjust(diameter*factor)/peak : factor);
         });
@@ -549,7 +774,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         captionFontSize:(item.fontSize??16)/scale,captionFontColor:ranges[0].subRangeColorKey,captionFontColorCrossPlatform:ranges[0].subRangeColorCrossPlatformKey,
         captionIsUnderlined:!!item.underline,kCanvasMediaObjectPaperAttributes:paper,paperIndex:-1,lineStyle:0,textWrapMode:1,cornerMode:0};
     }
-    const media=list(objects.map(({ink,pixels,scale,top},index)=>{
+    const media=list(objects.map(({ink,pixels,scale,top,id},index)=>{
       const [x,y,right,bottom]=ink.rect;
       const angle=(ink.rotation??0)*Math.PI/180;
       const pad=ink.kind==='text'?5:0;
@@ -562,7 +787,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       const origin=add('{'+u+', '+v+'}');
       const common={documentOrigin:origin,documentContentOrigin:origin,
         unscaledContentSize:add('{'+((right-x)/scale+extra)+', '+((bottom-y)/scale+extra)+'}'),rotationDegrees:real(angle),
-        zIndex:index,UUID:add({$class:type('NSUUID'),'NS.uuidbytes':crypto.getRandomValues(new Uint8Array(16))}),
+        zIndex:index,UUID:add({$class:type('NSUUID'),'NS.uuidbytes':id}),
         assetsIdKey:mutable(uuid()),handwritingZIndecesKey:group([]),minDimension:real(8),maxDimension:real(1024),locked:false,indexable:false,textWrapMode:0};
       if(ink.kind==='text') return add({...common,...textBlock(ink,scale)});
       const jpg=ink.bytes[0]===255;
@@ -589,8 +814,7 @@ export async function exportNotability(model, {editableText = false, includeReco
     const layout=group(pages.map(page=>dict({...page,kPageLayoutPDFFileKey:pdfFile})));
     // The sensor arrays are indexed by fractional width sample, not by curve point.
     const ids=new Uint8Array(lengths.length*16);
-    for(let i=0;i<ids.length;i+=65536) crypto.getRandomValues(ids.subarray(i,i+65536));
-    for(let i=0;i<ids.length;i+=16){ids[i+6]=(ids[i+6]&15)|64;ids[i+8]=(ids[i+8]&63)|128;}
+    curveIds.forEach((id,i)=>ids.set(id,i*16));
     const azimuth=new Float32Array(pressures.length*2);
     for(let i=0;i<azimuth.length;i+=2) azimuth[i]=1;
     const ink=add({$class:hashClass,
@@ -635,10 +859,11 @@ export async function exportNotability(model, {editableText = false, includeReco
   files.push([root+'Recordings/library.plist',new TextEncoder().encode(await recordingLibrary(recordings))]);
   for (const recording of recordings) files.push([root+'Recordings/'+recording.filepath,recording.bytes]);
   files.push([root+'Assets/',empty],[root,empty]);
-  const warnings = recordings.length ? [recordings.length+' 段原始录音写入归档，未迁移笔迹同步和转写'] : [];
+  const warnings = recordings.length ? [recordings.length+' 段原始录音写入归档，未迁移页面关联、笔迹同步和转写'] : [];
+  if(flattenedForOrder) warnings.push(flattenedForOrder+' 个对象为保留遮挡顺序写入 PDF，无法单独编辑');
   if(Object.keys(reviewPattern).length) warnings.push('原生胶带使用 Notability 的纹理和端点');
   if(nativeText) warnings.push('原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框');
   warnings.push('在 Notability 中长按“新建”，选择“批量导入”并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件');
-  return {bytes:zipStore(files,{unix:true}), nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, flattenedObjects:base.pages.reduce((n,p)=>n+p.annotations.length,0), widthChanges,brushChanges,warnings};
+  return {bytes:zipStore(files,{unix:true}), nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding, objectEncoding, flattenedObjects:base.pages.reduce((n,p)=>n+p.annotations.length,0), widthChanges,brushChanges,warnings};
 }
 

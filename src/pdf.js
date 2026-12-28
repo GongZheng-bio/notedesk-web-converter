@@ -1,6 +1,49 @@
-import {dashRuns,dashStyle,displayPaths} from './model.js';
+import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
 import {drawRichText} from './text-render.js';
-import {PDFDocument, PDFName, PDFDict, PDFOperator, rgb, LineCapStyle, degrees, StandardFonts, drawImage, BlendMode} from './vendor/pdf-lib.mjs';
+import {PDFDocument, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFNumber, PDFNull, PDFOperator, PDFRawStream, PDFRef, rgb, LineCapStyle, degrees, StandardFonts, drawImage, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject} from './vendor/pdf-lib.mjs';
+
+export function foldPdfAnnotationAppearances(page, message='PDF 包含无法合入页面的独立批注外观') {
+  const {context}=page.doc;
+  const name=PDFName.of;
+  const unsupported=()=>Error(message);
+  let folded=0;
+  function numbers(array,count) {
+    if (array?.size()!==count) throw unsupported();
+    const values=array.asArray().map(value=>context.lookupMaybe(value,PDFNumber)?.asNumber());
+    if (!values.every(Number.isFinite)) throw unsupported();
+    return values;
+  }
+  for (const ref of page.node.Annots()?.asArray()??[]) {
+    const annotation=context.lookupMaybe(ref,PDFDict);
+    if (!annotation) throw unsupported();
+    const flags=annotation.lookupMaybe(name('F'),PDFNumber)?.asNumber()??0;
+    if (flags & (2|32)) continue; // Hidden or NoView in the source viewer.
+    if ((flags & (8|16|256)) || annotation.has(name('OC'))) throw unsupported();
+    const appearances=annotation.lookupMaybe(name('AP'),PDFDict);
+    let normal=appearances?.get(name('N'));
+    const states=context.lookup(normal);
+    if (states instanceof PDFDict) {
+      const state=annotation.lookupMaybe(name('AS'),PDFName);
+      normal=state && states.get(state);
+    }
+    const form=context.lookupMaybe(normal,PDFRawStream);
+    if (!(normal instanceof PDFRef) || !form || String(form.dict.get(name('Subtype')))!=='/Form') throw unsupported();
+    const [x0,y0,x1,y1]=numbers(annotation.lookupMaybe(name('Rect'),PDFArray),4);
+    const [l,b,r,t]=numbers(form.dict.lookupMaybe(name('BBox'),PDFArray),4);
+    const transform=form.dict.lookupMaybe(name('Matrix'),PDFArray);
+    const [a,bm,c,d,e,f]=transform ? numbers(transform,6) : [1,0,0,1,0,0];
+    const corners=[[l,b],[r,b],[l,t],[r,t]].map(([x,y])=>[a*x+c*y+e,bm*x+d*y+f]);
+    const xs=corners.map(([x])=>x), ys=corners.map(([,y])=>y);
+    const left=Math.min(...xs), bottom=Math.min(...ys);
+    const sx=Math.abs(x1-x0)/(Math.max(...xs)-left), sy=Math.abs(y1-y0)/(Math.max(...ys)-bottom);
+    if (!(sx>0 && sy>0 && Number.isFinite(sx) && Number.isFinite(sy))) throw unsupported();
+    const formName=page.node.newXObject('Annotation',normal);
+    page.pushOperators(pushGraphicsState(),concatTransformationMatrix(sx,0,0,sy,
+      Math.min(x0,x1)-left*sx,Math.min(y0,y1)-bottom*sy),drawObject(formName),popGraphicsState());
+    folded++;
+  }
+  return folded;
+}
 
 // Keep dense vector geometry in a single payload instead of allocating PDF
 // objects for the coordinates and operators of every circle and segment.
@@ -61,6 +104,15 @@ export function pageSize(page) {
   return angle % 180 === 0 ? [width, height] : [height, width];
 }
 
+function pagePoint(page, [u,v]) {
+  const {x,y,width,height} = page.getMediaBox();
+  const angle = (page.getRotation().angle % 360 + 360) % 360;
+  if (angle === 90) return {x:x+v,y:y+u};
+  if (angle === 180) return {x:x+width-u,y:y+v};
+  if (angle === 270) return {x:x+width-v,y:y+height-u};
+  return {x:x+u,y:y+height-v};
+}
+
 async function embedPicture(pdf, bytes) {
   if (bytes[0] === 137) return pdf.embedPng(bytes);
   if (bytes[0] === 255 && bytes[1] === 216) return pdf.embedJpg(bytes.slice());
@@ -105,14 +157,116 @@ function dashOptions(item) {
   return {borderDashArray:pattern,borderDashPhase:phase,borderLineCap:LineCapStyle.Round};
 }
 
-export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
-  if (outputScale === 1 && model.originalPdf && pages.length === model.pages.length && pages.every((n, i) => n === i + 1) && model.pages.every(p => !p.annotations.length && !p.edits.length)) return model.originalPdf;
+function internalLinkDestinationSlot(context, annotation) {
+  if (!(annotation instanceof PDFDict) || annotation.get(PDFName.of('Subtype')) !== PDFName.of('Link')) return;
+  const action = context.lookup(annotation.get(PDFName.of('A')));
+  if (action instanceof PDFDict && action.get(PDFName.of('S')) === PDFName.of('GoTo')) {
+    return [action,PDFName.of('D')];
+  }
+  if (annotation.has(PDFName.of('Dest'))) return [annotation,PDFName.of('Dest')];
+}
+
+function namedDestinations(pdf) {
+  const lookup = (dict,key) => dict instanceof PDFDict ? pdf.context.lookup(dict.get(PDFName.of(key))) : undefined;
+  const destinations = new Map();
+  const legacy = lookup(pdf.catalog,'Dests');
+  if (legacy instanceof PDFDict) {
+    for (const [key,value] of legacy.entries()) destinations.set(key.decodeText(),pdf.context.lookup(value));
+  }
+  const root = lookup(lookup(pdf.catalog,'Names'),'Dests');
+  const pending = [root], visited = new Set();
+  while (pending.length) {
+    const node = pdf.context.lookup(pending.pop());
+    if (!(node instanceof PDFDict) || visited.has(node)) continue;
+    visited.add(node);
+    const names = lookup(node,'Names');
+    if (names instanceof PDFArray) {
+      for (let i=0; i+1<names.size(); i+=2) {
+        const key = pdf.context.lookup(names.get(i));
+        if (key instanceof PDFString || key instanceof PDFHexString) {
+          destinations.set(key.decodeText(),pdf.context.lookup(names.get(i+1)));
+        }
+      }
+    }
+    const kids = lookup(node,'Kids');
+    if (kids instanceof PDFArray) for (const kid of kids.asArray()) pending.push(kid);
+  }
+  return destinations;
+}
+
+function relinkCopiedPages(copiesByDocument, outputContext, linkStats) {
+  for (const [source, copies] of copiesByDocument) {
+    let names;
+    const destinations = new Map();
+    for (const copy of copies) {
+      if (!destinations.has(copy.original.ref)) destinations.set(copy.original.ref,copy);
+    }
+    for (const {original, output, pageNumber} of copies) {
+      const from = original.node.Annots(), to = output.node.Annots();
+      for (let i = 0; from && to && i < from.size(); i++) {
+        const sourceSlot = internalLinkDestinationSlot(source.context,source.context.lookup(from.get(i)));
+        if (!sourceSlot) continue;
+        let sourceDest = source.context.lookup(sourceSlot[0].get(sourceSlot[1]));
+        const named = sourceDest instanceof PDFName || sourceDest instanceof PDFString || sourceDest instanceof PDFHexString;
+        if (named) {
+          names ??= namedDestinations(source);
+          sourceDest = names.get(sourceDest.decodeText());
+          if (sourceDest instanceof PDFDict) sourceDest = source.context.lookup(sourceDest.get(PDFName.of('D')));
+        }
+        const target = sourceDest instanceof PDFArray ? destinations.get(sourceDest.get(0)) : undefined;
+        const annotation = outputContext.lookup(to.get(i));
+        const outputSlot = internalLinkDestinationSlot(outputContext,annotation);
+        if (!outputSlot) continue;
+        const [dict,key] = outputSlot;
+        if (!target) {
+          if (linkStats) {
+            linkStats.omitted++;
+            if (linkStats.byPage) linkStats.byPage[pageNumber-1]++;
+          }
+          // Keep any visible border or appearance stream on the PDF background.
+          annotation.delete(dict===annotation ? key : PDFName.of('A'));
+          continue;
+        }
+        const [mode,...parameters] = sourceDest.asArray().slice(1).map(value=>source.context.lookup(value));
+        if (!(mode instanceof PDFName) || parameters.some(value=>!(value instanceof PDFNumber) && value!==PDFNull)) continue;
+        const originalBox = target.original.getMediaBox(), outputBox = target.output.getMediaBox();
+        const sx = outputBox.width/originalBox.width, sy = outputBox.height/originalBox.height;
+        const axes = {XYZ:[sx,sy],FitH:[sy],FitBH:[sy],FitV:[sx],FitBV:[sx],FitR:[sx,sy,sx,sy]}[mode.decodeText()] ?? [];
+        const destination = PDFArray.withContext(outputContext);
+        destination.push(target.output.ref);
+        destination.push(mode);
+        for (const [index,value] of parameters.entries()) {
+          const scale = axes[index];
+          destination.push(scale && value instanceof PDFNumber ? PDFNumber.of(value.asNumber()*scale) : value);
+        }
+        dict.set(key,destination);
+      }
+    }
+  }
+}
+
+export async function makePdf(model, pages = model.pageOrder, outputScale = 1, linkStats) {
+  const original = model.pages[0]?.paper?.pdf;
+  if (outputScale === 1 && model.originalPdf && original && pages.length === original.getPageCount() &&
+      pages.every((number,index)=>{
+        const page = model.pages[number-1];
+        return page?.paper?.pdf === original && page.paper.index === index &&
+          !page.annotations.length && !page.edits.length && !page.links?.length &&
+          !page.paperTemplate && !page.paperBackgroundColor &&
+          pageSize(original.getPage(index)).every((size,axis)=>Math.abs(size-page.size[axis])<1e-7);
+      })) return model.originalPdf;
   const pdf = await PDFDocument.create();
-  for (const pageNumber of pages) {
-    const page = model.pages[pageNumber - 1];
+  const copiesByDocument = new Map();
+  for (const [index,sourcePage] of pages.entries()) {
+    const pageNumber = index + 1;
+    const page = model.pages[sourcePage - 1];
     const output = page.paper ? (await pdf.copyPages(page.paper.pdf, [page.paper.index]))[0] : pdf.addPage(page.size);
     if (page.paper) {
       pdf.addPage(output);
+      const source = page.paper.pdf;
+      const original = source.getPage(page.paper.index);
+      if (!copiesByDocument.has(source)) copiesByDocument.set(source,[]);
+      copiesByDocument.get(source).push({original,output,pageNumber});
       // Some native paper assets use a different unit size from their page.
       // Bring the artwork and page boxes into the same space as the objects.
       const [width, height] = pageSize(output);
@@ -129,14 +283,11 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
     const {x, y, width, height} = output.getMediaBox();
     const angle = (output.getRotation().angle % 360 + 360) % 360;
     const display = pageSize(output);
-    const point = ([a, b]) => {
-      const u = a * display[0] / page.size[0], v = b * display[1] / page.size[1];
-      if (angle === 90) return {x: x + v, y: y + u};
-      if (angle === 180) return {x: x + width - u, y: y + v};
-      if (angle === 270) return {x: x + width - v, y: y + height - u};
-      return {x: x + u, y: y + height - v};
-    };
+    const point = ([a,b]) => pagePoint(output,[a*display[0]/page.size[0],b*display[1]/page.size[1]]);
     const rgbHex = hex => rgb(...hex.slice(1).match(/../g).map(n => parseInt(n,16)/255));
+    if (page.paperBackgroundColor) {
+      output.drawRectangle({x,y,width,height,color:rgbHex(page.paperBackgroundColor),opacity:page.paperBackgroundOpacity});
+    }
     if (page.paperTemplate === 'notability-legacy-grid') {
       const [pageWidth, pageHeight] = page.size;
       const step = pageHeight / 50;
@@ -151,12 +302,11 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
         paint([x, 0], [x, pageHeight]);
       }
     }
-    if (page.paperBackgroundColor) {
-      output.drawRectangle({x,y,width,height,color:rgbHex(page.paperBackgroundColor),opacity:page.paperBackgroundOpacity});
-    }
     if (page.paperTemplate==='hinote-grid' || page.paperTemplate?.startsWith('freenotes-')) {
       const [pageWidth,pageHeight] = page.size;
       const step = page.paperSpacing;
+      if (!Number.isFinite(step) || step<=0)
+        throw objectFailure(pageNumber,'纸张模板','线格间距无效，无法保留纸张外观');
       const color = rgbHex(page.paperLineColor ?? '#bcbcbc');
       const line = (start,end) => output.drawLine({
         start:point(start),end:point(end),thickness:page.paperLineWidth ?? 0.5,
@@ -164,7 +314,9 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
       });
       const columns = Math.floor(pageWidth / step);
       const rows = Math.floor(pageHeight / step);
-      if (page.paperTemplate === 'freenotes-dotted' && columns * rows <= 10000) {
+      if (page.paperTemplate === 'freenotes-dotted') {
+        if (columns * rows > 100000)
+          throw objectFailure(pageNumber,'纸张模板','点阵过密，无法完整保留所有纸张点位');
         const radius = Math.max(0.45,(page.paperLineWidth ?? 0.5)*0.65);
         const left = (pageWidth - (columns-1)*step)/2;
         for (let row=0; row<rows; row++) {
@@ -173,9 +325,11 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
             output.drawCircle({x:center.x,y:center.y,size:radius,color,opacity:page.paperLineOpacity ?? 1});
           }
         }
-      } else if (page.paperTemplate !== 'freenotes-dotted') {
+      } else {
+        if (rows>10000 || (page.paperTemplate!=='freenotes-ruled' && columns>10000))
+          throw objectFailure(pageNumber,'纸张模板','线格过密，无法完整保留所有纸张线条');
         const margin = page.paperTemplate === 'freenotes-ruled' ? Math.min(16,pageWidth/4) : 0;
-        for (let row=1; row<=Math.min(rows,10000); row++) {
+        for (let row=1; row<=rows; row++) {
           line([margin,row*step],[pageWidth-margin,row*step]);
         }
         if (page.paperTemplate==='hinote-grid') {
@@ -186,172 +340,219 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1) {
         }
         if (page.paperTemplate === 'freenotes-grid') {
           const left = (pageWidth - (columns-1)*step)/2;
-          for (let column=0; column<Math.min(columns,10000); column++) {
+          for (let column=0; column<columns; column++) {
             const x = left+column*step;
             line([x,0],[x,pageHeight]);
           }
         }
       }
     }
-    for (const ink of page.annotations.flatMap(displayPaths)) {
-      if (ink.kind==='shape') {
-        const points=ink.points.map(point);
-        const path=ink.path ? ink.path.map(command => command.code + ' ' + command.points.map(pos=>{const p=point(pos);return p.x+' '+(-p.y);}).join(' ')).join(' ')
-          : points.map((p,i)=>(i?'L ':'M ')+p.x+' '+(-p.y)).join(' ')+(ink.closed?' Z':'');
-        output.drawSvgPath(path,{x:0,y:0,color:ink.fillOpacity>0?rgbHex(ink.fill):undefined,opacity:ink.fillOpacity,borderColor:ink.width>0?rgbHex(ink.color):undefined,borderOpacity:ink.opacity,borderWidth:ink.width,...(ink.width>0?dashOptions(ink):{})});
-        continue;
-      }
-      const dashed=ink.kind==='stroke' && ink.points.length>1 && ['dashed','dotted'].includes(ink.line);
-      const outlinedDash=dashed && (ink.blend || ink.airbrush || ink.widthFactors?.some(factor=>factor!==1));
-      if (dashed && !outlinedDash) {
-        const path=ink.points.map((pos,i)=>{const p=point(pos);return (i?'L ':'M ')+p.x+' '+(-p.y);}).join(' ');
-        output.drawSvgPath(path,{x:0,y:0,borderColor:rgbHex(ink.color),borderWidth:ink.width,borderOpacity:ink.opacity,...dashOptions(ink)});
-        continue;
-      }
-      if (ink.kind === 'image' || ink.kind === 'text') {
-        const [left, top, right, bottom] = ink.glyphBounds ?? ink.rect;
-        const dx = display[0]/page.size[0], dy = display[1]/page.size[1];
-        const rotation = (ink.rotation ?? 0)*Math.PI/180;
-        const position = ([u,v]) => {
-          const a = u-(right+left)/2, b = v-(bottom+top)/2;
-          return point([(left+right)/2+a*Math.cos(rotation)-b*Math.sin(rotation),(top+bottom)/2+a*Math.sin(rotation)+b*Math.cos(rotation)]);
-        };
-        const rotate=degrees(angle-(ink.rotation??0));
-        if (ink.kind === 'image') {
-          if (isPdf(ink.bytes)) {
-            const source=await readPdf(ink.bytes);
-            const [imported]=await pdf.copyPages(source,[0]);
-            const image=await pdf.embedPage(imported);
-            output.drawPage(image,{...position([left,bottom]),
-              width:(right-left)*dx,height:(bottom-top)*dy,rotate});
-          } else {
-            const image=await embedPicture(pdf,ink.bytes);
-            const placement={...position([left,bottom]),
-              width:(right-left)*dx,height:(bottom-top)*dy,rotate};
-            if (image.jpx) output.pushOperators(...drawImage(output.node.newXObject('Image',image.jpx),{...placement,xSkew:degrees(0),ySkew:degrees(0)}));
-            else {
-              await image.embed();
-              output.drawImage(image,placement);
-            }
+    for (const [index,item] of page.annotations.entries()) {
+      try {
+        for (const ink of displayPaths(item)) {
+          if (ink.kind==='shape') {
+            const points=ink.points.map(point);
+            const path=ink.path ? ink.path.map(command => command.code + ' ' + command.points.map(pos=>{const p=point(pos);return p.x+' '+(-p.y);}).join(' ')).join(' ')
+              : points.map((p,i)=>(i?'L ':'M ')+p.x+' '+(-p.y)).join(' ')+(ink.closed?' Z':'');
+            output.drawSvgPath(path,{x:0,y:0,color:ink.fillOpacity>0?rgbHex(ink.fill):undefined,opacity:ink.fillOpacity,borderColor:ink.width>0?rgbHex(ink.color):undefined,borderOpacity:ink.opacity,borderWidth:ink.width,...(ink.width>0?dashOptions(ink):{})});
+            continue;
           }
-        } else if (ink.text) {
-          const size=Math.min(10000,Math.max(1,ink.fontSize || 16));
-          const color=ink.color ?? '#000000';
-          if (ink.backgroundColor) {
-            output.drawRectangle({...position([left,bottom]),width:(right-left)*dx,height:(bottom-top)*dy,
-              rotate,color:rgbHex(ink.backgroundColor),opacity:ink.backgroundOpacity??1});
+          const dashed=ink.kind==='stroke' && ink.points.length>1 && ['dashed','dotted'].includes(ink.line);
+          const outlinedDash=dashed && (ink.blend || ink.airbrush || ink.widthFactors?.some(factor=>factor!==1));
+          if (dashed && !outlinedDash) {
+            const path=ink.points.map((pos,i)=>{const p=point(pos);return (i?'L ':'M ')+p.x+' '+(-p.y);}).join(' ');
+            output.drawSvgPath(path,{x:0,y:0,borderColor:rgbHex(ink.color),borderWidth:ink.width,borderOpacity:ink.opacity,...dashOptions(ink)});
+            continue;
           }
-          if (typeof OffscreenCanvas !== 'undefined') {
-            const canvas=new OffscreenCanvas(1,1), ctx=canvas.getContext('2d');
-            const textWidth=right-left, textHeight=bottom-top;
-            const scale=Math.min(2,4096/Math.max(textWidth,textHeight),Math.sqrt(750000/(textWidth*textHeight)));
-            canvas.width=Math.max(1,Math.ceil(textWidth*scale)); canvas.height=Math.max(1,Math.ceil(textHeight*scale));
-            if (!ctx) throw Error('浏览器无法绘制文字');
-            ctx.scale(scale,scale);
-            ctx.textBaseline='alphabetic';
-            ctx.fillStyle=color;
-            const paragraphs=ink.text.replaceAll('\r','').split('\n');
-            if(ink.runs?.length) {
-              drawRichText(ctx,ink,textWidth,textHeight);
-            } else {
-              function wrap(fontSize) {
-                const face=String(ink.fontKey??'').replace(/[^\p{L}\p{N} _-]/gu,'');
-                ctx.font=(ink.italic?'italic ':'')+(ink.bold?'bold ':'')+fontSize+'px '+(face?'"'+face+'", ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
-                const lines=[];
-                for (const paragraph of paragraphs) {
-                  let line='';
-                  for (const ch of paragraph) {
-                    if (line && ctx.measureText(line+ch).width>textWidth) {
-                      lines.push(line.trimEnd());
-                      line='';
-                    }
-                    line+=ch;
-                  }
-                  lines.push(line.trimEnd());
+          if (ink.kind === 'image' || ink.kind === 'text') {
+            const [left, top, right, bottom] = ink.glyphBounds ?? ink.rect;
+            const dx = display[0]/page.size[0], dy = display[1]/page.size[1];
+            const rotation = (ink.rotation ?? 0)*Math.PI/180;
+            const position = ([u,v]) => {
+              const a = u-(right+left)/2, b = v-(bottom+top)/2;
+              return point([(left+right)/2+a*Math.cos(rotation)-b*Math.sin(rotation),(top+bottom)/2+a*Math.sin(rotation)+b*Math.cos(rotation)]);
+            };
+            const rotate=degrees(angle-(ink.rotation??0));
+            if (ink.kind === 'image') {
+              if (isPdf(ink.bytes)) {
+                const source=await readPdf(ink.bytes);
+                if (source.getPageCount()!==1) throw Error('矢量图片包含多页 PDF，无法确认应显示的页面');
+                const [imported]=await pdf.copyPages(source,[0]);
+                foldPdfAnnotationAppearances(imported,'矢量图片的 PDF 包含独立批注，嵌入时无法保留批注外观');
+                const media=imported.getMediaBox(), crop=imported.getCropBox();
+                const cropLeft=Math.max(media.x,crop.x), cropBottom=Math.max(media.y,crop.y);
+                const cropRight=Math.min(media.x+media.width,crop.x+crop.width);
+                const cropTop=Math.min(media.y+media.height,crop.y+crop.height);
+                if (!(cropRight>cropLeft && cropTop>cropBottom)) throw Error('矢量图片的 PDF 裁切范围无效');
+                const rotation=(imported.getRotation().angle%360+360)%360;
+                const matrix={
+                  0:[1,0,0,1,-cropLeft,-cropBottom],
+                  90:[0,-1,1,0,-cropBottom,cropRight],
+                  180:[-1,0,0,-1,cropRight,cropTop],
+                  270:[0,1,-1,0,cropTop,-cropLeft],
+                }[rotation];
+                if (!matrix) throw Error('矢量图片的 PDF 旋转角度无效');
+                const image=await pdf.embedPage(imported,{left:cropLeft,bottom:cropBottom,right:cropRight,top:cropTop},matrix);
+                const swapsAxes=rotation===90||rotation===270;
+                const opacity=ink.opacity??1;
+                if (opacity<1) {
+                  await image.embed();
+                  pdf.context.lookup(image.ref).dict.set(PDFName.of('Group'),pdf.context.obj({
+                    S:'Transparency',CS:'DeviceRGB',I:true,
+                  }));
                 }
-                return lines;
+                output.drawPage(image,{...position([left,bottom]),
+                  xScale:(right-left)*dx/(swapsAxes?image.height:image.width),
+                  yScale:(bottom-top)*dy/(swapsAxes?image.width:image.height),
+                  rotate,opacity});
+              } else {
+                const image=await embedPicture(pdf,ink.bytes);
+                const placement={...position([left,bottom]),
+                  width:(right-left)*dx,height:(bottom-top)*dy,rotate,opacity:ink.opacity??1};
+                if (image.jpx) output.pushOperators(...drawImage(output.node.newXObject('Image',image.jpx),{...placement,xSkew:degrees(0),ySkew:degrees(0)}));
+                else {
+                  await image.embed();
+                  output.drawImage(image,placement);
+                }
               }
-              let fontSize=Math.min(size,textHeight), lines=wrap(fontSize);
-              for (let attempt=0; attempt<20 && lines.length*fontSize*1.18>textHeight; attempt++) {
-                fontSize*=0.88;
-                lines=wrap(fontSize);
+            } else if (ink.text) {
+              const size=Math.min(10000,Math.max(1,ink.fontSize || 16));
+              const color=ink.color ?? '#000000';
+              if (ink.backgroundColor) {
+                output.drawRectangle({...position([left,bottom]),width:(right-left)*dx,height:(bottom-top)*dy,
+                  rotate,color:rgbHex(ink.backgroundColor),opacity:ink.backgroundOpacity??1});
               }
-              const stride=Math.min(fontSize*1.18,textHeight/lines.length);
-              ctx.textAlign=['center','right'].includes(ink.align)?ink.align:'left';
-              const anchor=ctx.textAlign==='center'?textWidth/2:ctx.textAlign==='right'?textWidth:0;
-              lines.forEach((line,i)=>{
-                const baseline=stride*i+Math.min(fontSize,stride)*0.82;
-                ctx.fillText(line,anchor,baseline,textWidth);
-                const length=Math.min(textWidth,ctx.measureText(line).width);
-                const start=anchor*(1-length/textWidth);
-                if(ink.underline) ctx.fillRect(start,baseline+fontSize*0.07,length,fontSize*0.055);
-                if(ink.strikethrough) ctx.fillRect(start,baseline-fontSize*0.3,length,fontSize*0.055);
-              });
+              if (typeof OffscreenCanvas !== 'undefined') {
+                const canvas=new OffscreenCanvas(1,1), ctx=canvas.getContext('2d');
+                const textWidth=right-left, textHeight=bottom-top;
+                const scale=Math.min(2,4096/Math.max(textWidth,textHeight),Math.sqrt(750000/(textWidth*textHeight)));
+                canvas.width=Math.max(1,Math.ceil(textWidth*scale)); canvas.height=Math.max(1,Math.ceil(textHeight*scale));
+                if (!ctx) throw Error('浏览器无法绘制文字');
+                ctx.scale(scale,scale);
+                ctx.textBaseline='alphabetic';
+                ctx.fillStyle=color;
+                const paragraphs=ink.text.replaceAll('\r','').split('\n');
+                if(ink.runs?.length) {
+                  drawRichText(ctx,ink,textWidth,textHeight);
+                } else {
+                  function wrap(fontSize) {
+                    const face=String(ink.fontKey??'').replace(/[^\p{L}\p{N} _-]/gu,'');
+                    ctx.font=(ink.italic?'italic ':'')+(ink.bold?'bold ':'')+fontSize+'px '+(face?'"'+face+'", ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
+                    const lines=[];
+                    for (const paragraph of paragraphs) {
+                      let line='';
+                      for (const ch of paragraph) {
+                        if (line && ctx.measureText(line+ch).width>textWidth) {
+                          lines.push(line.trimEnd());
+                          line='';
+                        }
+                        line+=ch;
+                      }
+                      lines.push(line.trimEnd());
+                    }
+                    return lines;
+                  }
+                  let fontSize=Math.min(size,textHeight), lines=wrap(fontSize);
+                  for (let attempt=0; attempt<20 && lines.length*fontSize*1.18>textHeight; attempt++) {
+                    fontSize*=0.88;
+                    lines=wrap(fontSize);
+                  }
+                  const stride=Math.min(fontSize*1.18,textHeight/lines.length);
+                  ctx.textAlign=['center','right'].includes(ink.align)?ink.align:'left';
+                  const anchor=ctx.textAlign==='center'?textWidth/2:ctx.textAlign==='right'?textWidth:0;
+                  lines.forEach((line,i)=>{
+                    const baseline=stride*i+Math.min(fontSize,stride)*0.82;
+                    ctx.fillText(line,anchor,baseline,textWidth);
+                    const length=Math.min(textWidth,ctx.measureText(line).width);
+                    const start=anchor*(1-length/textWidth);
+                    if(ink.underline) ctx.fillRect(start,baseline+fontSize*0.07,length,fontSize*0.055);
+                    if(ink.strikethrough) ctx.fillRect(start,baseline-fontSize*0.3,length,fontSize*0.055);
+                  });
+                }
+                const image=await pdf.embedPng(await (await canvas.convertToBlob()).arrayBuffer());
+                await image.embed();
+                output.drawImage(image,{...position([left,bottom]),width:textWidth*dx,height:textHeight*dy,rotate,opacity:ink.runs?.length ? 1 : ink.opacity??1});
+              } else {
+                const font=await pdf.embedFont(StandardFonts.Helvetica);
+                try { font.encodeText(ink.text.replace(/[\n\r]/g,'')); }
+                catch { throw Error('此环境无法绘制该文字，需要支持 OffscreenCanvas 的浏览器'); }
+                for (const [i,line] of ink.text.split('\n').entries()) {
+                  output.drawText(line,{...position([left,top+size*(1+i*1.2)]),font,size:size*dy,rotate,color:rgbHex(color),opacity:ink.opacity??1});
+                }
+              }
             }
-            const image=await pdf.embedPng(await (await canvas.convertToBlob()).arrayBuffer());
-            await image.embed();
-            output.drawImage(image,{...position([left,bottom]),width:textWidth*dx,height:textHeight*dy,rotate,opacity:ink.runs?.length ? 1 : ink.opacity??1});
-          } else {
-            const font=await pdf.embedFont(StandardFonts.Helvetica);
-            try { font.encodeText(ink.text.replace(/[\n\r]/g,'')); }
-            catch { throw Error('此环境无法绘制该文字，需要支持 OffscreenCanvas 的浏览器'); }
-            for (const [i,line] of ink.text.split('\n').entries()) {
-              output.drawText(line,{...position([left,top+size*(1+i*1.2)]),font,size:size*dy,rotate,color:rgbHex(color),opacity:ink.opacity??1});
+            continue;
+          }
+          if (ink.kind !== 'stroke') throw Error('此页面含有尚未支持的覆盖对象');
+          const color = rgbHex(ink.color);
+          const scale = Math.min(display[0] / page.size[0], display[1] / page.size[1]);
+          const diameter = i => ink.width * (ink.widthFactors?.[i] ?? 1) * scale;
+          const translucent = ink.opacity !== 1 || ink.blend;
+          const overlay = translucent ? await PDFDocument.create() : null;
+          const layer = overlay ? overlay.addPage([width,height]) : output;
+          const local = position => {
+            const p = point(position);
+            return overlay ? {x:p.x-x,y:p.y-y} : p;
+          };
+          const runs=outlinedDash ? dashRuns(ink) : null;
+          const paintInk=(page,factor)=>{
+            if (runs) {
+              for(const run of runs) page.pushOperators(inkPath(run,local,i=>ink.width*run[i][2]*scale*factor/2,color));
+            } else page.pushOperators(inkPath(ink.points,local,i=>diameter(i)*factor/2,color));
+          };
+          if (ink.airbrush) {
+            // Nested transparency groups soften the outer edge without seams
+            // at overlapping segments of the same stroke.
+            for (const [radius,opacity] of [[1,.16],[.88,.32],[.76,.58],[.64,1]]) {
+              const ring=await PDFDocument.create(), mask=ring.addPage([width,height]);
+              paintInk(mask,radius);
+              const embeddedMask=await layer.doc.embedPage(mask);
+              await embeddedMask.embed();
+              layer.drawPage(embeddedMask,{opacity});
             }
+          } else paintInk(layer,1);
+          // A transparency group keeps joins of the same stroke from darkening.
+          if (overlay) {
+            const embedded=await pdf.embedPage(layer);
+            await embedded.embed();
+            pdf.context.lookup(embedded.ref).dict.set(PDFName.of('Group'),PDFDict.fromMapWithContext(new Map([
+              [PDFName.of('S'),PDFName.of('Transparency')], [PDFName.of('CS'),PDFName.of('DeviceRGB')]
+            ]),pdf.context));
+            output.drawPage(embedded,{x,y,opacity:ink.opacity,blendMode:ink.blend?BlendMode.Multiply:undefined});
           }
         }
-        continue;
-      }
-      if (ink.kind !== 'stroke') throw Error('此页面含有尚未支持的覆盖对象');
-      const color = rgbHex(ink.color);
-      const scale = Math.min(display[0] / page.size[0], display[1] / page.size[1]);
-      const diameter = i => ink.width * (ink.widthFactors?.[i] ?? 1) * scale;
-      const translucent = ink.opacity !== 1 || ink.blend;
-      const overlay = translucent ? await PDFDocument.create() : null;
-      const layer = overlay ? overlay.addPage([width,height]) : output;
-      const local = position => {
-        const p = point(position);
-        return overlay ? {x:p.x-x,y:p.y-y} : p;
-      };
-      const runs=outlinedDash ? dashRuns(ink) : null;
-      const paintInk=(page,factor)=>{
-        if (runs) {
-          for(const run of runs) page.pushOperators(inkPath(run,local,i=>ink.width*run[i][2]*scale*factor/2,color));
-        } else page.pushOperators(inkPath(ink.points,local,i=>diameter(i)*factor/2,color));
-      };
-      if (ink.airbrush) {
-        // Nested transparency groups soften the outer edge without seams
-        // at overlapping segments of the same stroke.
-        for (const [radius,opacity] of [[1,.16],[.88,.32],[.76,.58],[.64,1]]) {
-          const ring=await PDFDocument.create(), mask=ring.addPage([width,height]);
-          paintInk(mask,radius);
-          const embeddedMask=await layer.doc.embedPage(mask);
-          await embeddedMask.embed();
-          layer.drawPage(embeddedMask,{opacity});
-        }
-      } else paintInk(layer,1);
-      // A transparency group keeps joins of the same stroke from darkening.
-      if (overlay) {
-        const embedded=await pdf.embedPage(layer);
-        await embedded.embed();
-        pdf.context.lookup(embedded.ref).dict.set(PDFName.of('Group'),PDFDict.fromMapWithContext(new Map([
-          [PDFName.of('S'),PDFName.of('Transparency')], [PDFName.of('CS'),PDFName.of('DeviceRGB')]
-        ]),pdf.context));
-        output.drawPage(embedded,{x,y,opacity:ink.opacity,blendMode:ink.blend?BlendMode.Multiply:undefined});
+      } catch (cause) {
+        const reason = cause?.message ?? String(cause);
+        const error = objectFailure(pageNumber,item.kind,item.kind==='image'?'无法保留图片：'+reason:reason);
+        if (sourcePage !== pageNumber) error.objectIssue.sourcePage = sourcePage;
+        error.objectIssue.object = index+1;
+        error.objectIssue.sourceObjectId = item.sourceId ?? item.id ?? null;
+        throw error;
       }
     }
-    if (page.edits.length) throw Error('此页面含有尚未支持的文字对象');
+    if (page.edits.length) {
+      const error = objectFailure(pageNumber,'text','此页面含有尚未支持的文字对象');
+      if (sourcePage !== pageNumber) error.objectIssue.sourcePage = sourcePage;
+      throw error;
+    }
     if (outputScale !== 1) scalePage(output,outputScale,outputScale);
   }
-  // Page destinations only survive when both ends share a PDF asset.
+  relinkCopiedPages(copiesByDocument,pdf.context,linkStats);
   const outputs=pdf.getPages();
   const indices=new Map(pages.map((n,i)=>[n-1,i]));
   for(const [i,no] of pages.entries()) for(const link of model.pages[no-1].links??[]) {
     const dest=outputs[indices.get(link.target)];
-    if(!dest) continue;
+    if(!dest) {
+      if (linkStats) {
+        linkStats.omitted++;
+        if (linkStats.byPage) linkStats.byPage[i]++;
+      }
+      continue;
+    }
     const box=(page,[l,t,r,b])=>{
-      const {x,y,height}=page.getMediaBox();
-      return [x+l*outputScale,y+height-b*outputScale,x+r*outputScale,y+height-t*outputScale];
+      const a=pagePoint(page,[l*outputScale,t*outputScale]);
+      const z=pagePoint(page,[r*outputScale,b*outputScale]);
+      return [Math.min(a.x,z.x),Math.min(a.y,z.y),Math.max(a.x,z.x),Math.max(a.y,z.y)];
     };
     const annot=pdf.context.obj({Type:'Annot',Subtype:'Link',Border:[0,0,0],
       Rect:box(outputs[i],link.rect),Dest:[dest.ref,'FitR',...box(dest,link.area)]});

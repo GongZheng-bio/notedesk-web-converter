@@ -34,7 +34,7 @@ test('private StarNote sample can be identified when present',async()=>{
 
 import {convert} from '../src/converter.js';
 import {documentModel,sheet} from '../src/model.js';
-import {field} from '../src/wire.js';
+import {field,Wire} from '../src/wire.js';
 import {concat,jsonBytes,unzip} from '../src/archive.js';
 import {importStarNote} from '../src/starnote.js';
 import {exportFreeNotes} from '../src/freenotes.js';
@@ -96,12 +96,57 @@ test('StarNote groups keep text above its plate and report omitted source rows i
     assert.deepEqual(error.report.failureObjects,[{page:1,type:'StarNote 对象 999',sourceObjectId:'unsupported',reason:'未识别的 StarNote 对象类型'}]);
     return true;
   });
+  const broken=zipStore([
+    ['doc/note/pb/note_info',info],
+    ['doc/shape/p#r#1.zip',zipStore([['rows',concat([data,row('missing-ink',2)])]])],
+  ]);
+  const brokenFile=new File([zipStore([['extraInfo',jsonBytes({version:2})],['test.note',broken]])],'broken.note');
+  await assert.rejects(convert(brokenFile,'note'),error=>{
+    assert.equal(error.report.unidentifiedObjects,1);
+    assert.deepEqual(error.report.failureObjects.map(({page,sourceObjectId})=>[page,sourceObjectId]),
+      [[1,'unsupported'],[1,'missing-ink']]);
+    assert.equal(error.report.sourceObjects.at(-1).status,'failed');
+    assert.match(error.report.failureObjects[1].reason,/缺少笔迹点/);
+    return true;
+  });
   const a=m.pages[0].annotations;
   assert.deepEqual(a.map(i=>i.sourceId),['plate','caption','geometry','geometry']);
   assert.deepEqual(a[2].points[0],[12,24].map(n=>n*(72/254)));
   for(const exporter of [exportGoodNotes,exportFreeNotes,exportNotability]) {
     const out=await exporter(m,{editableText:true});
     assert.deepEqual([out.nativeImages,out.nativeText,out.nativeStrokes],[1,1,2]);
+  }
+});
+
+test('StarNote blocks export and rolls back a geometry object with an unknown visible feature',async()=>{
+  const info=field(1,concat([field(12,jsonBytes({pageInfoMap:{p:{width:2100,height:2970}}})),field(20,jsonBytes({pageNameList:['p']}))]));
+  const line={geometry:{type:'LineString',coordinates:[[10,20],[30,40]]},
+    properties:{strokeAttr:{width:2,enableColor:true}}};
+  const file=feature=>{
+    const features=[line,{geometry:{type:'FeatureCollection',features:[feature]}}];
+    const row=field(1,concat([field(1,'mixed-geometry'),field(12,40),
+      field(7,jsonBytes({left:0,top:0,right:300,bottom:300})),
+      field(20,jsonBytes({featureCollection:JSON.stringify({features})}))]));
+    const note=zipStore([['doc/note/pb/note_info',info],['doc/shape/p#r#1.zip',zipStore([['rows',row]])]]);
+    return new File([note],'geometry.note');
+  };
+  const result=await convert(file(line),'freenotes');
+  assert.equal(result.report.sourceObjects[0].outputs,2);
+  assert.equal(result.report.encodedObjects,2);
+
+  const unknownFeatures=[
+    {...line,geometry:{...line.geometry,type:'FutureBezier'},properties:{...line.properties,subType:'Line'}},
+    {...line,properties:{...line.properties,subType:'FutureBezier'}},
+  ];
+  for(const feature of unknownFeatures) {
+    await assert.rejects(convert(file(feature),'freenotes'),({report})=>{
+      assert.equal(report.status,'failed');
+      assert.equal(report.sourceObjects[0].status,'failed');
+      assert.equal(report.sourceObjects[0].outputs,0);
+      assert.deepEqual(report.failureObjects.map(({page,sourceObjectId})=>[page,sourceObjectId]),[[1,'mixed-geometry']]);
+      assert.match(report.failureObjects[0].reason,/子图形 2.1.*FutureBezier/);
+      return true;
+    });
   }
 });
 
@@ -267,6 +312,38 @@ test('StarNote refuses to export when a page background resource is missing', as
   }
 });
 
+test('StarNote preserves a referenced shared template and fails on a missing template', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const page=sheet([320,460]);
+  page.paperBackgroundColor='#ffee88';
+  const {bytes}=await exportStarNote(documentModel('shared paper',[sheet([320,460]),page]));
+  const archive=await unzip(bytes);
+  const [indexPath,index]=[...archive].find(([path])=>path.includes('/virtual/page/pb/'));
+  const [firstRow,secondRow]=new Wire(index).all(1);
+  const second=new Wire(secondRow);
+  const originalPath=second.text(10);
+  const originalKey=originalPath.slice('/document/'.length);
+  const sharedKey=originalKey.replace(/[^/]+[.]template_json$/,'shared.template_json');
+  archive.set(sharedKey,archive.get(originalKey));
+  archive.delete(originalKey);
+  const newPath=originalPath.replace(/[^/]+[.]template_json$/,'shared.template_json');
+  const updatedRow=concat([field(1,second.text(1)),field(9,'geo_layout'),field(10,newPath)]);
+  archive.set(indexPath,concat([field(1,firstRow),field(1,updatedRow)]));
+  const restored=await convert(new File([zipStore([...archive])],'shared.note'),'pdf');
+  const {PDFDocument}=await import('../src/vendor/pdf-lib.mjs');
+  const pdf=await PDFDocument.load(restored.bytes);
+  assert.equal(pdf.getPageCount(),2);
+  assert.ok(pdf.getPage(1).node.Contents());
+  archive.delete(sharedKey);
+  await assert.rejects(convert(new File([zipStore([...archive])],'missing.note'),'pdf'), error=>{
+    assert.equal(error.report.visualPreservation,'failed');
+    assert.deepEqual(error.report.failureObjects,[{
+      page:2,type:'StarNote 纸张底图',reason:'纸张模板资源缺失',
+    }]);
+    return true;
+  });
+});
+
 test('Goodnotes → StarNote exports a distinct .note archive and reads back native ink', async () => {
   const {stroke}=await import('../src/model.js');
   const {outputName}=await import('../src/formats.js');
@@ -276,7 +353,19 @@ test('Goodnotes → StarNote exports a distinct .note archive and reads back nat
   const result=await convert(file,'starnote');
   assert.equal(outputName(file.name,'starnote',new Set()),'ink-StarNote.note');
   assert.equal(await identifyNoteArchive(result.bytes),'starnote');
-  const model=await importStarNote(await unzip(result.bytes),'ink');
+  const archive=await unzip(result.bytes);
+  const [indexPath]=[...archive.keys()].filter(path=>path.endsWith('/note/pb/note_info'));
+  const doc=indexPath.split('/')[0];
+  const {imageSize}=await import('../src/image-size.js');
+  assert.deepEqual(imageSize(archive.get(doc+'/'+doc+'.png')),[1,1]);
+  const pageIndex=[...archive].find(([path])=>path.includes('/virtual/page/pb/'))[1];
+  for (const row of new Wire(pageIndex).all(1).map(bytes=>new Wire(bytes))) {
+    const path=row.text(10);
+    assert.ok(path.startsWith('/document/'+doc+'/'));
+    assert.ok(path.includes(row.text(9)==='import_pdf' ? '/resource/content/' : '/template/json/'));
+    assert.ok(archive.has(path.slice('/document/'.length)));
+  }
+  const model=await importStarNote(archive,'ink');
   assert.deepEqual(model.pages.map(p=>p.size.map(Math.round)),[[320,460],[460,320]]);
   assert.deepEqual(model.pages.map(p=>p.annotations.length),[1,0]);
   const [actual]=model.pages[0].annotations;
@@ -285,6 +374,9 @@ test('Goodnotes → StarNote exports a distinct .note archive and reads back nat
   assert.ok(Math.abs(actual.width-3)<1e-5);
   assert.ok(Math.abs(actual.widthFactors[0]-1/3)<1e-4);
   assert.equal(result.report.objectEncoding[0].targetObjects[0].targetObjectId,actual.sourceId);
+  assert.equal(result.report.adjustedStrokeObjects,0);
+  assert.equal(result.report.quantizedStrokeObjects,1);
+  assert.match(result.note,/1 个笔迹对象有编码精度差异/);
 });
 
 test('StarNote export preserves solid paper color and reports pressure quantization', async () => {
@@ -300,8 +392,799 @@ test('StarNote export preserves solid paper color and reports pressure quantizat
   const stream=pdf.context.lookup(contents.asArray()[0]);
   const operators=new TextDecoder().decode(stream.getUnencodedContents());
   assert.match(operators,/1 0\.9333333333333333 0\.5333333333333333 rg/);
-  assert.equal(out.widthChanges.length,1);
-  assert.equal(out.widthChanges[0].minimum,0);
-  assert.deepEqual(out.widthChanges[0].before,[1,3,2]);
-  assert.ok(out.widthChanges[0].after.every((width,i)=>Math.abs(width-read.annotations[0].width*read.annotations[0].widthFactors[i])<1e-8));
+  assert.equal(out.widthQuantization.length,1);
+  assert.equal(out.widthQuantization[0].minimum,0);
+  assert.deepEqual(out.widthQuantization[0].before,[1,3,2]);
+  assert.ok(out.widthQuantization[0].after.every((width,i)=>Math.abs(width-read.annotations[0].width*read.annotations[0].widthFactors[i])<1e-8));
+});
+
+test('Goodnotes → StarNote keeps the PNG bytes, placement and model object order', async () => {
+  const {stroke}=await import('../src/model.js');
+  const {backplate}=await import('../src/starnote-art.js');
+  const {importGoodNotes}=await import('../src/goodnotes.js');
+  const ink=stroke([[15,22],[100,100]],[3,3],'#123456',1);
+  const image={kind:'image',rect:[25,34,56,91],bytes:await backplate(0xff1637aa)};
+  const source=await exportGoodNotes(documentModel('layered',[sheet([320,460],null,[ink,image,ink])]));
+  const expected=(await importGoodNotes(await unzip(source.bytes),'layered')).pages[0].annotations;
+  const result=await convert(new File([source.bytes],'layered.goodnotes'),'starnote');
+  const model=await importStarNote(await unzip(result.bytes),'layered');
+  const objects=model.pages[0].annotations;
+  assert.deepEqual(objects.map(a=>a.kind),expected.map(a=>a.kind));
+  const actual=objects.find(a=>a.kind==='image');
+  assert.deepEqual(actual.bytes,image.bytes);
+  assert.deepEqual(actual.rect.map(Math.round),image.rect);
+  assert.equal(result.report.nativeObjects.image,1);
+  assert.deepEqual(objects.map(a=>a.sourceId),result.report.objectEncoding.map(row=>row.targetObjects[0].targetObjectId));
+});
+
+test('PDF → StarNote retains original bytes, blank pages, text, rotation and crop boxes', async () => {
+  const {PDFDocument,degrees}=await import('../src/vendor/pdf-lib.mjs');
+  const pdf=await PDFDocument.create();
+  pdf.addPage([320,460]);
+  const rotated=pdf.addPage([600,400]);
+  rotated.setRotation(degrees(90));
+  rotated.setCropBox(25,40,500,300);
+  rotated.drawText('Background QA',{x:90,y:100});
+  const original=await pdf.save();
+  const result=await convert(new File([original],'mixed.pdf'),'starnote');
+  assert.equal(result.report.exportedPdfBackgroundPages,2);
+  assert.match(result.note,/2 页复用原始 PDF 字节/);
+  assert.doesNotMatch(result.note,/页使用重建的 PDF 底图/);
+  assert.deepEqual(result.report.pdfBackgrounds,[1,2].map(page=>({page,resource:'background-1.pdf',
+    resourcePage:page,method:'original-bytes',flattenedObjects:0})));
+  assert.ok(result.report.warnings.includes('已保留完整 PDF 底图'));
+  assert.equal(result.report.appVerification,'not-tested');
+  const archive=await unzip(result.bytes);
+  const resources=[...archive].filter(([path])=>path.includes('/resource/content/'));
+  assert.equal(resources.length,1);
+  assert.deepEqual(resources[0][1],original);
+  const note=await importStarNote(archive,'mixed');
+  assert.deepEqual(note.pages.map(p=>p.size.map(Math.round)),[[320,460],[400,600]]);
+  const [blank,content]=note.pages.map(p=>p.paper);
+  assert.equal(blank.pdf,content.pdf);
+  assert.deepEqual([blank.index,content.index],[0,1]);
+  assert.equal(content.pdf.getPage(1).getRotation().angle,90);
+  assert.deepEqual(content.pdf.getPage(1).getCropBox(),{x:25,y:40,width:500,height:300});
+  const restored=await convert(new File([result.bytes],'mixed-StarNote.note'),'pdf');
+  assert.deepEqual(restored.bytes,original);
+  const editableRequested=await convert(new File([original],'mixed.pdf'),'starnote',{editablePdf:true});
+  assert.equal(editableRequested.report.modelObjects.total,0);
+  assert.match(editableRequested.report.warnings.join(' '),/已保留完整 PDF 底图/);
+  const preserved=await convert(new File([editableRequested.bytes],'mixed-StarNote.note'),'pdf');
+  assert.deepEqual(preserved.bytes,original);
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  note.pageOrder=[2,1];
+  const reordered=await exportStarNote(note);
+  const reorderedArchive=await unzip(reordered.bytes);
+  const reorderedBackgrounds=[...reorderedArchive].filter(([path])=>path.includes('/resource/content/'));
+  assert.deepEqual(reorderedBackgrounds.map(([,bytes])=>bytes),[original]);
+  const reorderedModel=await importStarNote(reorderedArchive,'reordered');
+  assert.deepEqual(reorderedModel.pages.map(page=>page.paper.index),[1,0]);
+  assert.equal(reorderedModel.originalPdf,null);
+  const reorderedResult=await convert(new File([reordered.bytes],'reordered.note'),'pdf');
+  const reorderedPdf=await PDFDocument.load(reorderedResult.bytes);
+  assert.deepEqual(reorderedPdf.getPages().map(page=>page.getRotation().angle),[90,0]);
+  const secondPdf=await PDFDocument.create();
+  secondPdf.addPage([320,460]).setRotation(degrees(180));
+  const secondBytes=await secondPdf.save();
+  const secondPaper=await PDFDocument.load(secondBytes);
+  const mixed=documentModel('mixed resources',[
+    sheet([320,460],{pdf:secondPaper,index:0}),
+    ...note.pages,
+  ],original);
+  const mixedExport=await exportStarNote(mixed);
+  const mixedArchive=await unzip(mixedExport.bytes);
+  const mixedNote=await importStarNote(mixedArchive,'mixed resources');
+  assert.deepEqual(mixedNote.pages.map(({paper})=>paper.pdf.getPage(paper.index).getRotation().angle),[180,0,90]);
+  assert.equal([...mixedArchive].filter(([path])=>path.includes('/resource/content/')).length,2);
+  assert.deepEqual(mixedNote.pages[1].paper.originalBytes,original);
+  note.pageOrder=[2];
+  const selected=await exportStarNote(note);
+  const selectedArchive=await unzip(selected.bytes);
+  const [selectedPage]=(await importStarNote(selectedArchive,'selected')).pages;
+  assert.equal(selectedPage.paper.pdf.getPageCount(),1);
+  assert.equal(selectedPage.paper.pdf.getPage(0).getRotation().angle,90);
+  assert.deepEqual(selectedPage.paper.pdf.getPage(0).getCropBox(),rotated.getCropBox());
+  for (const [path,bytes] of selectedArchive) {
+    if (path.includes('/resource/content/')) assert.notDeepEqual(bytes,original);
+  }
+  archive.delete(resources[0][0]);
+  await assert.rejects(convert(new File([zipStore([...archive])],'missing.note'),'pdf'),error=>{
+    assert.equal(error.report.failureObjects[0].page,1);
+    assert.match(error.message,/PDF 底图资源缺失/);
+    return true;
+  });
+});
+
+test('StarNote keeps an independent ink layer over a copied PDF page', async () => {
+  const {PDFDocument}=await import('../src/vendor/pdf-lib.mjs');
+  const {stroke}=await import('../src/model.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const pdf=await PDFDocument.create();
+  pdf.addPage([320,460]).drawRectangle({x:12,y:20,width:30,height:40});
+  const ink=stroke([[25,35],[85,90],[135,55]],[.2,.8,2],'#1763be',1);
+  const out=await exportStarNote(documentModel('background + ink',[sheet([320,460],{pdf,index:0},[ink])]));
+  const [page]=(await importStarNote(await unzip(out.bytes),'background + ink')).pages;
+  assert.ok(page.paper.pdf.getPage(0).node.Contents());
+  assert.equal(page.annotations.length,1);
+  const [read]=page.annotations;
+  assert.deepEqual(read.points.map(p=>p.map(Math.round)),ink.points);
+  assert.ok(Math.abs(read.width-2)<1e-5);
+  assert.deepEqual(read.widthFactors.map(x=>Math.round(x*10)),[1,4,10]);
+});
+
+test('StarNote remaps a PDF link to the rebuilt destination page',async()=>{
+  const {PDFDocument,PDFName}=await import('../src/vendor/pdf-lib.mjs');
+  const {stroke}=await import('../src/model.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const pdf=await PDFDocument.create();
+  const first=pdf.addPage([320,460]);
+  const second=pdf.addPage([320,460]);
+  first.node.addAnnot(pdf.context.register(pdf.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[10,20,40,50],Dest:[second.ref,'Fit'],
+  })));
+  const original=await pdf.save();
+  const initial=await convert(new File([original],'linked.pdf'),'starnote');
+  assert.equal(initial.report.omittedLinks,0);
+  const model=await importStarNote(await unzip(initial.bytes),'linked');
+  model.pages[1].annotations.push(stroke([[30,70],[60,70]],[8,8],'#ffff00',.4,true));
+  model.pageOrder=[2,1];
+  const result=await exportStarNote(model);
+  assert.deepEqual(result.pdfBackgrounds.map(page=>page.method),['rebuilt','rebuilt']);
+  assert.deepEqual(result.omittedPageLinks,[]);
+  const {pages}=await importStarNote(await unzip(result.bytes),'linked');
+  assert.equal(pages.length,2);
+  const rebuilt=pages[0].paper.pdf;
+  assert.equal(rebuilt,pages[1].paper.pdf);
+  assert.deepEqual(pages.map(page=>page.paper.index),[0,1]);
+  assert.equal(rebuilt.getPageCount(),2);
+  const annot=rebuilt.context.lookup(rebuilt.getPage(1).node.Annots().get(0));
+  assert.equal(annot.lookup(PDFName.of('Dest')).get(0),rebuilt.getPage(0).ref);
+  assert.ok(rebuilt.getPage(0).node.Contents());
+});
+
+test('FreeNotes → StarNote retains cross-page links in a rebuilt PDF',async()=>{
+  const {PDFDocument,PDFName}=await import('../src/vendor/pdf-lib.mjs');
+  const pdf=await PDFDocument.create();
+  const first=pdf.addPage([320,460]);
+  const second=pdf.addPage([360,480]);
+  first.node.addAnnot(pdf.context.register(pdf.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[10,20,40,50],Dest:[second.ref,'Fit'],
+  })));
+  const free=await convert(new File([await pdf.save()],'linked.pdf'),'freenotes');
+  const star=await convert(new File([free.bytes],'linked.freenotes'),'starnote');
+  assert.equal(star.report.omittedLinks,0);
+  assert.deepEqual(star.report.pdfBackgrounds.map(page=>page.method),['rebuilt','rebuilt']);
+  const {pages}=await importStarNote(await unzip(star.bytes),'linked');
+  const [start,end]=pages.map(page=>page.paper);
+  assert.equal(start.pdf,end.pdf);
+  assert.deepEqual([start.index,end.index],[0,1]);
+  const entry=start.pdf.getPage(start.index).node.Annots().get(0);
+  const link=start.pdf.context.lookup(entry);
+  assert.equal(link.lookup(PDFName.of('Dest')).get(0),end.pdf.getPage(end.index).ref);
+});
+
+test('Goodnotes → StarNote maps a fine pen and pencil without widening the fine pen or losing a real taper', async () => {
+  const {stroke}=await import('../src/model.js');
+  const {importGoodNotes}=await import('../src/goodnotes.js');
+  const ink=[
+    stroke([[15,25],[35,25],[55,25]],[3,3,1.5],'#123456',1),
+    {...stroke([[15,45],[35,45]],[.2,.2],'#654321',1),brush:'fine-pen'},
+    {...stroke([[15,65],[35,65]],[2,2],'#543216',1),brush:'pencil'},
+  ];
+  const source=await exportGoodNotes(documentModel('brushes',[sheet([320,460],null,ink)]));
+  const expected=(await importGoodNotes(await unzip(source.bytes),'brushes')).pages[0].annotations;
+  assert.deepEqual(expected.map(item=>item.brush),[undefined,'fine-pen','pencil']);
+  const result=await convert(new File([source.bytes],'brushes.goodnotes'),'starnote');
+  const archive=await unzip(result.bytes);
+  const shape=[...archive].find(([path])=>path.includes('/shape/'))[1];
+  const [rows]=(await unzip(shape)).values();
+  assert.deepEqual(new Wire(rows).all(1).map(row=>new Wire(row).num(12)),[2,2,46]);
+  const actual=(await importStarNote(archive,'brushes')).pages[0].annotations;
+  assert.deepEqual(actual.map(item=>item.brush),[undefined,undefined,'pencil']);
+  for (const [index,item] of actual.entries()) {
+    assert.deepEqual(item.points.map(point=>point.map(Math.round)),expected[index].points.map(point=>point.map(Math.round)));
+    item.widthFactors.forEach((factor,sample)=>
+      assert.ok(Math.abs(item.width*factor-expected[index].width*expected[index].widthFactors[sample])<1e-4));
+  }
+  assert.ok(Math.abs(actual[0].widthFactors.at(-1)-.5)<1e-4);
+  assert.ok(Math.abs(actual[1].width-.2)<1e-6);
+  assert.equal(result.report.adjustedStrokeObjects,0);
+  assert.equal(result.report.approximateObjects,1);
+  assert.equal(result.report.brushMappingObjects,1);
+  assert.deepEqual(result.report.brushChanges.map(({page,object,from,to})=>({page,object,from,to})),
+    [{page:1,object:2,from:'fine-pen',to:'ballpoint'}]);
+});
+
+test('StarNote writes both rails of a double line and uses the visible fine pen diameter', async () => {
+  const {stroke}=await import('../src/model.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const double={...stroke([[10,30],[80,30]],[3,3],'#ff0000',1),parallelSpacing:6};
+  const fine={...stroke([[10,50],[80,50]],[3,3],'#000000',1),brush:'fine-pen',displayWidth:.2};
+  const out=await exportStarNote(documentModel('rail and thin pen',[sheet([100,100],null,[double,fine])]));
+  const reimported=await importStarNote(await unzip(out.bytes),'rail and thin pen');
+  const annotations=reimported.pages[0].annotations;
+  assert.deepEqual(annotations.map(item=>Math.round(item.points[0][1])),[27,33,50]);
+  assert.ok(annotations.slice(0,2).every(item=>Math.abs(item.width-1)<1e-6));
+  assert.ok(Math.abs(annotations[2].width-.2)<1e-6);
+  assert.deepEqual(out.objectEncoding.map(entry=>entry.targetObjects.map(item=>item.targetObjectId)),
+    [annotations.slice(0,2),annotations.slice(2)].map(group=>group.map(item=>item.sourceId)));
+  assert.deepEqual(out.widthChanges.map(entry=>entry.after),[[1,1],[.2,.2]]);
+  assert.equal(out.approximateObjects,2);
+});
+
+test('StarNote preserves dash gaps, dot positions and per-point widths in separate native strokes', async () => {
+  const {stroke}=await import('../src/model.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const dashed={...stroke([[10,20],[30,20]],[1,3],'#112233',1),line:'dashed',dashPattern:[5,5],dashPhase:2};
+  const dotted={...stroke([[10,35],[30,35]],[2,2],'#334455',1),line:'dotted',dashPattern:[0,8]};
+  const out=await exportStarNote(documentModel('pattern calibration',[sheet([100,100],null,[dashed,dotted])]));
+  const model=await importStarNote(await unzip(out.bytes),'pattern calibration');
+  const strokes=model.pages[0].annotations;
+  assert.deepEqual(strokes.map(ink=>ink.points.map(([x])=>Math.round(x))),[[10,13],[18,23],[28,30],[10],[18],[26]]);
+  assert.ok(Math.abs(strokes[1].width*strokes[1].widthFactors[0]-1.8)<1e-4);
+  assert.ok(Math.abs(strokes[1].width-2.3)<1e-4);
+  assert.deepEqual(out.objectEncoding.map(entry=>entry.targetObjects.length),[3,3]);
+  assert.equal(out.approximateObjects,2);
+});
+
+test('StarNote keeps transparent geometry fill with or without an outline', async () => {
+  const {PDFDocument,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
+  const info=field(1,concat([
+    field(12,jsonBytes({pageInfoMap:{p:{width:2100,height:2970}}})),
+    field(20,jsonBytes({pageNameList:['p']})),
+  ]));
+  const features=[true,false].map((enableColor,index)=>{
+    const x=100+index*300;
+    return {geometry:{type:'Polygon',coordinates:[[x,100],[x+180,100],[x+180,200],[x,100]]},
+      properties:{strokeAttr:{enableColor,width:8,color:0xff000000},
+        fillAttr:{enableColor:true,color:0x802080e0}}};
+  });
+  const shape=field(1,concat([field(1,'polygon'),field(12,40),
+    field(7,jsonBytes({left:100,top:100,right:600,bottom:200})),
+    field(20,jsonBytes({featureCollection:JSON.stringify({features})}))]));
+  const bytes=zipStore([['doc/note/pb/note_info',info],['doc/shape/p#r#1.zip',zipStore([['rows',shape]])]]);
+  const parsed=await importStarNote(await unzip(bytes),'translucent polygons');
+  const objects=parsed.pages[0].annotations;
+  assert.deepEqual(objects.map(o=>[o.kind,o.fill,o.fillOpacity]),Array(2).fill(['shape','#2080e0',128/255]));
+  assert.ok(objects[0].width>0);
+  assert.equal(objects[1].width,0);
+  const output=await convert(new File([bytes],'polygons.note'),'pdf');
+  const pdf=await PDFDocument.load(output.bytes);
+  const streams=pdf.getPage(0).node.Contents().asArray();
+  const operators=streams.map(ref=>new TextDecoder().decode(decodePDFRawStream(pdf.context.lookup(ref)).decode())).join('');
+  assert.equal((operators.match(/0\.12549019607843137 0\.5019607843137255 0\.8784313725490196 rg/g)??[]).length,2);
+});
+
+test('StarNote writes a filled triangle and an outlined rectangle as independent geometry records', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const triangle={kind:'shape',id:'triangle-source',closed:true,points:[[12,17],[42,27],[24,53]],
+    width:1.5,color:'#103050',opacity:170/255,fill:'#204080',fillOpacity:128/255};
+  const rectangle={...stroke([[10,10],[40,25],[32,41],[2,26],[10,10]],Array(5).fill(.2),'#abcdef',1),
+    closed:true,starGeometry:'rectangle'};
+  const out=await exportStarNote(documentModel('polygon calibration',[sheet([100,100],null,[triangle,rectangle])]));
+  assert.equal(out.nativeShapes,2);
+  assert.equal(out.nativeStrokes,0);
+  assert.equal(out.objectEncoding[0].sourceObjectId,'triangle-source');
+  assert.deepEqual(out.objectEncoding.map(t=>t.targetObjects.map(o=>o.kind)),[['shape'],['shape']]);
+  const reopened=await importStarNote(await unzip(out.bytes),'polygon calibration');
+  const actual=reopened.pages[0].annotations;
+  assert.equal(actual.length,2);
+  for (const [i,expected] of [triangle,rectangle].entries()) {
+    const item=actual[i];
+    const closedPoints=expected.points.length===3?[...expected.points,expected.points[0]]:expected.points;
+    assert.deepEqual(item.points.map(p=>p.map(v=>Math.round(v*1e6)/1e6)),closedPoints);
+    assert.ok(Math.abs(item.width-expected.width)<1e-7);
+    assert.equal(item.opacity,expected.opacity);
+    assert.equal(item.color,expected.color);
+  }
+  assert.equal(actual[0].fill,'#204080');
+  assert.equal(actual[0].fillOpacity,128/255);
+  assert.equal(actual[1].starGeometry,'rectangle');
+  const unsupported={...triangle,points:[[0,0],[20,15],[0,30],[5,15]]};
+  const {makePdf,readPdf}=await import('../src/pdf.js');
+  const original=await makePdf(documentModel('PDF background',[sheet([100,100])]));
+  const paper={pdf:await readPdf(original),index:0,originalBytes:original};
+  const sample=documentModel('concave',[sheet([100,100],paper,[triangle,unsupported,rectangle])],original);
+  const converted=await exportStarNote(sample);
+  assert.equal(converted.flattenedObjects,2);
+  assert.deepEqual(converted.pdfBackgrounds,[{page:1,resource:'background-1.pdf',
+    resourcePage:1,method:'rebuilt',flattenedObjects:2}]);
+  assert.equal(converted.nativeShapes,1);
+  assert.deepEqual(converted.objectEncoding.map(t=>t.method),['pdf-layer','pdf-layer','native-layer']);
+  const roundTrip=await importStarNote(await unzip(converted.bytes),'concave');
+  assert.ok(roundTrip.pages[0].paper);
+  assert.equal(roundTrip.pages[0].annotations.length,1);
+  assert.equal(roundTrip.pages[0].annotations[0].starGeometry,'rectangle');
+  const {PDFDocument,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
+  const base=await PDFDocument.load(roundTrip.pages[0].paper.originalBytes);
+  const operators=base.getPage(0).node.Contents().asArray().map(ref=>new TextDecoder().decode(
+    decodePDFRawStream(base.context.lookup(ref)).decode())).join('');
+  assert.equal((operators.match(/0\.12549019607843137 0\.25098039215686274 0\.5019607843137255 rg/g)??[]).length,2);
+  const pencil={...rectangle,brush:'pencil',starGeometry:undefined,closed:false};
+  await assert.rejects(exportStarNote(documentModel('unsafe',[sheet([100,100],null,[pencil,unsupported])])),
+    {objectIssue:{page:1,type:'stroke',object:1,sourceObjectId:pencil.id,reason:'无法在合入 PDF 底图时保留此对象的外观或层级'}});
+});
+
+test('StarNote keeps nearby pencil ink native when only the airbrush needs a PDF layer', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const pencil={...stroke([[20,60],[80,60]],[2,2],'#42382c',0.5),brush:'pencil'};
+  const airbrush={...stroke([[20,30],[80,30]],[24,24],'#ae33ba',0.7),airbrush:true};
+  const model=documentModel('Brush separation',[sheet([100,100],null,[pencil,airbrush])]);
+  const result=await exportStarNote(model);
+  assert.deepEqual(result.objectEncoding.map(entry=>entry.method),['native-layer','pdf-layer']);
+  const reopened=await importStarNote(await unzip(result.bytes),model.name);
+  assert.ok(reopened.pages[0].paper);
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.brush),['pencil']);
+  const overlapping={...pencil,points:[[20,39],[80,39]]};
+  await assert.rejects(exportStarNote(documentModel('Brush overlap',[
+    sheet([100,100],null,[overlapping,airbrush]),
+  ])),error=>error.objectIssue?.object===1 && /外观或层级/.test(error.objectIssue.reason));
+});
+
+test('StarNote writes Unicode plain text and the styled text representation without HTML injection', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {Wire}=await import('../src/wire.js');
+  const caption={kind:'text',text:'中文 & <b> English 😀\n第二行\n',rect:[12,20,175,84],
+    fontKey:'PingFangSC-Regular',fontSize:14,color:'#194677',opacity:170/255,
+    bold:true,italic:true,underline:true,align:'left'};
+  const sample=item=>documentModel('text calibration',[sheet([200,200],null,[item])]);
+  const output=await exportStarNote(sample(caption));
+  const files=await unzip(output.bytes);
+  const encoded=[...files].find(([path])=>path.includes('/shape/'))[1];
+  const row=new Wire(new Wire([...(await unzip(encoded)).values()][0]).data(1));
+  assert.equal(row.num(12),16);
+  assert.match(row.text(22),/&amp; &lt;b&gt; English 😀<br>第二行<br>/);
+  assert.match(row.text(22),/font-weight:bold;font-style:italic;text-decoration:underline/);
+  const [restored]=(await importStarNote(files,'text calibration')).pages[0].annotations;
+  assert.equal(output.nativeText,1);
+  assert.equal(output.objectEncoding[0].targetObjects[0].kind,'text');
+  assert.deepEqual({...restored,rect:restored.rect.map(Math.round),fontSize:Math.round(restored.fontSize)},
+    {...caption,sourceId:row.text(1),sourceType:16,sourceGroup:''});
+  await assert.rejects(exportStarNote(sample({...caption,rotation:15})),{objectIssue:{page:1,type:'text',object:1,sourceObjectId:null,
+    reason:'StarNote 实验导出暂无法保留此文本的字体、样式或布局'}});
+});
+
+test('StarNote keeps a distant editable text box above a PDF fallback without changing paint order',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const text={kind:'text',text:'中文',fontKey:'PingFangSC-Regular',fontSize:14,
+    rect:[15,20,120,44],color:'#213547',opacity:1};
+  const highlight=stroke([[15,100],[120,100]],[10,10],'#ffff00',.5,true);
+  const model=documentModel('Distant text',[sheet([200,200],null,[text,highlight])]);
+  const output=await exportStarNote(model);
+  assert.deepEqual(output.objectEncoding.map(row=>row.method),['native-layer','pdf-layer']);
+  const [reopened]=(await importStarNote(await unzip(output.bytes),model.name)).pages;
+  assert.ok(reopened.paper);
+  assert.deepEqual(reopened.annotations.map(item=>item.text),[text.text]);
+  assert.deepEqual(reopened.annotations[0].rect.map(Math.round),text.rect);
+  const overlapping={...text,rect:[15,84,120,108]};
+  await assert.rejects(exportStarNote(documentModel('Overlapping text',[
+    sheet([200,200],null,[overlapping,highlight]),
+  ])),{objectIssue:{page:1,type:'text',object:1,sourceObjectId:null,
+    reason:'无法在合入 PDF 底图时保留此对象的外观或层级'}});
+  const wrapped={...text,rect:[15,84,55,108],wrappingWidth:120};
+  const nearWrap=stroke([[110,100],[150,100]],[2,2],'#ffff00',.5,true);
+  await assert.rejects(exportStarNote(documentModel('Overlapping wrap',[
+    sheet([200,200],null,[wrapped,nearWrap]),
+  ])),error=>error.objectIssue?.object===1 && /外观或层级/.test(error.objectIssue.reason));
+});
+
+test('StarNote keeps a straight native line above an overlapping native text box',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const caption={kind:'text',text:'中文 English',rect:[15,20,130,44],fontSize:14,
+    fontKey:'Helvetica Neue',color:'#213547',opacity:1};
+  const line={kind:'shape',shapeType:'line',line:'solid',points:[[130,43],[15,43]],
+    width:.85,color:'#006f83',opacity:1,fillOpacity:0};
+  const model=documentModel('Line over text',[sheet([200,200],null,[caption,line])]);
+  const out=await exportStarNote(model);
+  assert.equal(out.nativeShapes,1);
+  assert.equal(out.nativeText,1);
+  assert.equal(out.flattenedObjects,0);
+  const [page]=(await importStarNote(await unzip(out.bytes),model.name)).pages;
+  const [actualText,actualLine]=page.annotations;
+  assert.equal(actualText.text,caption.text);
+  assert.equal(actualLine.sourceType,40);
+  assert.equal(actualLine.starGeometry,'line');
+  assert.equal(actualLine.color,line.color);
+  assert.equal(actualLine.opacity,line.opacity);
+  assert.ok(Math.abs(actualLine.width-line.width)<1e-8);
+  assert.deepEqual(actualLine.points.map(point=>point.map(Math.round)),line.points);
+  assert.deepEqual(out.objectEncoding.map(trace=>trace.targetObjects[0].targetObjectId),
+    page.annotations.map(item=>item.sourceId));
+});
+
+test('StarNote re-encodes its own tags and tape as single native records',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const ink=stroke([[20,40],[100,40]],[4,4],'#806040',1);
+  const fixture=await exportStarNote(documentModel('Native objects',[sheet([200,200],null,[ink])]));
+  const files=await unzip(fixture.bytes);
+  const shapePath=[...files.keys()].find(path=>path.includes('/shape/'));
+  const [[entry,raw]]=await unzip(files.get(shapePath));
+  const row=new Wire(new Wire(raw).data(1));
+  const box=field(7,jsonBytes({left:50,top:100,right:360,bottom:180}));
+  const properties=field(24,jsonBytes({repo:{KEY_NEW_SUB_SHAPE_TYPE:1,KEY_TAPE_FILL_STYLE:'TAPE_FILL_STYLE_STAR'}}));
+  const tape=field(1,concat([field(1,row.text(1)),field(4,0xff806040),field(5,15,5),box,
+    field(8,row.data(8)),field(11,row.data(11)),field(12,39),field(16,row.text(16)),properties]));
+  const tagData={tagList:[{content:'中文 & English',modeType:1,type:2,status:0,style:{color:-202427}}]};
+  const tag=field(1,concat([field(1,'sample-tag'),field(12,45),box,
+    field(8,row.data(8)),field(9,jsonBytes({textSize:1,textWidth:300})),field(10,jsonBytes(tagData))]));
+  files.set(shapePath,zipStore([[entry,concat([tape,tag])]]));
+
+  const original=await importStarNote(files,'Native objects');
+  const out=await exportStarNote(original);
+  const [tapeTrace,plateTrace,tagTrace]=out.objectEncoding;
+  assert.equal(out.nativeTapes,1);
+  assert.equal(out.nativeTags,1);
+  assert.equal(out.nativeStrokes+out.nativeImages+out.nativeText,0);
+  assert.equal(out.flattenedObjects,0);
+  assert.equal(tapeTrace.targetObjects[0].kind,'tape');
+  assert.equal(tagTrace.targetObjects[0].kind,'tag');
+  assert.equal(plateTrace.partOfTargetObjectId,tagTrace.targetObjects[0].targetObjectId);
+  assert.deepEqual(plateTrace.targetObjects,[]);
+
+  const reopened=await importStarNote(await unzip(out.bytes),'Native objects');
+  assert.deepEqual(reopened.sourceObjects.map(item=>[item.sourceType,item.outputs]),[[39,1],[45,2]]);
+  const [tapeRead,plateRead,tagRead]=reopened.pages[0].annotations;
+  const [tapeSource,,tagSource]=original.pages[0].annotations;
+  assert.deepEqual(tapeRead.points,tapeSource.points);
+  assert.deepEqual(tapeRead.tapeRect,tapeSource.tapeRect);
+  assert.equal(tapeRead.width,tapeSource.width);
+  assert.equal(tapeRead.tapePattern,'TAPE_FILL_STYLE_STAR');
+  assert.deepEqual(tapeRead.starTape.pointBytes,tapeSource.starTape.pointBytes);
+  assert.deepEqual(tagRead.starTag.data,tagData);
+  assert.equal(tagRead.text,tagSource.text);
+  assert.equal(tagRead.sourceId,plateRead.sourceId);
+});
+
+test('Goodnotes to StarNote reports a tape whose appearance cannot be recovered',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const tape={...stroke([[20,40],[100,40]],[18,18],'#ff9f49',1),brush:'tape',sourceId:'sample-tape'};
+  const model=documentModel('Tape',[sheet([200,200]),sheet([200,200],null,[tape,{...tape,sourceId:'second-tape'}])]);
+  model.sourceFormat='goodnotes';
+  await assert.rejects(exportStarNote(model),error=>{
+    const {reason,...location}=error.objectIssue;
+    assert.deepEqual(location,{page:2,type:'Goodnotes 胶带',object:1,sourceObjectId:'sample-tape'});
+    assert.match(reason,/图案及遮盖状态/);
+    assert.deepEqual(error.objectIssues.map(issue=>[issue.page,issue.object,issue.sourceObjectId]),
+      [[2,1,'sample-tape'],[2,2,'second-tape']]);
+    return true;
+  });
+});
+
+test('StarNote retains document recordings and remaps page-linked recordings after reordering',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const model=documentModel('Audio',[sheet([200,210]),sheet([210,200]),sheet([220,200])]);
+  model.sourceFormat='starnote';
+  model.pageOrder=[2,1];
+  const recording={name:'audio.mp3',title:'Audio test',bytes:Uint8Array.of(255,243,72,196),
+    duration:4.5,recordedAt:1700000000000};
+  model.recordings=[{...recording,page:null,sourceId:'document-audio'},
+    {...recording,page:1,sourceId:'page-audio'}, {...recording,page:3,sourceId:'excluded-audio'}];
+  const out=await exportStarNote(model);
+  const files=await unzip(out.bytes);
+  const reopened=await importStarNote(files,model.name);
+  assert.equal(out.nativeRecordings,2);
+  assert.equal(reopened.recordings.length,2);
+  const [documentTrace,pageTrace,excludedTrace]=out.recordingEncoding;
+  assert.equal(documentTrace.targetPage,null);
+  assert.equal(documentTrace.pageAssociationPreserved,null);
+  assert.equal(pageTrace.targetPage,2);
+  assert.equal(pageTrace.pageAssociationPreserved,true);
+  assert.equal(excludedTrace.status,'omitted');
+  assert.match(excludedTrace.reason,/关联页/);
+  for (const trace of [documentTrace,pageTrace]) {
+    const actual=reopened.recordings.find(audio=>audio.sourceId===trace.targetObjectId);
+    assert.equal(actual.page,trace.targetPage);
+    assert.equal(actual.title,recording.title);
+    assert.equal(actual.duration,recording.duration);
+    assert.equal(actual.recordedAt,recording.recordedAt);
+    assert.deepEqual(actual.bytes,recording.bytes);
+    assert.equal(trace.timingPreserved,false);
+  }
+  const [index]=[...files].filter(([path])=>path.includes('/resource/pb/'));
+  assert.equal(new Wire(index[1]).all(1).length,2);
+});
+
+test('StarNote preserves plain default-font text when there is no native text encoding',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {PDFName,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
+  const text={kind:'text',text:'Default text',rect:[10,24,112,48],fontSize:12,color:'#000000',opacity:1};
+  const model=documentModel('Default font',[sheet([200,200],null,[text])]);
+  const output=await exportStarNote(model);
+  assert.equal(output.flattenedObjects,1);
+  assert.equal(output.approximateObjects,1);
+  assert.equal(output.fontSubstitutions,1);
+  assert.match(output.objectEncoding[0].reason,/默认字体/);
+  const [page]=(await importStarNote(await unzip(output.bytes),model.name)).pages;
+  assert.equal(page.annotations.length,0);
+  const {pdf,index}=page.paper;
+  const node=pdf.getPage(index).node;
+  const operators=node.Contents().asArray().map(ref=>new TextDecoder().decode(
+    decodePDFRawStream(pdf.context.lookup(ref)).decode())).join('');
+  assert.ok(node.Resources().lookup(PDFName.of('Font')));
+  assert.match(operators,/<44656661756C742074657874> Tj/i);
+});
+
+test('StarNote places under-content highlighting on PDF paper below overlapping native ink',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const {readPdf}=await import('../src/pdf.js');
+  const {PDFDocument,PDFName,decodePDFRawStream,rgb}=await import('../src/vendor/pdf-lib.mjs');
+  const original=await PDFDocument.create();
+  original.addPage([200,200]).drawRectangle({x:10,y:145,width:140,height:20,color:rgb(.25,.5,.75)});
+  const originalBytes=await original.save();
+  const paper={pdf:await readPdf(originalBytes),index:0,originalBytes};
+  const ink=stroke([[15,40],[120,40]],[2,2],'#213547',1);
+  const highlight={...stroke([[15,40],[120,40]],[10,10],'#ffff00',.5,true),behindContent:true};
+  const model=documentModel('Underlay',[sheet([200,200],paper,[ink,highlight])]);
+  const out=await exportStarNote(model);
+  assert.deepEqual(out.objectEncoding.map(row=>row.method),['native-layer','pdf-layer']);
+  const [page]=(await importStarNote(await unzip(out.bytes),model.name)).pages;
+  assert.ok(page.paper);
+  assert.deepEqual(page.annotations.map(item=>item.color),[ink.color]);
+  const background=page.paper.pdf;
+  const node=background.getPage(page.paper.index).node;
+  const contents=node.Contents().asArray().map(ref=>new TextDecoder().decode(
+    decodePDFRawStream(background.context.lookup(ref)).decode())).join('');
+  assert.match(contents,/0\.25 0\.5 0\.75 rg[\s\S]*\/\S+ Do/);
+  const states=node.Resources().lookup(PDFName.of('ExtGState')).entries();
+  assert.ok(states.some(([,state])=>String(state.get(PDFName.of('BM')))==='/Multiply' &&
+    Number(state.get(PDFName.of('ca')).toString())===.5));
+});
+
+test('StarNote keeps multiply ink in the PDF below later editable strokes', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const {PDFDocument,PDFName,decodePDFRawStream,rgb}=await import('../src/vendor/pdf-lib.mjs');
+  const pdf=await PDFDocument.create();
+  pdf.addPage([320,460]).drawRectangle({x:20,y:335,width:220,height:30,color:rgb(.4,.5,.6)});
+  const originalBytes=await pdf.save();
+  const lower=stroke([[20,100],[220,100]],[2,2],'#332211',1);
+  const highlight=stroke([[20,100],[220,100]],[10,10],'#ffff00',.4,true);
+  const upper=stroke([[20,110],[220,110]],[3,3],'#112233',1);
+  const separate={...stroke([[20,200],[90,200]],[.4,.8],'#704103',1),brush:'pencil'};
+  const earlier=stroke([[5,100],[30,100]],[1,1],'#552200',1);
+  highlight.points=[[80,100],[220,100]];
+  const model=documentModel('Multiply QA',[
+    sheet([320,460],{pdf,index:0,originalBytes},[separate,earlier,lower,highlight,upper]),
+  ],originalBytes);
+  const out=await exportStarNote(model);
+  assert.equal(out.flattenedObjects,3);
+  assert.deepEqual(out.objectEncoding.map(({method})=>method),
+    ['native-layer','pdf-layer','pdf-layer','pdf-layer','native-layer']);
+  const [page]=(await importStarNote(await unzip(out.bytes),'Multiply QA')).pages;
+  assert.equal(page.annotations.length,2);
+  for (const [index,expected] of [separate,upper].entries()) {
+    const actual=page.annotations[index];
+    assert.equal(actual.brush,expected.brush);
+    assert.equal(actual.color,expected.color);
+    assert.ok(Math.abs(actual.width-expected.width)<1e-6);
+    actual.points.forEach((point,i)=>point.forEach((value,axis)=>
+      assert.ok(Math.abs(value-expected.points[i][axis])<1e-5)));
+  }
+  const background=page.paper.pdf;
+  const node=background.getPage(page.paper.index).node;
+  const resources=node.Resources();
+  const operators=node.Contents().asArray().map(ref=>new TextDecoder().decode(
+    decodePDFRawStream(background.context.lookup(ref)).decode())).join('');
+  assert.match(operators,/0\.4 0\.5 0\.6 rg/);
+  assert.match(operators,/0\.2 0\.13333333333333333 0\.06666666666666667 rg/);
+  assert.equal(resources.lookup(PDFName.of('XObject')).entries().length,1);
+  const states=resources.lookup(PDFName.of('ExtGState')).entries();
+  assert.ok(states.some(([,state])=>String(state.get(PDFName.of('BM')))==='/Multiply' &&
+    Number(state.get(PDFName.of('ca')).toString())===.4));
+});
+
+test('StarNote paints legacy grid above opaque paper and below multiply ink in the rebuilt PDF', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const {PDFName,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
+  const highlight=stroke([[20,100],[220,100]],[10,10],'#ffff00',.4,true);
+  const model=documentModel('Legacy grid',[{
+    ...sheet([320,460],null,[highlight]),
+    paperTemplate:'notability-legacy-grid',paperBackgroundColor:'#ffffff',paperBackgroundOpacity:1,
+  }]);
+  const out=await exportStarNote(model);
+  assert.deepEqual(out.pdfBackgrounds.map(({method})=>method),['rebuilt']);
+  assert.deepEqual(out.objectEncoding.map(({method})=>method),['pdf-layer']);
+  const [page]=(await importStarNote(await unzip(out.bytes),'Legacy grid')).pages;
+  assert.equal(page.annotations.length,0);
+  const {pdf,index}=page.paper;
+  const node=pdf.getPage(index).node;
+  const operators=node.Contents().asArray().map(ref=>new TextDecoder().decode(
+    decodePDFRawStream(pdf.context.lookup(ref)).decode())).join('\n');
+  const states=node.Resources().lookup(PDFName.of('ExtGState')).entries();
+  const multiply=states.find(([,state])=>String(state.get(PDFName.of('BM')))==='/Multiply');
+  assert.ok(multiply,'expected a Multiply graphics state');
+  const fill=operators.indexOf('\nf\n');
+  const firstGridStroke=operators.indexOf('\nS\n');
+  const lastGridStroke=operators.lastIndexOf('\nS\n');
+  const ink=operators.indexOf(`${multiply[0]} gs\n`);
+  assert.ok(fill>=0 && firstGridStroke>fill,'expected the paper fill before the grid strokes');
+  assert.ok(ink>lastGridStroke,'expected multiply ink after the grid strokes');
+});
+
+test('StarNote preserves rotated translucent PNGs in the PDF layer and rejects unknown crops', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {backplate}=await import('../src/starnote-art.js');
+  const {stroke}=await import('../src/model.js');
+  const {PDFName,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
+  const image={kind:'image',sourceId:'rotated-picture',rect:[20,40,80,100],
+    bytes:await backplate(0x801637aa),rotation:90,opacity:.5};
+  const lower=stroke([[25,45],[50,60]],[2,2],'#000000',1);
+  const upper=stroke([[50,60],[75,85]],[3,3],'#123456',1);
+  const sample=picture=>documentModel('Picture QA',[sheet([320,460],null,[lower,picture,upper])]);
+  const output=await exportStarNote(sample(image));
+  assert.deepEqual(output.objectEncoding.map(({method})=>method),['pdf-layer','pdf-layer','native-layer']);
+  assert.equal(output.flattenedObjects,2);
+  assert.equal(output.nativeImages,0);
+  const [page]=(await importStarNote(await unzip(output.bytes),'Picture QA')).pages;
+  assert.equal(page.annotations.length,1);
+  const [ink]=page.annotations;
+  assert.equal(ink.color,upper.color);
+  assert.ok(Math.abs(ink.width-upper.width)<1e-6);
+  ink.points.forEach((point,i)=>point.forEach((coordinate,axis)=>
+    assert.ok(Math.abs(coordinate-upper.points[i][axis])<1e-5)));
+  const {pdf,index}=page.paper;
+  const node=pdf.getPage(index).node;
+  const resources=node.Resources();
+  const [[,picture]]=resources.lookup(PDFName.of('XObject')).entries();
+  assert.ok(pdf.context.lookup(picture).dict.has(PDFName.of('SMask')));
+  assert.ok(resources.lookup(PDFName.of('ExtGState')).entries().some(([,state])=>
+    state.get(PDFName.of('ca'))?.asNumber()===.5));
+  const operators=node.Contents().asArray().map(ref=>new TextDecoder().decode(
+    decodePDFRawStream(pdf.context.lookup(ref)).decode())).join('');
+  assert.match(operators,/1 0 0 1 20 420 cm/);
+  assert.match(operators,/0\.0*\d+ -1 1 0\.0*\d+ 0 0 cm/);
+  await assert.rejects(exportStarNote(sample({...image,crop:{left:5}})),{
+    objectIssue:{page:1,type:'image',object:2,sourceObjectId:'rotated-picture',
+      reason:'StarNote 实验导出暂无法保留此图片的编码、方向或裁切'},
+  });
+});
+
+test('StarNote fallback identifies a damaged image on the original output page', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {backplate}=await import('../src/starnote-art.js');
+  const {stroke}=await import('../src/model.js');
+  const bytes=(await backplate(0xff1637aa)).slice(0,33);
+  const image={kind:'image',sourceId:'damaged-picture',rect:[20,40,80,100],bytes};
+  const separate=stroke([[20,200],[90,200]],[1,1],'#000000',1);
+  const highlight=stroke([[30,60],[60,60]],[8,8],'#ffff00',.4,true);
+  const model=documentModel('Damaged picture QA',[
+    sheet([320,460]),sheet([320,460],null,[separate,image,highlight]),
+  ]);
+  await assert.rejects(exportStarNote(model), error=>{
+    assert.deepEqual({...error.objectIssue,reason:undefined},
+      {page:2,type:'image',object:2,sourceObjectId:'damaged-picture',reason:undefined});
+    assert.match(error.objectIssue.reason,/^无法保留图片：/);
+    return true;
+  });
+});
+
+test('StarNote fallback identifies the source shape when PDF rendering fails', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const separate=stroke([[20,200],[90,200]],[1,1],'#000000',1);
+  const shape={kind:'shape',sourceId:'invalid-shape',points:[[20,20],[80,20],[40,40],[80,80],[20,80]],
+    closed:true,width:2,color:'#112233',opacity:2};
+  const model=documentModel('Invalid shape',[sheet([320,460]),sheet([320,460],null,[separate,shape])]);
+  await assert.rejects(exportStarNote(model),error=>{
+    const {reason,...location}=error.objectIssue;
+    assert.deepEqual(location,{page:2,type:'shape',object:2,sourceObjectId:'invalid-shape'});
+    assert.match(reason,/opacity/i);
+    return true;
+  });
+});
+
+test('StarNote rejects truncated or checksum-invalid PNGs before writing native image records', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {backplate}=await import('../src/starnote-art.js');
+  const bytes=await backplate(0xff1637aa);
+  const damaged=bytes.slice();
+  damaged[damaged.length-1]^=1;
+  for (const invalid of [bytes.slice(0,33),damaged]) {
+    const image={kind:'image',sourceId:'native-picture',rect:[20,40,80,100],bytes:invalid};
+    const model=documentModel('Native picture QA',[sheet([320,460]),sheet([320,460],null,[image])]);
+    await assert.rejects(exportStarNote(model),{
+      objectIssue:{page:2,type:'image',object:1,sourceObjectId:'native-picture',reason:'图片数据截断或校验失败'},
+    });
+  }
+});
+
+test('StarNote reports unsupported note links and still exports the page appearance', async () => {
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const {PDFDocument,PDFName}=await import('../src/vendor/pdf-lib.mjs');
+  const pdf=await PDFDocument.create();
+  const source=pdf.addPage([320,460]);
+  const destination=pdf.addPage([320,460]);
+  source.node.addAnnot(pdf.context.register(pdf.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[10,20,40,50],Dest:[destination.ref,'Fit'],
+  })));
+  const native=stroke([[30,60],[60,60]],[1,1],'#000000',1);
+  const highlight=stroke([[30,70],[60,70]],[8,8],'#ffff00',.4,true);
+  const link={rect:[30,60,60,80],target:0,area:[0,0,320,460]};
+  const first={...sheet([320,460],null,[native]),links:[link]};
+  const second={...sheet([320,460],{pdf,index:0},[highlight]),links:[link,link]};
+  const model=documentModel('Linked pages QA',[first,second]);
+  model.pageOrder=[2,1];
+  const out=await exportStarNote(model);
+  assert.equal(out.omittedLinks,4);
+  assert.deepEqual(out.omittedPageLinks,[{page:1,count:3},{page:2,count:1}]);
+  assert.deepEqual(out.warnings,['4 条页面跳转链接未随笔记导出']);
+  const {pages}=await importStarNote(await unzip(out.bytes),'Linked pages QA');
+  assert.equal(pages.length,2);
+  assert.ok(pages[0].paper);
+  const rebuilt=pages[0].paper.pdf;
+  const annotations=rebuilt.getPage(0).node.Annots();
+  assert.equal(annotations.size(),1);
+  const annotation=rebuilt.context.lookup(annotations.get(0));
+  assert.equal(annotation.has(PDFName.of('Dest')),false);
+  assert.deepEqual(annotation.lookup(PDFName.of('Rect')).asArray().map(n=>n.asNumber()),[10,20,40,50]);
+  assert.equal(pages[1].annotations.length,1);
+  assert.equal(pages[1].annotations[0].color,native.color);
+});
+
+test('StarNote reports missing and empty recordings without dropping the remaining pages',async()=>{
+  const info=field(1,concat([
+    field(12,jsonBytes({pageInfoMap:{p:{width:2100,height:2970}}})),
+    field(20,jsonBytes({pageNameList:['p']})),
+  ]));
+  const recording=(id,path)=>field(1,concat([
+    field(1,id),field(14,jsonBytes({type:2,relativePath:path,audioDuration:1000})),
+  ]));
+  const objects=concat([recording('missing'),recording('empty','/empty.m4a'),recording('available','/available.m4a')]);
+  const archive=zipStore([
+    ['doc/note/pb/note_info',info],['doc/shape/p#r#1.zip',zipStore([['rows',objects]])],
+    ['doc/resource/data/empty.m4a',new Uint8Array()],['doc/resource/data/available.m4a',Uint8Array.of(1)],
+  ]);
+  const result=await convert(new File([archive],'Recording QA.note'),'goodnotes');
+  assert.equal(result.report.omittedRecordings,3);
+  assert.deepEqual(result.report.recordingCounts,{parsed:1,exported:0,omittedAtImport:2});
+  assert.deepEqual(result.report.omittedSourceRecordings.map(({page,sourceObjectId})=>[page,sourceObjectId]),[[1,'missing'],[1,'empty']]);
+  assert.match(result.note,/3 段录音未随笔记导出/);
+  const {importGoodNotes}=await import('../src/goodnotes.js');
+  assert.equal((await importGoodNotes(await unzip(result.bytes),'Recording QA')).pages.length,1);
+});
+
+test('StarNote to Notability traces same-named recordings and explains rejected metadata',async()=>{
+  const info=field(1,concat([
+    field(12,jsonBytes({pageInfoMap:{p:{width:2100,height:2970}}})),
+    field(20,jsonBytes({pageNameList:['p']})),
+  ]));
+  const recording=(id,duration)=>field(1,concat([
+    field(1,id),field(2,1700000000000),field(14,jsonBytes({
+      type:2,relativePath:'/clip.m4a',title:'A & B',audioDuration:duration,
+    })),
+  ]));
+  const objects=concat([recording('first',4500),recording('second',4500),recording('invalid',0)]);
+  const audio=Uint8Array.of(1,2,3);
+  const archive=zipStore([
+    ['doc/note/pb/note_info',info],['doc/shape/p#r#1.zip',zipStore([['rows',objects]])],
+    ['doc/resource/data/clip.m4a',audio],
+  ]);
+  const out=await convert(new File([archive],'Recording trace QA.note'),'note',{includeRecordings:true});
+  assert.deepEqual(out.report.recordingCounts,{parsed:3,exported:2,omittedAtImport:0});
+  assert.equal(out.report.omittedRecordings,1);
+  const [first,second,rejected]=out.report.recordingEncoding;
+  assert.deepEqual([first,second].map(entry=>[entry.page,entry.sourceObjectId,entry.targetFile,entry.durationSeconds]),
+    [[1,'first','录音 1.m4a',4.5],[1,'second','录音 2.m4a',4.5]]);
+  assert.equal(first.timingPreserved,false);
+  assert.equal(first.pageAssociationPreserved,false);
+  assert.equal(rejected.sourceObjectId,'invalid');
+  assert.equal(rejected.reason,'录音时长缺失或无效');
+  const files=await unzip(out.bytes);
+  const {importNotability}=await import('../src/notability.js');
+  const restored=await importNotability(files,'Recording trace QA');
+  assert.equal(restored.pages.length,1);
+  assert.deepEqual(restored.recordings,[{name:first.targetFile,bytes:audio},{name:second.targetFile,bytes:audio}]);
+  const library=[...files].find(([path])=>path.endsWith('/Recordings/library.plist'))[1];
+  const xml=new TextDecoder().decode(library);
+  assert.equal((xml.match(/<key>duration<\/key>\s*<real>4\.5<\/real>/g)??[]).length,2);
+  assert.equal((xml.match(/<string>A &amp; B<\/string>/g)??[]).length,2);
 });

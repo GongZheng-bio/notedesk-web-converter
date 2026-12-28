@@ -21,7 +21,8 @@ export async function convert(file, target, options) {
   const state={source:sourceKind(file.name),target};
   try { return await runConversion(file,target,options,state); }
   catch (error) {
-    error.report={version:1,status:'failed',...state,visualPreservation:'failed',
+    error.report={version:1,status:'failed',...state,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
+      editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested'},
       failureObjects:error.objectIssues??(error.objectIssue?[error.objectIssue]:[]),error:error.message, appVerification:'not-tested'};
     throw error;
   }
@@ -40,16 +41,28 @@ async function runConversion(file,target,options,state) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const pdf = await readPdf(bytes);
     model = documentModel(name, pdf.getPages().map((page, index) => sheet(pageSize(page), {pdf,index})), bytes);
-    if(options?.editablePdf) await liftPdfObjects(model,pdf,options);
+    if (target==='starnote') {
+      for (const page of model.pages) page.paper.originalBytes=bytes;
+      model.warnings=[options?.editablePdf ? 'StarNote 暂不提取 PDF 对象，已保留完整 PDF 底图' : '已保留完整 PDF 底图'];
+    } else if (options?.editablePdf) {
+      await liftPdfObjects(model,pdf,options);
+    }
   } else {
     const archive=await unzip(file);
-    model = source==='starnote' ? await importStarNote(archive,name) : source==='marginpkg' ? await importMarginNote(archive, name, {linkedPdf:true,editable:['freenotes','note','goodnotes'].includes(target)}) : await adapters[source][0](archive, name);
+    if (source==='freenotes' && options?.appearancePdf) {
+      const appearanceBytes=new Uint8Array(await options.appearancePdf.arrayBuffer());
+      const appearancePdf=await readPdf(appearanceBytes);
+      model=await importFreeNotes(archive,name,{appearancePdf,appearanceBytes});
+    } else {
+      model = source==='starnote' ? await importStarNote(archive,name,{collectObjectFailures:true}) : source==='marginpkg' ? await importMarginNote(archive, name, {linkedPdf:true,editable:['freenotes','note','goodnotes'].includes(target)}) : await adapters[source][0](archive, name);
+    }
   }
+  model.sourceFormat ??= source;
   state.pages=model.pages.length;
   if (model.sourceObjects) {
     state.sourceObjects=model.sourceObjects;
-    const unresolved=model.sourceObjects.filter(item=>item.kind==='visual' && item.status==='unrecognized');
-    state.unidentifiedObjects=unresolved.length;
+    const unresolved=model.sourceObjects.filter(item=>item.status==='unrecognized' || item.status==='failed');
+    state.unidentifiedObjects=unresolved.filter(item=>item.status==='unrecognized').length;
     if (unresolved.length) {
       const issues=unresolved.map(item=>({page:item.page,type:'StarNote 对象 '+item.sourceType,
         sourceObjectId:item.sourceId,reason:item.reason}));
@@ -67,25 +80,55 @@ async function runConversion(file,target,options,state) {
     total++;
   }
   const native={stroke:output.nativeStrokes??0,text:output.nativeText??0,
-    image:output.nativeImages??0,shape:output.nativeShapes??0};
+    image:output.nativeImages??0,shape:output.nativeShapes??0,
+    ...(output.nativeTags ? {tag:output.nativeTags} : {}),
+    ...(target==='starnote' && output.nativeTapes ? {tape:output.nativeTapes} : {})};
   const nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
-  const flattened=target==='pdf'?total:output.flattenedObjects??null;
-  const omittedRecordings=(model.recordings?.length??0)-(output.nativeRecordings??0);
+  const appearanceObjects=model.appearancePages?.reduce((n,page)=>n+page.flattenedObjects,0)??0;
+  const flattened=target==='pdf'?total+appearanceObjects:
+    output.flattenedObjects==null?null:output.flattenedObjects+appearanceObjects;
+  const parsedRecordings=model.recordings?.length??0;
+  const exportedRecordings=output.nativeRecordings??0;
+  const omittedSourceRecordings=model.omittedRecordings ??
+    (model.sourceObjects??[]).filter(item=>item.kind==='recording' && item.status==='omitted');
+  const omittedRecordings=parsedRecordings-exportedRecordings+omittedSourceRecordings.length;
   const warnings=[...(model.warnings??[]),...(output.warnings??[])];
   if (omittedRecordings) warnings.push(omittedRecordings+' 段录音未随笔记导出');
+  if (model.omittedAttachments?.length) warnings.push(model.omittedAttachments.length+' 项附件未随笔记导出');
   const widthChanges=output.widthChanges??[];
+  const widthQuantization=output.widthQuantization??[];
   const brushChanges=output.brushChanges??[];
-  const objectEncoding=output.objectEncoding??null;
+  const objectEncoding=target==='pdf' ? model.pageOrder.flatMap((sourcePage,index)=>
+    model.pages[sourcePage-1].annotations.map((item,object)=>({
+      page:index+1,sourcePage,modelObject:object+1,sourceObjectId:item.sourceId,
+      modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested',
+    }))) : output.objectEncoding??null;
   const encodedObjects=objectEncoding?.reduce((n,item)=>n+item.targetObjects.length,0)??null;
   const report={version:1,status:'exported',...state,
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
+    ...(output.nativeCards===undefined?{}:{nativeCards:output.nativeCards}),
     objectEncoding,encodedObjects,
+    ...(model.appearancePages ? {appearancePages:model.appearancePages} : {}),
     pdfLayerObjects:flattened,approximateObjects:output.approximateObjects??null,
-    unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:[],widthUnit:'page-pt',widthChanges,
+    unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:[],widthUnit:'page-pt',widthChanges,widthQuantization,
     adjustedStrokeObjects:new Set(widthChanges.map(({page,object})=>page+'/'+object)).size,
+    quantizedStrokeObjects:new Set(widthQuantization.map(({page,object})=>page+'/'+object)).size,
     brushChanges,brushMappingObjects:output.brushChanges?new Set(brushChanges.map(({page,object})=>page+'/'+object)).size:null,
     fontSubstitutions:output.fontSubstitutions??null,omittedRecordings,
+    recordingCounts:{parsed:parsedRecordings,exported:exportedRecordings,omittedAtImport:omittedSourceRecordings.length},
+    ...(output.recordingEncoding?{recordingEncoding:output.recordingEncoding}:{}),
+    omittedSourceRecordings:omittedSourceRecordings.map(({page,sourceId,reason})=>({page,sourceObjectId:sourceId,reason})),
+    ...(model.omittedAttachments ? {omittedAttachments:model.omittedAttachments} : {}),
+    ...(output.omittedLinks===undefined?{}:{omittedLinks:output.omittedLinks,omittedPageLinks:output.omittedPageLinks}),
     pagesWithPdfBackground:model.pages.filter(page=>page.paper).length,
+    ...(source==='marginpkg'?{marginNoteLayout:{sourcePdfPages:model.sourcePages,heightUnit:'page-pt',
+      appendedPages:model.pages.length-model.sourcePages,
+      cardsAlreadyInPdf:model.cardsAlreadyInPdf,
+      expandedPages:model.pages.flatMap((page,index)=>page.originalHeight<page.size[1]
+        ? [{page:index+1,originalHeight:page.originalHeight,modelHeight:page.size[1],
+          insertedSpace:page.marginNoteGaps}] : [])}}:{}),
+    ...(output.pdfBackgroundPages===undefined?{}:{exportedPdfBackgroundPages:output.pdfBackgroundPages}),
+    ...(output.pdfBackgrounds ? {pdfBackgrounds:output.pdfBackgrounds} : {}),
     visualPreservation:'not-compared',appVerification:'not-tested',
     editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested'}, warnings};
   const details=[
@@ -93,8 +136,16 @@ async function runConversion(file,target,options,state) {
     (encodedObjects===null?'原生对象 '+nativeTotal+' 个':'原生对象写入 '+encodedObjects+' 条记录（含拆分）')+(flattened===null?'':'，合入 PDF 底图 '+flattened+' 个'),
     (state.unidentifiedObjects===undefined?'未识别对象未全面统计':'未识别对象 '+state.unidentifiedObjects+' 个')+'。视觉效果及选择、擦除和编辑能力未完成实际软件验证',
   ];
+  if (output.nativeCards) details.push(output.nativeCards+' 个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中');
+  if (output.pdfBackgrounds?.length) {
+    const original=output.pdfBackgrounds.filter(page=>page.method==='original-bytes').length;
+    const rebuilt=output.pdfBackgrounds.length-original;
+    if (original) details.push(original+' 页复用原始 PDF 字节');
+    if (rebuilt) details.push(rebuilt+' 页使用重建的 PDF 底图');
+  }
   if (output.flattenedShapes) details.push(output.flattenedShapes+' 个图形合入页面');
   if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的编码线宽有变化，详见报告');
+  if (report.quantizedStrokeObjects) details.push(report.quantizedStrokeObjects+' 个笔迹对象有编码精度差异，详见报告');
   return {bytes:output.bytes??output,pages:state.pages,note:[...details,...warnings].join(' · '),report};
 }
 

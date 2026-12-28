@@ -11,7 +11,8 @@ export function outputName(name, target, used) {
   const dot = name.lastIndexOf('.');
   const base = ((dot > 0 ? name.slice(0,dot) : name).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').trim().replace(/[. ]+$/,'') || '笔记');
   const extension = target === 'starnote' ? 'note' : target;
-  const stem = target === 'starnote' ? base + '-StarNote' : base;
+  const label = target === 'starnote' ? 'StarNote' : target === 'note' ? 'Notability' : null;
+  const stem = label ? `${base}-${label}` : base;
   let output = stem + '.' + extension;
   for (let n=2; used.has(output.toLowerCase()); n++) output = stem + ' (' + n + ').' + extension;
   used.add(output.toLowerCase());

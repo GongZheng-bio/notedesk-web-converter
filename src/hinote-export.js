@@ -3,16 +3,36 @@ import {nativePaths} from './freenotes.js';
 // native page elements and finally a PENCILENGINE layer in drawing order.
 import {jsonBytes,zipCompact} from './archive.js';
 import {makePdf} from './pdf.js';
-import {displayPaths} from './model.js';
+import {displayPaths,mayOverlap,paintBounds} from './model.js';
 import {imageSize} from './image-size.js';
+import {hiNotePenWidths} from './hinote.js';
 
 const id=()=>crypto.randomUUID().replaceAll('-','');
 const hash=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),n=>n.toString(16).padStart(2,'0')).join('');
 const gzip=async obj=>new Uint8Array(await new Response(new Blob([jsonBytes(obj)]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
 
+const penNames={1:'pressure-pen',2:'ballpoint',3:'fine-pen',5:'marker',11:'pencil'};
+function penCode(ink,sourceFormat) {
+  const variable=ink.widthFactors?.some(value=>value!==1);
+  const original=ink.hinotePenCode;
+  if (sourceFormat==='hinote' && original!==4 && hiNotePenWidths.has(original) &&
+      (!variable || original===1 || original===3)) return original;
+  if (ink.brush==='fine-pen') return 3;
+  if (ink.brush==='pencil' && !variable) return 11;
+  if (variable) return 1;
+  return ink.opacity<.99 ? 5 : 2;
+}
+
+const hasTextAlignment=item=>item.kind==='text' && item.align && item.align!=='left';
+function canWriteText(item) {
+  return item.kind==='text' && item.text && item.fontSize>0 && !item.backgroundColor &&
+    !item.runs?.length && !item.bold && !item.italic && !item.underline &&
+    !item.strikethrough && !hasTextAlignment(item) && (item.opacity??1)===1;
+}
+
 function pencil(paths,width,now) {
   const scale=1000/width;
-  const length=paths.reduce((n,p)=>n+184+36*p.points.length,176);
+  const length=paths.reduce((n,{ink})=>n+184+36*ink.points.length,176);
   if(length>256*1024**2) throw Error('华为笔迹文件过大');
   const bytes=new Uint8Array(length), d=new DataView(bytes.buffer);
   const u=(i,n)=>d.setUint32(i,n), f=(i,n)=>d.setFloat32(i,n);
@@ -22,17 +42,18 @@ function pencil(paths,width,now) {
   u(76,48);u(80,2);u(84,65536);u(88,length-124);uid(92);
   u(108,12);u(112,paths.length);u(116,length-164);u(120,1);u(128,1000);u(132,1000);
   let p=136;
-  for(const ink of paths) {
+  for(const {ink,targetObjectId,pen} of paths) {
     const n=ink.points.length, size=n*36;
-    const variable=ink.widthFactors?.some(x=>x!==1);
-    const pen=variable?1:(ink.blend || ink.opacity<.99)?5:2;
-    u(p,48);u(p+8,65538);u(p+12,136+size);uid(p+16);
+    const widthFactor=hiNotePenWidths.get(pen);
+    const encodedWidth=Math.fround(ink.width*scale/widthFactor);
+    u(p,48);u(p+8,65538);u(p+12,136+size);
+    bytes.set(targetObjectId.match(/../g).map(x=>parseInt(x,16)),p+16);
     u(p+32,68);u(p+36,48);u(p+40,116);u(p+44,size+20);
     d.setBigUint64(p+48,BigInt(now));f(p+60,n-1);u(p+64,0x01000000);u(p+68,0xffffffff);
     d.setBigUint64(p+72,BigInt(now));d.setBigUint64(p+80,BigInt(now+8*(n-1)));
     u(p+116,pen);
     for(let j=0;j<3;j++) f(p+132-4*j,parseInt(ink.color.slice(1+j*2,3+j*2),16)/255);
-    f(p+136,ink.opacity??1);f(p+140,1);f(p+144,ink.width*scale/(pen===5 ? .95 : .8));
+    f(p+136,ink.opacity??1);f(p+140,1);f(p+144,encodedWidth);
     u(p+168,n);u(p+172,36);
     p+=184;
     for(let j=0;j<n;j++,p+=36) {
@@ -49,34 +70,52 @@ function pencil(paths,width,now) {
 // needed to preserve stacking when a page interleaves pictures and ink.
 function layers(page,editable) {
   if (editable) {
-    const annotations=[],elements=[],paths=[];
-    let strokeCount=0;
+    const annotations=[],elements=[],paths=[],orderFallback=new Set();
+    const plan=[];
     for(const e of page.annotations) {
-      if(e.kind==='stroke' && e.opacity!==0) {
-        const pieces=nativePaths(e)?.flatMap(displayPaths);
-        if(pieces?.length && pieces.every(p=>p.points.length && p.points.length<=100000)) {
-          for(const piece of pieces) paths.push(piece);
-          strokeCount++;
-          continue;
-        }
+      let pieces;
+      if(e.kind==='stroke' && e.opacity!==0 && !e.airbrush && !e.blend) {
+        pieces=nativePaths(e)?.flatMap(displayPaths);
       }
-      if((e.kind==='image' && e.bytes && imageSize(e.bytes) && (e.opacity??1)===1) ||
-         (e.kind==='text' && e.text && e.fontSize>0 && !e.backgroundColor && !e.runs?.length &&
-          !e.bold && !e.italic && !e.underline && !e.strikethrough && (e.opacity??1)===1)) elements.push(e);
-      else annotations.push(e);
+      const nativeInk=pieces?.length && pieces.every(p=>p.points.length && p.points.length<=100000);
+      const nativeElement=(e.kind==='image' && e.bytes && imageSize(e.bytes) && (e.opacity??1)===1) ||
+         canWriteText(e);
+      plan.push({item:e,pieces,layer:nativeInk?2:nativeElement?1:0});
     }
-    return {background:{...page,annotations},elements,paths,strokeCount};
+    // Moving an earlier object to the PDF can affect objects below it too.
+    const later=[[],[]];
+    let comparisons=0, flattenedForOrder=0;
+    for (let i=plan.length-1;i>=0;i--) {
+      const entry=plan[i], {item,layer}=entry;
+      const bounds=item.shadow?null:paintBounds(item);
+      if (layer && later.slice(0,layer).some(group=>group.some(box=>
+        ++comparisons>100000 || mayOverlap(bounds,box)))) {
+        entry.layer=0;
+        orderFallback.add(item);
+        flattenedForOrder++;
+      }
+      if (entry.layer<2) later[entry.layer].push(bounds);
+    }
+    let strokeCount=0;
+    for (const {item,layer,pieces} of plan) {
+      if (layer===0) annotations.push(item);
+      else if (layer===1) elements.push(item);
+      else {
+        for (const ink of pieces) paths.push({ink,source:item});
+        strokeCount++;
+      }
+    }
+    return {background:{...page,annotations},elements,paths,strokeCount,flattenedForOrder,orderFallback};
   }
   const a=page.annotations;
   let i=a.length;
-  while(i && a[i-1].kind==='stroke' && a[i-1].line==='solid' && a[i-1].opacity!==0) i--;
-  const paths=a.slice(i).flatMap(displayPaths);
+  while(i && a[i-1].kind==='stroke' && a[i-1].line==='solid' && a[i-1].opacity!==0 && !a[i-1].airbrush && !a[i-1].blend) i--;
+  const paths=a.slice(i).flatMap(source=>displayPaths(source).map(ink=>({ink,source})));
   const end=i;
   while(i) {
     const e=a[i-1];
     if(e.kind==='image' && e.bytes && imageSize(e.bytes) && (e.opacity??1)===1) i--;
-    else if(e.kind==='text' && e.text && !e.runs?.length && !e.backgroundColor && !e.rotation &&
-      !e.bold && !e.italic && !e.underline && !e.strikethrough && e.fontSize>0 && (e.opacity??1)===1) i--;
+    else if(canWriteText(e) && !e.rotation) i--;
     else break;
   }
   return {background:{...page,annotations:a.slice(0,i)},elements:a.slice(i,end),paths,strokeCount:a.length-end};
@@ -107,20 +146,52 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
     pageRatio:ratio(pages[0].background.size),attachment:[attachment],outLineAttachment:[],recordItemEntities:[],
     deleteTag:0,deleteTime:0,hasCover:0,isFavorite:0,isTop:0,noteIcon:'explore_3',data1:'{"originDeviceType":"tablet","isContentCover":"0"}'};
   files.push([notesId+'.jhinote',await gzip({customNoteContent,fileList})]);
-  let nativeText=0,nativeImages=0,nativeStrokes=0;
-  for(const [i,{background,paths,elements,strokeCount}] of pages.entries()) {
+  let nativeText=0,nativeImages=0,nativeStrokes=0,fontSubstitutions=0;
+  const objectEncoding=[], brushChanges=[];
+  for(const [i,{background,paths,elements,strokeCount,orderFallback}] of pages.entries()) {
+    const sourcePage=model.pageOrder[i];
+    const traces=new Map();
+    for (const [index,item] of model.pages[sourcePage-1].annotations.entries()) {
+      const trace={page:i+1,sourcePage,modelObject:index+1,sourceObjectId:item.sourceId,
+        modelKind:item.kind,method:'pdf-background',targetObjects:[],appVerification:'not-tested'};
+      if (item.airbrush) trace.reason='PDF 底图保留喷枪渐变';
+      else if (item.blend) trace.reason='PDF 底图保留笔迹混合模式';
+      else if (orderFallback?.has(item)) trace.reason='保留遮挡顺序';
+      else if (hasTextAlignment(item)) trace.reason='华为原生文本未支持源对齐方式，使用 PDF 底图';
+      objectEncoding.push(trace);
+      traces.set(item,trace);
+    }
+    const register=(item,kind,targetObjectId)=>{
+      const trace=traces.get(item);
+      trace.method='native-layer';
+      const target={page:i+1,kind,targetObjectId};
+      trace.targetObjects.push(target);
+      return target;
+    };
     const notePageId=id(), [w,h]=background.size, list=[];
     const page={...common,notesId,id:notePageId,pageNumber:i+1,lastPageTag:Number(i===pages.length-1),
       pageRatio:w/h,pageType:1,bkgAttachmentId:attachment.id,bkgAttachmentIndex:i,
       pageBookMarks:[],attachment:[],pageElement:[]};
     if(paths.length) {
+      const records=paths.map(({ink,source})=>{
+        const targetObjectId=id();
+        const pen=penCode(ink,model.sourceFormat), brush=penNames[pen]??('hinote-pen-'+pen);
+        Object.assign(register(source,'stroke',targetObjectId),{brush,penCode:pen});
+        const sourcePen=model.sourceFormat==='hinote'?source.hinotePenCode:undefined;
+        const sourceBrush=source.brush??(sourcePen===undefined?undefined:penNames[sourcePen]??('hinote-pen-'+sourcePen));
+        if (sourceBrush && (sourcePen===undefined?sourceBrush!==brush:sourcePen!==pen)) {
+          brushChanges.push({page:i+1,object:traces.get(source).modelObject,sourceObjectId:source.sourceId,
+            targetObjectId,from:sourceBrush,to:brush,penCode:pen});
+        }
+        return {ink,targetObjectId,pen};
+      });
       page.attachment.push({...base,id:id(),notesId,notePageId,attachType:0,data1:'{"synDataTpye":"memopage"}',
-        filePath:await asset(list,'hwFile',notePageId+'_'+now+'.bin',pencil(paths,w,now))});
+        filePath:await asset(list,'hwFile',notePageId+'_'+now+'.bin',pencil(records,w,now))});
       nativeStrokes+=strokeCount;
     }
     for(const e of elements) {
       const [x,y,r,b]=e.rect, text=e.kind==='text';
-      const pad=text ? .03*w : 0;
+      const pad=text ? Math.min(.03*w,(r-x)/2,(b-y)/2) : 0;
       const obj={...base,id:crypto.randomUUID(),notePageId,elementType:text?0:1,scale:1,
         positionX:(x-pad)/w,positionY:(y-pad)/h,positionZ:page.pageElement.length,
         width:(r-x+2*pad)/w,height:(b-y+2*pad)/h,angle:(e.rotation??0)*Math.PI/180,
@@ -136,11 +207,27 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
         nativeImages++;
       }
       page.pageElement.push(obj);
+      register(e,e.kind,obj.id);
+      if (text) {
+        const trace=traces.get(e);
+        trace.approximate=true;
+        trace.reason='使用华为笔记默认字体和文本框排版';
+        if (e.fontKey) {
+          trace.fontSubstitution={from:e.fontKey,to:'target-default'};
+          fontSubstitutions++;
+        }
+      }
     }
     if(thumbnails?.[i]) page.thumbnail=await asset(list,'thumbnail',notePageId+'_'+now+'.jpg',thumbnails[i]);
     files.push(['pages/'+notePageId+'.jhinote',await gzip({customNotePageContent:page,fileList:list})]);
   }
   files.push(['custom_md.jhinote',await gzip({customMdContents})]);
-  return {bytes:await zipCompact(files),nativeText,nativeImages,nativeStrokes,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
-    warnings:[...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),...(!thumbnails?['未生成华为页面缩略图']:[]),'实验格式，尚未在华为设备验证。特殊笔刷、文字与层次可能变化，请保留原件']};
+  const airbrushCount=pages.reduce((count,page)=>count+page.background.annotations.filter(item=>item.airbrush).length,0);
+  const orderCount=pages.reduce((count,page)=>count+(page.flattenedForOrder??0),0);
+  return {bytes:await zipCompact(files),nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,
+    fontSubstitutions,approximateObjects:nativeText,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
+    warnings:[...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
+      ...(airbrushCount?[airbrushCount+' 条喷枪笔迹以 PDF 底图保留渐变外观']:[]),
+      ...(orderCount?[orderCount+' 个可写入原生层的对象合入 PDF 底图以保留遮挡顺序']:[]),
+      ...(!thumbnails?['未生成华为页面缩略图']:[]),'实验格式，尚未在华为设备验证。特殊笔刷、文字与层次可能变化，请保留原件']};
 }

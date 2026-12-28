@@ -34,12 +34,16 @@ const release = row => {
   if (row.reportUrl) URL.revokeObjectURL(row.reportUrl);
   row.result = null;
   row.reportUrl = null;
+  row.reportFile = null;
 };
 function attachReport(row,report) {
   if (row.reportUrl) URL.revokeObjectURL(row.reportUrl);
-  row.reportUrl = URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
+  const name = row.result?.name ?? row.file.name.replace(/[\/:*?"<>|]/g,'_')+'.'+row.target;
+  const blob = new Blob([JSON.stringify(report,null,2)],{type:'application/json'});
+  row.reportFile = {name:name + '.report.json', blob};
+  row.reportUrl = URL.createObjectURL(blob);
   row.reportLink.href = row.reportUrl;
-  row.reportLink.download = row.file.name.replace(/[\/:*?"<>|]/g,'_')+'.'+row.target+'.report.json';
+  row.reportLink.download = row.reportFile.name;
 }
 let en = new URL(location.href).searchParams.get('lang') === 'en';
 let lastStatus = '';
@@ -58,6 +62,9 @@ function labelRow(row) {
   row.remove.textContent = en ? 'Remove' : '移除';
   row.reportLink.textContent = en ? 'Report' : '报告';
   row.download.textContent = en ? 'Download' : '下载';
+  if (row.appearanceLabel) row.appearanceLabel.textContent = en
+    ? 'Optional PDF of this same FreeNotes notebook, exported with handwriting and all pages in order'
+    : '可选：同一份自由笔记导出的手写 PDF，须包含全部页面并保持原页序';
   row.status.textContent = localized(row.message);
 }
 function renderLanguage() {
@@ -98,6 +105,7 @@ function chooseDestination(target) {
 
 function updateActions() {
   $('queue').hidden = queue.length === 0;
+  $('starnote-export-hint').hidden = !queue.some(row => row.target === 'starnote');
   $('convert').disabled = batchBusy || !queue.some(row => row.target && !row.result);
   $('cancel').hidden = !batchBusy;
   $('download-all').hidden = completed().length < 2;
@@ -105,7 +113,7 @@ function updateActions() {
   input.disabled = batchBusy;
   $('tape-option').hidden=!queue.some(row=>['goodnotes','note','freenotes'].includes(row.target) && row.kind==='starnote');
   $('audio-option').hidden=!queue.some(row=>row.target==='note' && ['freenotes','hinote','starnote'].includes(row.kind));
-  $('pdf-option').hidden=!queue.some(row=>row.kind==='pdf');
+  $('pdf-option').hidden=!queue.some(row=>row.kind==='pdf' && row.target && row.target!=='starnote');
   $('pdf-layout-option').hidden=$('pdf-option').hidden || !editablePdf.checked;
   $('hinote-option').hidden=!queue.some(row=>row.target==='hinote');
   editableHiNote.disabled=preservePdfText.disabled=editablePdf.disabled=nativeTape.disabled=noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
@@ -120,6 +128,7 @@ function updateActions() {
   for (const row of queue) {
     row.select.disabled = batchBusy || !row.kind;
     row.remove.disabled = batchBusy;
+    if (row.appearancePdf) row.appearancePdf.disabled = batchBusy;
   }
 }
 function renderErrors() {
@@ -175,6 +184,20 @@ async function append(files) {
     const download = element('a', '下载', 'download');
     select.value = outputCandidates.includes(selectedTarget) ? selectedTarget : '';
     const row = {file, kind, select, remove, download, reportLink, status, target:select.value, result:null};
+    if (kind==='freenotes') {
+      const label=element('label','');
+      row.appearanceLabel=element('small','');
+      row.appearancePdf=element('input','');
+      row.appearancePdf.type='file';
+      row.appearancePdf.accept='.pdf,application/pdf';
+      label.append(row.appearanceLabel,row.appearancePdf);
+      details.append(label);
+      row.appearancePdf.addEventListener('change',()=>{
+        release(row);
+        updateRow(row,formats[row.kind]+' · 待转换');
+        updateActions();
+      });
+    }
     labelRow(row);
     queue.push(row);
     select.addEventListener('change', () => { setRowTarget(row, select.value); updateActions(); });
@@ -193,7 +216,7 @@ async function append(files) {
   updateActions();
 }
 function workerTask(payload) {
-  const worker = new Worker(new URL('./worker.js?v=8', import.meta.url), {type:'module'});
+  const worker = new Worker(new URL('./worker.js?v=9', import.meta.url), {type:'module'});
   return new Promise((resolve, reject) => {
     const finish = (action, value) => {
       worker.terminate();
@@ -218,7 +241,7 @@ input.addEventListener('change', () => { append(input.files); input.value = ''; 
 $('clear-appearance').addEventListener('click', () => { appearanceFiles.value=''; appearanceFiles.dispatchEvent(new Event('change')); });
 for (const option of [editableHiNote,editablePdf,preservePdfText,compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio,nativeTape]) option.addEventListener('change', () => {
   for (const row of completed()) {
-    if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf || option===preservePdfText ? row.kind!=='pdf' : option===nativeTape ? row.kind!=='starnote' || !['note','goodnotes','freenotes'].includes(row.target) : option===noteAudio ? !['freenotes','hinote','starnote'].includes(row.kind) || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
+    if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf || option===preservePdfText ? (row.kind!=='pdf' || row.target==='starnote') : option===nativeTape ? row.kind!=='starnote' || !['note','goodnotes','freenotes'].includes(row.target) : option===noteAudio ? !['freenotes','hinote','starnote'].includes(row.kind) || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
     release(row);
     updateRow(row, formats[row.kind] + ' · 待转换');
   }
@@ -240,7 +263,7 @@ $('convert').addEventListener('click', async () => {
     showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
     updateRow(row, '转换中…');
     try {
-      const result = await workerTask({file:row.file, target:row.target, options:{editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.appearancePdf?.files[0],editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
       if (run !== generation) return;
       const name = outputName(row.file.name, row.target, used);
       const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});
@@ -270,7 +293,10 @@ $('download-all').addEventListener('click', async () => {
   updateActions();
   showStatus('正在打包…');
   try {
-    const results = completed().map(({result}) => ({name:result.name, blob:result.blob}));
+    const results = completed().flatMap(({result, reportFile}) => [
+      {name:result.name, blob:result.blob},
+      {name:`reports/${reportFile.name}`, blob:reportFile.blob},
+    ]);
     const {zip} = await workerTask({results});
     if (run !== generation) return;
     const url = URL.createObjectURL(zip), link = element('a', '');

@@ -5,8 +5,8 @@ import {nativePaths} from './freenotes.js';
 import {frame, readRtf, writeRtf} from './objects.js';
 import {concat as join, zipCompact} from './archive.js';
 import {empty, field as f, floats, real, packet, records, uuid, Wire} from './wire.js';
-import {objectFailure,displayPaths, documentModel, sheet, stroke, hexColor, partitionNative} from './model.js';
-import {makePdf, readPdf} from './pdf.js';
+import {objectFailure,displayPaths, documentModel, sheet, stroke, hexColor, partitionNative,paintBounds,mayOverlap} from './model.js';
+import {makePdf, pageSize, readPdf} from './pdf.js';
 
 const triples = 'vA(v)A(u)A(u)A(v)A(v)A(u)A(u)A(u)A(u)A(v)';
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -95,7 +95,8 @@ function geometryPoints(shape) {
 }
 
 function decodeInk(object, origin) {
-  const data=decompress(object.data(2));
+  const packed=object.data(2);
+  const data=decompress(packed);
   if (data.length<9 || dec.decode(data.subarray(0,4))!=='tpl\0' || little(data,4,4)!==data.length) {
     throw Error('Goodnotes 笔迹压缩数据无效');
   }
@@ -106,6 +107,7 @@ function decodeInk(object, origin) {
   const view=new DataView(data.buffer);
   const float=() => {const n=view.getFloat32(index,true); index+=4; return n;};
   const fixed=format.startsWith('vu'), width=fixed?float():null;
+  const pencilSamples=fixed && format.includes('A(S(uuuuu))A(S(uuuuuuuuuuu))');
   const block = unit => {
     const count=view.getUint32(index,true); index+=4;
     const end=index+count*unit, start=index;
@@ -120,7 +122,7 @@ function decodeInk(object, origin) {
     r.at+=size;
     return p;
   };
-  const cmd=block(2), paths=[];
+  const cmd=block(2), paths=[], pencilControls=[];
   let samples=[];
   function moveTo(p) {
     if (samples.length) paths.push(samples);
@@ -134,18 +136,24 @@ function decodeInk(object, origin) {
     }
     samples.push(end);
   };
-  if (fixed && format.includes('A(S(uuuuu))A(S(uuuuuuuuuuu))')) {
+  if (pencilSamples) {
     const starts = block(20), controls = block(44);
+    const pencilPoint = at => {
+      const pressure=view.getFloat32(at+16,true);
+      if (!Number.isFinite(pressure) || pressure<0) throw Error('Goodnotes 铅笔压感无效');
+      const point=[view.getFloat32(at,true),view.getFloat32(at+4,true),width*pressure];
+      pencilControls.push(point);
+      return point;
+    };
     while (cmd.at < cmd.end) {
       const op = view.getUint16(cmd.at, true);
       cmd.at += 2;
       if (op === 0 && starts.at + 20 <= starts.end) {
-        moveTo([view.getFloat32(starts.at,true), view.getFloat32(starts.at+4,true), width]);
+        moveTo(pencilPoint(starts.at));
         starts.at += 20;
       } else if (op === 1 && controls.at + 44 <= controls.end) {
         const at = controls.at;
-        curve([view.getFloat32(at+4,true), view.getFloat32(at+8,true), width],
-          [view.getFloat32(at+24,true), view.getFloat32(at+28,true), width]);
+        curve(pencilPoint(at+4),pencilPoint(at+24));
         controls.at += 44;
       } else throw Error('Goodnotes 笔迹坐标截断');
     }
@@ -195,11 +203,33 @@ function decodeInk(object, origin) {
   const color=[1,2,3].reduce((n,k)=>n*256+Math.round(Math.max(0,Math.min(1,rgba.num(k)))*255),0);
   const dx = offset.num(1) + origin[0], dy = offset.num(2) + origin[1];
   paths.push(samples);
+  const geometry=object.sub(9);
+  const straight=geometry.fields.has(1) || geometry.fields.has(3);
+
   return paths.map(path=>{
-    const ink = stroke(path.map(([x,y])=>[x+dx,y+dy]),path.map(p=>p[2]*(!fixed && [1,5].includes(object.num(3)) ? 2 : 1)),hexColor(color),Math.max(0,Math.min(1,rgba.num(4,1))),object.num(5) === 1);
+    // Some native pencil paths store zero at every sample and use the nominal width.
+    const noPressure=pencilSamples && path.every(p=>p[2]===0);
+    const diameters=path.map(p=>noPressure ? width : p[2]*(!fixed && [1,5].includes(object.num(3)) ? 2 : 1));
+    const ink = stroke(path.map(([x,y])=>[x+dx,y+dy]),diameters,hexColor(color),Math.max(0,Math.min(1,rgba.num(4,1))),object.num(5) === 1);
+    ink.goodnotesBrushCode=object.num(3);
+    if (straight && paths.length===1 && fixed && !pencilSamples) {
+      const vertices=geometryPoints(geometry);
+      if(vertices.length>=2 && vertices.length<=100000) {
+        ink.points=vertices.map(([x,y])=>[x+dx,y+dy]);
+        ink.widthFactors=vertices.map(()=>1);
+        ink.goodnotesStraight=true;
+      }
+    }
     if (ink.blend && ink.opacity < 0.99) ink.behindContent = true;
     if (object.data(20).length && object.sub(20).all(1).length) ink.brush='tape';
-    if (object.num(3) === 5) ink.brush = 'pencil';
+    if (object.num(3) === 5) {
+      ink.brush = 'pencil';
+      if (pencilSamples && paths.length===1 && !object.data(9).length) {
+        ink.goodnotesPencil={packed,offset:[dx,dy],points:ink.points.map(point=>point.slice()),
+          width:ink.width,widthFactors:ink.widthFactors.slice(),
+          bounds:paintBounds({points:pencilControls.map(([x,y])=>[x+dx,y+dy]),width:4*Math.max(width,ink.width)})};
+      }
+    }
     // Preserve the source brush here. Each target maps it independently.
     if (!ink.brush && object.num(3) === 1 && ink.width < 2) ink.brush = 'fine-pen';
     return ink;
@@ -316,6 +346,7 @@ function decodeModernText(kind, object, [left,top], shape) {
   const rect = shape ? frame(x+padding,y+Math.max(0,(bottom-y-height)/2),width,height)
     : frame(left,top,width,height);
   return {kind:'text', text, rect, ...base, minFreeNotesHeight, ...(align ? {align} : {}),
+    ...(!shape && wrappingWidth>width ? {goodnotesFloatingText:true} : {}),
     ...(wrappingWidth > 0 ? {wrappingWidth} : {}), ...(runs.length ? {runs} : {})};
 }
 
@@ -400,7 +431,7 @@ export async function importGoodNotes(files, name) {
     if (!data) throw Error('Goodnotes 缺少组件 '+path);
     return data;
   }
-  const templates=new Map(), links=new Map(), paths=new Map(), pdfs=new Map();
+  const positions=new Map(), templates=new Map(), links=new Map(), paths=new Map(), pdfs=new Map();
   if (files.has(root+'index.attachments.pb')) for (const bytes of records(read('index.attachments.pb'))) {
     const row=new Wire(bytes);
     if (row.text(2).startsWith('attachments/')) paths.set(row.text(1),row.text(2));
@@ -410,23 +441,36 @@ export async function importGoodNotes(files, name) {
     for (const key of [2,3,54]) for (const raw of event.all(key)) {
       const entry=new Wire(raw), id=entry.text(2).toUpperCase();
       if (key===2) templates.set(id,entry);
-      else links.set(id,entry.sub(3).text(1).toUpperCase());
+      else {
+        links.set(id,entry.sub(3).text(1).toUpperCase());
+        // Template-only updates omit the position from earlier page events.
+        const position=entry.sub(4).text(1);
+        if (position) positions.set(id,position);
+      }
     }
   }
   const pages=[], entries=records(read('index.notes.pb'));
   let flowCount = 0, modernTextCount = 0, approximatedConnectors = 0, separatedShapes = 0;
   if (!entries.length || entries.length>3000) throw Error('Goodnotes 页数无效');
-  for (const entry of entries) {
-    const row=new Wire(entry), id=adjacent(row.text(1),-1);
-    // Some exports increment only the last UUID byte (FF -> 00).
-    const noteId=row.text(1).toUpperCase();
-    const wrapped=noteId.endsWith('00') ? noteId.slice(0,-2)+'FF' : null;
-    const template=templates.get(links.get(id) ?? links.get(wrapped));
+  const ordered=entries.map(entry=>{
+    const row=new Wire(entry), note=row.text(1).toUpperCase();
+    let id=adjacent(note,-1);
+    if(!links.has(id) && note.endsWith('00')) id=note.slice(0,-2)+'FF';
+    return {row,id,position:positions.get(id)};
+  });
+  // Fractional order keys use byte ordering, including punctuation before digits.
+  if(ordered.every(e=>e.position)) ordered.sort((a,b)=>a.position<b.position?-1:a.position>b.position?1:0);
+  for (const {row,id} of ordered) {
+    const template=templates.get(links.get(id));
     if (!template) throw Error('Goodnotes 缺少页面模板');
     const size=template.sub(8), asset=template.text(4);
     let paper=null;
     if (asset) {
-      if (!pdfs.has(asset)) pdfs.set(asset,await readPdf(read(paths.get(asset)??'attachments/'+asset)));
+      try {
+        if (!pdfs.has(asset)) pdfs.set(asset,await readPdf(read(paths.get(asset)??'attachments/'+asset)));
+      } catch (error) {
+        throw objectFailure(pages.length+1,'Goodnotes PDF 底图',error.message);
+      }
       paper={pdf:pdfs.get(asset),index:0};
     }
     const path=row.text(2);
@@ -457,25 +501,27 @@ export async function importGoodNotes(files, name) {
       const position = [anchor.num(1)+dx,anchor.num(2)+dy];
       origins.set(id,position);
       visiting.delete(id);
+      const objectIds = typeof id === 'string' ? {sourceId:id,targetObjectId:id} : {};
+      const append = item => annotations.push({...item,...objectIds});
       if ([7,10].includes(key)) {
-        for (const ink of decodeInk(value,position)) annotations.push(ink);
+        for (const ink of decodeInk(value,position)) append(ink);
         return;
       }
       if (modern) {
         const shape = key === 21 ? decodeTextShape(value,position) : null;
         if (shape) {
-          annotations.push(shape);
+          append(shape);
           textById.set(value.text(1),shape);
           separatedShapes++;
         }
         const item = decodeModernText(key, value,position,shape);
         if (!item) return;
-        annotations.push(item);
+        append(item);
         if (!shape) textById.set(value.text(1),item);
         modernTextCount++;
         return;
       }
-      if (key === 22) { connectors.push(value); return; }
+      if (key === 22) { connectors.push({value,objectIds}); return; }
       const box=value.sub(2), pos=box.sub(1), dims=box.sub(2);
       const w=dims.num(1), h=dims.num(2);
       const rect=w>0&&h>0 ? frame(pos.num(1)+dx,pos.num(2)+dy,w,h) : frame(50,60+annotations.length*32,Math.max(10,size.num(1)-100),32);
@@ -483,7 +529,7 @@ export async function importGoodNotes(files, name) {
         const points=geometryPoints(value.sub(4)).map(([x,y])=>[x+dx,y+dy]);
         if (points.length<3) throw Error('Goodnotes 填色形状无法解析');
         const fill=value.sub(7);
-        annotations.push({kind:'shape',shapeType:'polygon',points,rect,closed:true,width:0,
+        append({kind:'shape',shapeType:'polygon',points,rect,closed:true,width:0,
           color:goodColor(fill),opacity:0,fill:goodColor(fill),fillOpacity:fill.num(4,1)});
       } else if (key===1) {
         const attachment = [value.text(1000), value.text(4), header.text(4), header.text(7)]
@@ -495,7 +541,7 @@ export async function importGoodNotes(files, name) {
         const width = dimensions.num(1), height = dimensions.num(2);
         const imageRect = angle && width > 0 && height > 0
           ? frame(center.num(1)+dx-width/2,center.num(2)+dy-height/2,width,height) : rect;
-        annotations.push({kind:'image',rect:imageRect,bytes:read(attachment),...(angle ? {rotation:angle*180/Math.PI} : {})});
+        append({kind:'image',rect:imageRect,bytes:read(attachment),...(angle ? {rotation:angle*180/Math.PI} : {})});
       } else if ([8,11,12].includes(key)) {
         const style=key===11 ? {kind:'text',text:value.text(9),fontSize:Math.min(20,Math.max(1,h/1.25))} : readRtf(value.data(key===8?6:3));
         if (key===12 && !(w>0 && h>0)) {
@@ -506,10 +552,13 @@ export async function importGoodNotes(files, name) {
           });
           const spacing=Number(/\\sl-(\d+)/.exec(value.text(3))?.[1])/20;
           const height=Math.max(style.fontSize*1.2,spacing||32)*style.text.split('\n').length;
-          paragraphs.push({style,order,height});
+          paragraphs.push({style,order,height,objectIds});
           return;
         }
-        const background = key === 8 ? value.sub(7) : new Wire();
+        // Legacy boxes store stroke colour in 7, stroke width in 8 and fill in 9.
+        // Older NoteDesk archives used 7 alone for the fill.
+        const bordered=key===8 && (value.fields.has(8)||value.fields.has(9));
+        const background = key === 8 ? value.sub(bordered?9:7) : new Wire();
         const opacity = background.num(4);
         const matrix = key === 8 ? value.sub(4) : new Wire();
         const rotation = Math.atan2(matrix.num(2),matrix.num(1,1))*180/Math.PI;
@@ -518,12 +567,28 @@ export async function importGoodNotes(files, name) {
         const origin = sourceBox.sub(1), dimensions = sourceBox.sub(2);
         const textRect = rotation && dimensions.num(1)>0 && dimensions.num(2)>0
           ? frame(origin.num(1)+dx,origin.num(2)+dy,dimensions.num(1),dimensions.num(2)) : rect;
-        annotations.push({...style,rect:textRect,...(rotation ? {rotation} : {}),...(opacity > 0 ? {backgroundColor:goodColor(background),backgroundOpacity:opacity} : {})});
+        if (bordered) {
+          const lineHeight=value.sub(21).num(2);
+          if(lineHeight>0 && lineHeight<10000) style.lineHeight=lineHeight;
+          const border=value.sub(7), width=value.num(8);
+          if(width>0 && border.num(4)>0) {
+            const [l,t,r,b]=textRect, cx=(l+r)/2, cy=(t+b)/2, angle=rotation*Math.PI/180;
+            const c=Math.cos(angle), sn=Math.sin(angle);
+            const points=[[l,t],[r,t],[r,b],[l,b],[l,t]].map(([u,v])=>[cx+c*(u-cx)-sn*(v-cy),cy+sn*(u-cx)+c*(v-cy)]);
+            append({kind:'shape',shapeType:'polygon',points,closed:true,width,color:goodColor(border),opacity:border.num(4),fillOpacity:0,goodnotesStraight:true});
+          }
+        }
+        append({...style,rect:textRect,...(rotation ? {rotation} : {}),...(opacity > 0 ? {backgroundColor:goodColor(background),backgroundOpacity:opacity} : {})});
       } else throw Error('此 Goodnotes 笔记含有未知的对象类型 '+key);
     }
     for (const [id,{key}] of live) {
       try { add(id); }
-      catch (error) { if (error.objectIssue) throw error; throw objectFailure(pages.length+1,'Goodnotes 对象 '+key,error.message); }
+      catch (error) {
+        if (error.objectIssue) throw error;
+        const failure=objectFailure(pages.length+1,'Goodnotes 对象 '+key,error.message);
+        if (typeof id === 'string') failure.objectIssue.sourceObjectId=id;
+        throw failure;
+      }
     }
     if (paragraphs.length) {
       paragraphs.sort((a,b)=>{
@@ -540,7 +605,7 @@ export async function importGoodNotes(files, name) {
       let y=top;
       for(const p of paragraphs) {
         const h=p.height*fit;
-        if(p.style.text) annotations.push({...p.style,rect:frame(left,y,width-2*left,h)});
+        if(p.style.text) annotations.push({...p.style,...p.objectIds,positionedLine:!p.style.text.includes('\n'),rect:frame(left,y,width-2*left,h)});
         y+=h;
       }
       flowCount+=paragraphs.length;
@@ -549,9 +614,17 @@ export async function importGoodNotes(files, name) {
     if (annotations.some(a=>a.kind==='image')) {
       annotations.sort((a,b)=>Number(b.kind==='image')-Number(a.kind==='image'));
     }
-    annotations.unshift(...connectors.map(connector=>decodeConnector(connector,textById)));
+    annotations.unshift(...connectors.map(({value,objectIds})=>({...decodeConnector(value,textById),...objectIds})));
     approximatedConnectors += connectors.length;
-    pages.push(sheet([size.num(1),size.num(2)],paper,annotations));
+    let dimensions=[size.num(1),size.num(2)];
+    if (paper) {
+      // Only use the PDF's higher precision when it agrees with both float32 template dimensions.
+      const precise=pageSize(paper.pdf.getPage(0)).map(value=>value*11/6);
+      if (precise.every((value,axis)=>Math.fround(value)===dimensions[axis])) {
+        dimensions=precise.map((value,axis)=>Math.abs(value-dimensions[axis])<1e-9 ? dimensions[axis] : value);
+      }
+    }
+    pages.push(sheet(dimensions,paper,annotations));
   }
   const model=documentModel(name,pages);
   model.sourceFormat='goodnotes';
@@ -598,13 +671,7 @@ function inkOutlines(points) {
     [scalar(array.length,4),new Uint8Array(array.buffer)]));
 }
 
-function encodeInk(ink, author, i, id) {
-  const version=join([f(1,2),f(2,i+1)]);
-  const p=ink.points.map(([x,y],n)=>[x,y,ink.width*(ink.widthFactors?.[n]??1)]);
-  // The pencil renderer needs tilt and pressure on each sample. A standard
-  // variable-width pen stream with brush 5 can disappear in Goodnotes.
-  const pencil=ink.brush==='pencil' && !ink.goodNotesTape;
-  const fixed = pencil || !ink.goodNotesTape && p.every(point=>point[2]===p[0][2]);
+function encodeInkPath(ink,pencil,fixed,p) {
   // Fixed ink stores a diameter. Fine-pen centreline triples store radii.
   const samples = pencil ? p.map(([x,y,d])=>[x,y,Math.PI/6,Math.PI/3,d/ink.width]) : fixed ? p.map(([x,y])=>[x,y]) : p.map(([x,y,d])=>[x,y,d/2]);
   if (samples.length===1) {
@@ -645,10 +712,68 @@ function encodeInk(ink, author, i, id) {
     fragments.push(enc.encode('bv4-'),scalar(part.length,4),part);
   }
   fragments.push(enc.encode('bv4$'));
+  return join(fragments);
+}
+
+function encodeInk(ink, author, i, id, preserveBlend) {
+  const version=join([f(1,2),f(2,i+1)]);
+  // Goodnotes pencil paths can retain their native angles and quadratic controls.
+  const pencil=ink.brush==='pencil' && !ink.goodNotesTape;
+  const original=ink.goodnotesPencil;
+  const reuse=pencil && original && original.width===ink.width && original.points.length===ink.points.length &&
+    ink.points.every(([x,y],n)=>x===original.points[n][0] && y===original.points[n][1] &&
+      (ink.widthFactors?.[n]??1)===original.widthFactors[n]);
+  const p=reuse ? null : ink.points.map(([x,y],n)=>[x,y,ink.width*(ink.widthFactors?.[n]??1)]);
+  const fixed=pencil || !ink.goodNotesTape && p.every(point=>point[2]===p[0][2]);
+  const packed=reuse ? original.packed : encodeInkPath(ink,pencil,fixed,p);
+  const offset=reuse ? floats(...original.offset) : empty;
+  const tool=pencil ? 5 : ink.brush==='fine-pen'||!fixed ? 1 : 0;
+  const blend=!!ink.blend||!preserveBlend&&ink.opacity<0.99;
   const rgb=ink.color.slice(1).match(/../g).map(hex=>parseInt(hex,16)/255);
   const head=join([f(1,id),f(2,version),f(8,author),f(9,i+10),f(16,24)]);
-  const obj=join([f(1,id),f(2,join(fragments)),ink.brush==='pencil'?f(3,5):ink.brush==='fine-pen'||!fixed?f(3,1):empty,f(4,floats(...rgb,ink.opacity)),ink.blend||ink.opacity<0.99?f(5,1):empty,f(6,empty),f(7,f(1,join([f(1,i+9),f(2,i+1)]))),f(9,empty),f(15,version),ink.goodNotesTape?f(20,f(1,empty)):empty,f(21,24)]);
-  return join([packet(head),packet(f(7,obj))]);
+  const obj=join([f(1,id),f(2,packed),tool?f(3,tool):empty,f(4,floats(...rgb,ink.opacity)),blend?f(5,1):empty,f(6,offset),f(7,f(1,join([f(1,i+9),f(2,i+1)]))),f(9,empty),f(15,version),ink.goodNotesTape?f(20,f(1,empty)):empty,f(21,24)]);
+  return {record:join([packet(head),packet(f(7,obj))]),kind:ink.goodNotesTape?'tape':'stroke',
+    brushCode:tool,blendEncoded:blend,pencilPathReused:!!reuse};
+}
+
+const starBrushNames = new Map([[2,'ballpoint'],[5,'starnote-brush-5'],[15,'highlighter'],
+  [47,'broad-nib'],[49,'starnote-brush-49']]);
+
+function goodNotesBrushChange(source, trace, format) {
+  const targets=trace.targetObjects.filter(target=>target.brushCode!==undefined);
+  if (source.kind!=='stroke' || !targets.length) return null;
+  const from=source.tapePattern ? 'tape' : source.airbrush ? 'airbrush' : source.brush ??
+    (format==='starnote' ? starBrushNames.get(source.sourceType) : undefined) ??
+    (source.goodnotesBrushCode ? 'brush-'+source.goodnotesBrushCode : undefined) ??
+    (source.blend ? 'highlighter' : 'standard-ink');
+  const names=new Set(), reasons=new Set();
+  for (const target of targets) {
+    const to=target.kind==='tape' ? 'tape' : target.brushCode===5 ? 'pencil' :
+      target.blendEncoded ? 'blended-ink' : target.brushCode===1 ? 'brush-1' : 'standard-ink';
+    names.add(to);
+    if (from==='pencil' && to==='pencil') {
+      if (!target.pencilPathReused) reasons.add('Goodnotes 铅笔使用默认笔尖角度');
+    } else if (from==='tape' && to==='tape') {
+      reasons.add('使用 Goodnotes 原生胶布纹理');
+    } else if (from==='highlighter' && target.blendEncoded && format!=='goodnotes') {
+      reasons.add('使用 Goodnotes 混合笔迹，笔尖和叠色待对照');
+    } else if (!(from===to || from==='ballpoint' && to==='standard-ink' ||
+        from==='fine-pen' && to==='brush-1' || from==='highlighter' && to==='blended-ink' ||
+        source.goodnotesBrushCode===target.brushCode && !!source.blend===target.blendEncoded)) {
+      reasons.add('使用 Goodnotes 近似笔刷');
+    }
+    if (target.blendEncoded!==!!source.blend && from!=='highlighter' && from!=='tape') {
+      reasons.add('混合标记与源模型不同');
+    }
+    if (source.goodnotesBrushCode!==undefined && target.brushCode!==source.goodnotesBrushCode) {
+      reasons.add('Goodnotes 笔刷编码与源档案不同');
+    }
+  }
+  if (!reasons.size) return null;
+  return {page:trace.page,sourcePage:trace.sourcePage,object:trace.modelObject,
+    sourceObjectId:source.sourceId,from,to:[...names].join(', '),
+    ...(source.goodnotesBrushCode===undefined ? {} : {sourceBrushCode:source.goodnotesBrushCode}),
+    reason:[...reasons].join('，')};
 }
 
 // Schema 35 drawing objects have a normalized outline and an editable
@@ -708,8 +833,7 @@ function encodeText(item, author, index, id) {
   return join([packet(head),packet(f(8,text))]);
 }
 
-function encodeImage(item, attachment, author, index) {
-  const id = uuid();
+function encodeImage(item, attachment, author, index, id) {
   const version = join([f(1,2),f(2,index+1)]);
   const [x,y,right,bottom] = item.rect;
   const w = right-x, h = bottom-y;
@@ -804,15 +928,14 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   const objectPrefix=uuid().slice(0,-8);
   let sequence=0;
   const nextId=()=>objectPrefix+(++sequence).toString(16).toUpperCase().padStart(8,'0');
-  function encodeObject(item, indexOnPage, bytes) {
-    if (item.kind === 'text') return encodeText(item,author,indexOnPage,nextId());
+  function encodeObject(item, indexOnPage, bytes, targetObjectId) {
+    if (item.kind === 'text') return {record:encodeText(item,author,indexOnPage,targetObjectId),kind:'text'};
     if (item.kind === 'stroke') {
-      const id=nextId();
       if(nativeGeometry && model.sourceFormat==='starnote' && item.starGeometry) {
-        const shape=encodeStarShape(item,author,indexOnPage,id);
-        if(shape) { nativeShapes++; return shape; }
+        const shape=encodeStarShape(item,author,indexOnPage,targetObjectId);
+        if(shape) { nativeShapes++; return {record:shape,kind:'shape'}; }
       }
-      return encodeInk(item,author,indexOnPage,id);
+      return encodeInk(item,author,indexOnPage,targetObjectId,model.sourceFormat==='hinote');
     }
     const id = uuid();
     files.push(['attachments/'+id,bytes]);
@@ -820,39 +943,72 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     event(id,6,join([f(1,id),f(2,id),f(5,bytes.length),f(6,doc),stamp(),
       f(12,join([f(1,1),f(2,1)])),f(14,author),f(15,now),f(16,24)]));
     nativeImages++;
-    return encodeImage(item,id,author,indexOnPage);
+    return {record:encodeImage(item,id,author,indexOnPage,targetObjectId),kind:'image'};
   }
   const warnings = [];
   const appearance = await applyAppearance(model.pages,appearanceFiles,warnings);
   const hasGlyphs = appearance.pages.some(page=>page.annotations.some(item=>item.glyphBounds));
   const context = hasGlyphs && typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(1,1).getContext('2d') : null;
   let convertedShapes = 0, substitutedGlyphs = 0;
+  const origins = new WeakMap();
   const prepared = appearance.pages.map(page => {
+    const tracked = page.annotations.map((item, index) => {
+      const preparedItem={...item};
+      origins.set(preparedItem,index);
+      return preparedItem;
+    });
+    page={...page,annotations:tracked};
     if (page.annotations.some(item=>item.glyphBounds)) {
       const annotations = page.annotations.map(item => {
         if (!item.glyphBounds) return item;
         const alias = freeNotesFontAliases.get(item.fontKey);
         const fontKey = alias ? 'PingFangSC-Regular' : item.fontKey;
         if (alias) substitutedGlyphs++;
-        return fitGlyph(item,context,fontKey);
+        const fitted=fitGlyph(item,context,fontKey);
+        origins.set(fitted,origins.get(item));
+        return fitted;
       });
       return {...page,annotations};
     }
     if (page.paperTemplate !== 'notability-legacy-grid') return page;
     const annotations = page.annotations.flatMap(item => {
       const paths = nativePaths(item);
-      if (!paths) return [item];
+      if (!paths?.length) return [item];
       if (item.kind === 'shape') convertedShapes++;
-      return paths.map(path => ({...path,blend:false}));
+      return paths.map(path => {
+        const preparedPath={...path,blend:false};
+        origins.set(preparedPath,origins.get(item));
+        return preparedPath;
+      });
     });
     annotations.sort((a,b) => Number(b.opacity < .99) - Number(a.opacity < .99));
     return {...page,annotations};
   });
-  const {native,background}=partitionNative(prepared,item=>{
+  const boundedStroke=item=>item.kind==='stroke' && item.line==='solid' &&
+    !item.parallelSpacing && !item.tapePattern && !item.airbrush;
+  const boundsCache=new WeakMap();
+  let comparisons=0;
+  const bounds=item=>{
+    if (!boundsCache.has(item)) {
+      const box=item.goodnotesPencil?.bounds ?? (item.kind==='shape'
+        ? paintBounds({...item,width:5*(item.width??0)})
+        : boundedStroke(item) || item.airbrush && item.kind==='stroke' && !item.parallelSpacing
+          ? paintBounds(displayPaths(item)[0]) : null);
+      boundsCache.set(item,box);
+    }
+    return boundsCache.get(item);
+  };
+  const canWriteNative=item=>{
     if (item.kind==='image') return item.bytes?.length>0;
     if (item.kind==='text') return item.text.length>0 && Number.isFinite(item.fontSize) && (item.opacity??1)===1 &&
       !item.runs?.some(run => run.opacity !== undefined && run.opacity !== 1);
-    return item.kind==='stroke'&&['solid','dashed','dotted'].includes(item.line);
+    return item.kind==='stroke'&&!item.airbrush&&['solid','dashed','dotted'].includes(item.line);
+  };
+  const {native,background}=partitionNative(prepared,canWriteNative,(item,flattened)=> {
+    const nativePencil=model.sourceFormat==='goodnotes' && !!item.goodnotesPencil?.bounds;
+    const airbrushPage=model.sourceFormat==='hinote' && boundedStroke(item);
+    if (!nativePencil && !airbrushPage) return false;
+    return !flattened.some(later=>++comparisons>100000 || mayOverlap(bounds(item),bounds(later)));
   });
   const flattenedShapes = background.reduce((n,p)=>n+p.annotations.filter(a=>a.kind==='shape').length,0);
   const flattenedObjects = background.reduce((n,p)=>n+p.annotations.length,0);
@@ -862,22 +1018,49 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   const doubleLines=native.flat().filter(item=>item.parallelSpacing).length;
   const nativeText=native.flat().filter(item=>item.kind==='text').length;
   const base={...model,pages:background};
+  const omittedPageLinks=[], objectEncoding=[], brushChanges=[];
   for (const [i,n] of model.pageOrder.entries()) {
     const pid=uuid(), nid=adjacent(pid,1), template=uuid(), asset=uuid();
     const page=model.pages[n-1];
     if (!i) event(doc,30,join([f(1,doc),f(2,ver(model.name)),f(3,ver(nid)),f(6,ver('P')),f(7,ver(nid)),f(9,'auto'),stamp(),f(13,author),f(14,now),f(17,empty),f(18,empty),f(19,version),f(20,24)]));
     // Goodnotes renders template attachments at 11/6 of their PDF size.
-    const paper=await makePdf(base,[n],6/11);
-    const objects = native[n-1].flatMap(item=>item.kind==='stroke' ? goodNotesStrokePaths(item,nativeTape) : [item]);
+    const linkStats={omitted:0};
+    const paper=await makePdf(base,[n],6/11,linkStats);
+    if(linkStats.omitted) omittedPageLinks.push({page:i+1,count:linkStats.omitted});
+    const traces=page.annotations.map((item,index)=>({
+      page:i+1,sourcePage:n,modelObject:index+1,sourceObjectId:item.sourceId,
+      ...(item.goodnotesBrushCode===undefined ? {} : {sourceBrushCode:item.goodnotesBrushCode}),
+      modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested',
+    }));
+    for (const item of background[n-1].annotations) {
+      const trace=traces[origins.get(item)];
+      if (item.airbrush) trace.reason='Goodnotes 原生笔迹编码无法保留喷枪的渐变边缘，已渲染至 PDF 底图';
+      else if (canWriteNative(item)) trace.reason='保留与后续 PDF 对象的遮挡顺序';
+    }
+    for (const trace of traces) objectEncoding.push(trace);
+    const objects = native[n-1].flatMap(item=>{
+      const trace=traces[origins.get(item)];
+      const paths=item.kind==='stroke' ? goodNotesStrokePaths(item,nativeTape) : [item];
+      if (!paths.length) throw objectFailure(i+1,item.kind,'Goodnotes 无法生成原生路径');
+      return paths.map(path=>({item:path,trace}));
+    });
     const encoded = [];
-    for (const [j, item] of objects.entries()) {
+    for (const [j, {item,trace}] of objects.entries()) {
       let bytes = item.bytes;
       if (compressPhotos && item.kind === 'image' && largeOpaquePng(bytes)) {
         bytes = await photoAsJpeg(bytes);
         if (bytes === item.bytes) retainedPhotos++;
         else compressedPhotos++;
       }
-      encoded.push(encodeObject(item, j, bytes));
+      const targetObjectId=nextId();
+      const {record,...encoding}=encodeObject(item,j,bytes,targetObjectId);
+      encoded.push(record);
+      trace.method='native-layer';
+      trace.targetObjects.push({page:i+1,targetObjectId,...encoding});
+    }
+    for (const trace of traces) {
+      const change=goodNotesBrushChange(page.annotations[trace.modelObject-1],trace,model.sourceFormat);
+      if (change) brushChanges.push(change);
     }
     files.push(['attachments/'+asset,paper],['notes/'+nid,join(encoded)]);
     notes.push(index(nid,'notes/'+nid));
@@ -893,5 +1076,8 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   if (convertedShapes) warnings.push(convertedShapes+' 个图形已转换为笔迹路径');
   if (nativeText) warnings.push('原字体需在目标设备可用，否则 Goodnotes 可能替换字体');
   if (substitutedGlyphs) warnings.push(substitutedGlyphs+' 个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑');
-  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
+  if (brushChanges.length) warnings.push(brushChanges.length+' 个笔迹对象存在笔刷映射差异，详见报告');
+  const omittedLinks=omittedPageLinks.reduce((sum,page)=>sum+page.count,0);
+  if(omittedLinks) warnings.push(omittedLinks+' 条页面跳转链接未随笔记导出');
+  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,omittedLinks,omittedPageLinks,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
 }

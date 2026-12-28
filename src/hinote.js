@@ -20,7 +20,7 @@ async function metadata(bytes, budget) {
   } finally { await reader.cancel().catch(()=>{}); }
 }
 
-const widths = new Map([[1,.8],[2,.8],[3,.5],[4,1],[5,.95],[11,1.3],[12,2.7],[13,1.3]]);
+export const hiNotePenWidths = new Map([[1,.8],[2,.8],[3,.5],[4,1],[5,.95],[11,1.3],[12,2.7],[13,1.3]]);
 const clamp = n => Math.max(0,Math.min(1,n));
 function addInk(bytes, page, ratio, warnings, budget) {
   const data = new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
@@ -45,6 +45,8 @@ function addInk(bytes, page, ratio, warnings, budget) {
     budget.points -= n;
     if (uint(pos+172)!==36 || n>100000 || budget.points<0 || start+36*n>end || end>bytes.length)
       throw Error('华为笔迹采样点过多或数据不完整');
+    const idBytes=bytes.subarray(pos+16,pos+32);
+    const sourceId=idBytes.some(Boolean)?Array.from(idBytes,byte=>byte.toString(16).padStart(2,'0')).join(''):undefined;
     const pen = uint(pos+116), width = real(pos+144);
     if (width<=0) throw Error('华为笔迹宽度无效');
     const rgb = [132,128,124].map(offset=>Math.round(clamp(real(pos+offset))*255));
@@ -55,20 +57,22 @@ function addInk(bytes, page, ratio, warnings, budget) {
     for (let j=0; j<n; j++) {
       const at = start+36*j+(legacy?4:0);
       const pressure = clamp(real(at+12)), floor = clamp(real(at+24));
-      const dynamic = pen===1 || pen===3 || !widths.has(pen);
+      const dynamic = pen===1 || pen===3 || !hiNotePenWidths.has(pen);
       const weight = dynamic ? floor+(1-floor)*pressure : 1;
       points.push([real(at)*sx,real(at+4)*sy]);
-      diameters.push(Math.max(.35,width*(widths.get(pen)??1)*weight)*(sx+sy)/2);
+      diameters.push(width*(hiNotePenWidths.get(pen)??1)*weight*(sx+sy)/2);
       darkness += Math.max(.15,clamp(pressure*2.4));
     }
     pos=end;
     if (!n) continue;
     const opacity = pen===4 ? 1-(1-alpha)**8 : pen===11 ? alpha*darkness/n : alpha;
     const ink = stroke(points,diameters,color,opacity);
+    ink.hinotePenCode=pen;
+    if (sourceId) Object.assign(ink,{sourceId,targetObjectId:sourceId});
     if (pen===4) ink.airbrush=true;
     if (pen===11) ink.brush='pencil';
     if (pen===3) ink.brush='fine-pen';
-    if ([4,11].includes(pen) || !widths.has(pen)) warnings.add('喷枪、铅笔或特殊笔刷以近似笔迹呈现');
+    if ([4,11].includes(pen) || !hiNotePenWidths.has(pen)) warnings.add('喷枪、铅笔或特殊笔刷以近似笔迹呈现');
     page.annotations.push(ink);
   }
   const remaining = bytes.length-pos;
@@ -120,11 +124,20 @@ export async function importHiNote(files,name) {
     }
   }
   if (!note || !records.length || records.length>3000) throw Error('华为笔记缺少有效文档或页数超限');
-  const recordings=audioTracks(files,note,records,warnings);
+  records.sort((a,b)=>a.pageNumber-b.pageNumber);
+  const {recordings,omittedRecordings}=audioTracks(files,note,records);
   const attachments=(note.attachment??[]).filter(a=>!a.isDelete && /\.pdf$/i.test(a.filePath));
   const implicit=attachments.length===1 && !records.some(p=>p.bkgAttachmentId);
-  const pages=[];
-  records.sort((a,b)=>a.pageNumber-b.pageNumber);
+  const pages=[], omittedAttachments=[];
+  function reportAttachments(owner,page) {
+    for (const attachment of owner.attachment??[]) {
+      const path=attachment.filePath;
+      if (attachment.isDelete || pdfs.has(attachment) || /[.]m4a$/i.test(path) ||
+          (page!==null && /[.]bin$/i.test(path))) continue;
+      omittedAttachments.push({page,sourceObjectId:attachment.id??null,
+        sourceType:attachment.attachType??null,reason:'未识别为可迁移的华为笔记附件'});
+    }
+  }
   for (const record of records) {
     const number=record.pageNumber;
     if (!Number.isInteger(number) || number<1 || number===records[pages.length-1]?.pageNumber)
@@ -134,10 +147,15 @@ export async function importHiNote(files,name) {
     if (!(ratio>0 && ratio<1000)) throw Error('华为笔记页面比例无效');
     if (record.bkgAttachmentId || implicit) {
       const attachment=implicit ? attachments[0] : attachments.find(a=>a.id===record.bkgAttachmentId);
-      if (!attachment) throw Error('华为笔记找不到对应的 PDF 背景');
-      if (!pdfs.has(attachment)) pdfs.set(attachment,await readPdf(asset(files,attachment.filePath)));
+      try {
+        if (!attachment) throw Error('华为笔记找不到对应的 PDF 背景');
+        if (!pdfs.has(attachment)) pdfs.set(attachment,await readPdf(asset(files,attachment.filePath)));
+      } catch (error) {
+        throw objectFailure(pages.length+1,'华为笔记 PDF 底图',error.message);
+      }
       const pdf=pdfs.get(attachment), index=implicit ? number-1 : record.bkgAttachmentIndex??0;
-      if (!Number.isInteger(index) || index<0 || index>=pdf.getPageCount()) throw Error('华为笔记 PDF 背景页码无效');
+      if (!Number.isInteger(index) || index<0 || index>=pdf.getPageCount())
+        throw objectFailure(pages.length+1,'华为笔记 PDF 底图','华为笔记 PDF 背景页码无效');
       size=pageSize(pdf.getPage(index));
       paper={pdf,index};
     }
@@ -151,15 +169,33 @@ export async function importHiNote(files,name) {
     }
     const elements=(record.pageElement??[]).filter(e=>!e.isDelete);
     for (const item of elements.sort((a,b)=>a.positionZ-b.positionZ)) {
-      try { addElement(item,page,files,warnings); }
-      catch (error) { throw objectFailure(pages.length+1,'华为对象 '+String(item.elementType),error.message); }
+      try {
+        const start=page.annotations.length;
+        addElement(item,page,files,warnings);
+        if (item.id && page.annotations.length>start) {
+          Object.assign(page.annotations[start],{sourceId:item.id,targetObjectId:item.id});
+        }
+      }
+      catch (error) {
+        const failure=objectFailure(pages.length+1,'华为对象 '+String(item.elementType),error.message);
+        failure.objectIssue.sourceObjectId=item.id??null;
+        throw failure;
+      }
     }
     for (const a of record.attachment??[]) {
-      if (!a.isDelete && /\.bin$/i.test(a.filePath)) addInk(asset(files,a.filePath),page,ratio,warnings,budget);
+      if (a.isDelete || !/\.bin$/i.test(a.filePath)) continue;
+      try { addInk(asset(files,a.filePath),page,ratio,warnings,budget); }
+      catch (error) {
+        const failure=objectFailure(pages.length+1,'华为笔迹',error.message);
+        failure.objectIssue.sourceObjectId=a.id??null;
+        throw failure;
+      }
     }
+    reportAttachments(record,pages.length+1);
     pages.push(page);
   }
-  return {...documentModel(name,pages),sourceFormat:'hinote',recordings,warnings:[...warnings]};
+  reportAttachments(note,null);
+  return {...documentModel(name,pages),sourceFormat:'hinote',recordings,omittedRecordings,omittedAttachments,warnings:[...warnings]};
 }
 
 // Only use referenced M4A attachments. Read the movie time scale rather
@@ -185,19 +221,27 @@ function movieDuration(bytes) {
   return scan(0,bytes.length,false);
 }
 
-function audioTracks(files,note,records,warnings) {
-  const tracks=new Map();
-  for(const owner of [note,...records]) {
-    for(const entry of [...(owner.recordItemEntities??[]),...(owner.attachment??[])]) {
-      if(entry.isDelete || !/\.m4a$/i.test(entry.filePath)) continue;
-      const name=entry.filePath.split('/').pop(), bytes=files.get('files/'+name);
-      const duration=bytes && movieDuration(bytes);
+function audioTracks(files,note,records) {
+  const tracks=new Map(), failures=new Map();
+  for(const [index,owner] of [note,...records].entries()) {
+    const entries=[...(owner.recordItemEntities??[]),
+      ...(owner.attachment??[]).filter(entry=>/\.m4a$/i.test(entry.filePath))];
+    for(const entry of entries) {
+      if(entry.isDelete) continue;
+      const name=typeof entry.filePath==='string' ? entry.filePath.split('/').pop() : '';
+      const supported=/\.m4a$/i.test(name);
+      const bytes=supported ? files.get('files/'+name) : undefined;
+      const duration=bytes?.length && movieDuration(bytes);
       const recordedAt=Number(entry.createTime);
-      if(duration && recordedAt>0 && recordedAt<=8.64e15)
-        tracks.set(name,{name,title:entry.title||name.slice(0,-4),bytes,duration,recordedAt});
-      else if(!tracks.has(name)) warnings.add('部分华为录音缺少有效附件、时长或日期');
+      const key=name || entry.id || entry;
+      if(duration && recordedAt>0 && recordedAt<=8.64e15) {
+        tracks.set(key,{name,title:entry.title||name.slice(0,-4),bytes,duration,recordedAt});
+      } else if(!failures.has(key) || failures.get(key).page===null) {
+        const reason=!name?'录音缺少文件引用':!supported?'暂不支持此录音编码':
+          !bytes?.length?'录音文件缺失或为空':!duration?'无法读取录音时长':'录音日期无效';
+        failures.set(key,{page:index||null,sourceId:entry.id??(name||null),reason});
+      }
     }
   }
-  if((note.recordItemEntities?.length??0)>tracks.size) warnings.add('部分华为录音未识别');
-  return [...tracks.values()];
+  return {recordings:[...tracks.values()],omittedRecordings:[...failures].filter(([key])=>!tracks.has(key)).map(([,entry])=>entry)};
 }

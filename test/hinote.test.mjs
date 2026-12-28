@@ -5,15 +5,51 @@ import {readFile} from 'node:fs/promises';
 import {convert,sourceKind,targets} from '../src/converter.js';
 import {unzip,zipStore} from '../src/archive.js';
 import {importHiNote} from '../src/hinote.js';
+import {exportHiNote} from '../src/hinote-export.js';
 import {importNotability} from '../src/notability.js';
 import {importGoodNotes} from '../src/goodnotes.js';
 import {importFreeNotes} from '../src/freenotes.js';
+import {importMarginNote} from '../src/marginnote.js';
+import {importStarNote} from '../src/starnote.js';
 import {readPdf} from '../src/pdf.js';
+import {english} from '../src/language.js';
 
 const gzip = obj=>gzipSync(JSON.stringify(obj));
 const record = (pageNumber,props={})=>gzip({customNotePageContent:{pageNumber,...props}});
 const root = ['root.jhinote',gzip({customNoteContent:{pageRatio:.75}})];
 const readers = {note:importNotability,goodnotes:importGoodNotes,freenotes:importFreeNotes};
+
+test('HiNote reports unreadable recordings and their owning pages',async()=>{
+  const missing={id:'missing-audio',filePath:'/recordings/missing.m4a',createTime:1};
+  const note=['root.jhinote',gzip({customNoteContent:{pageRatio:.75,recordItemEntities:[missing]}})];
+  const bytes=zipStore([note,['pages/b.jhinote',record(2,{attachment:[missing]})],
+    ['pages/a.jhinote',record(1,{recordItemEntities:[{id:'missing-reference'}]})]]);
+  const {report,bytes:output}=await convert(new File([bytes],'recordings.hinote'),'pdf');
+  assert.equal((await readPdf(output)).getPageCount(),2);
+  assert.equal(report.omittedRecordings,2);
+  assert.equal(report.recordingCounts.omittedAtImport,2);
+  assert.deepEqual(report.omittedSourceRecordings,[
+    {page:2,sourceObjectId:'missing-audio',reason:'录音文件缺失或为空'},
+    {page:1,sourceObjectId:'missing-reference',reason:'录音缺少文件引用'},
+  ]);
+});
+
+test('HiNote reports unhandled document and page attachments',async()=>{
+  const note=['root.jhinote',gzip({customNoteContent:{pageRatio:.75,attachment:[
+    {id:'document-resource',attachType:6,filePath:'/note/metadata.json'},
+    {id:'deleted-resource',attachType:6,filePath:'/note/deleted.json',isDelete:1},
+  ]}})];
+  const bytes=zipStore([note,['pages/b.jhinote',record(2,{attachment:[
+    {id:'page-resource',attachType:9,filePath:'/note/extra.dat'},
+  ]})],['pages/a.jhinote',record(1)]]);
+  const {report,bytes:output}=await convert(new File([bytes],'attachments.hinote'),'pdf');
+  assert.equal((await readPdf(output)).getPageCount(),2);
+  assert.deepEqual(report.omittedAttachments,[
+    {page:2,sourceObjectId:'page-resource',sourceType:9,reason:'未识别为可迁移的华为笔记附件'},
+    {page:null,sourceObjectId:'document-resource',sourceType:6,reason:'未识别为可迁移的华为笔记附件'},
+  ]);
+  assert.ok(report.warnings.includes('2 项附件未随笔记导出'));
+});
 
 test('HiNote conversion directions, pages sorted by number, deleted pages ignored',async()=>{
   assert.equal(sourceKind('文档.HINOTE'),'hinote');
@@ -35,8 +71,79 @@ test('HiNote rejects missing and invalid ink and duplicate page numbers',async()
   await assert.rejects(importHiNote(files,'x'),/重复/);
 });
 
+test('HiNote identifies unreadable ink on its sorted page in the failure report',async()=>{
+  const files=new Map([root,['pages/a.jhinote',record(2,{attachment:[{id:'ink',filePath:'/x.bin'}]})],
+    ['pages/b.jhinote',record(1)]]);
+  for (const reason of [/缺少引用的附件/,/不支持的华为笔迹文件/]) {
+    await assert.rejects(convert(new File([zipStore([...files])],'sample.hinote'),'pdf'),error=>{
+      assert.equal(error.report.visualPreservation,'failed');
+      const [issue]=error.report.failureObjects;
+      assert.equal(issue.page,2);
+      assert.equal(issue.type,'华为笔迹');
+      assert.equal(issue.sourceObjectId,'ink');
+      assert.match(issue.reason,reason);
+      return true;
+    });
+    files.set('files/x.bin',new Uint8Array(20));
+  }
+});
+
 const sample=process.env.HINOTE_SAMPLE ? await readFile(process.env.HINOTE_SAMPLE) : null;
-test('HiNote 1.0.5 mixed pages and four local exports',{skip:!sample},async()=>{
+test('HiNote preserves native brush codes 12 and 13 in an isolated round trip',{skip:!sample},async()=>{
+  const model=await importHiNote(await unzip(sample),'Brush QA');
+  const annotations=model.pages[0].annotations.filter(item=>[12,13].includes(item.hinotePenCode));
+  assert.deepEqual(annotations.map(item=>item.hinotePenCode),[12,13,13,13]);
+  const output=await exportHiNote({...model,pages:[{...model.pages[0],annotations}],pageOrder:[1]});
+  const saved=await importHiNote(await unzip(output.bytes),'Brush QA');
+  assert.equal(saved.pages[0].annotations.length,annotations.length);
+  assert.deepEqual(output.brushChanges,[]);
+  for (const [i,item] of annotations.entries()) {
+    const [target]=output.objectEncoding[i].targetObjects;
+    const ink=saved.pages[0].annotations.find(item=>item.targetObjectId===target.targetObjectId);
+    assert.equal(ink.hinotePenCode,item.hinotePenCode);
+    assert.deepEqual(ink.points,item.points);
+    assert.equal(ink.width,item.width);
+  }
+});
+
+test('HiNote native round trip retains fine ink and pencil and puts airbrush in PDF',{skip:!sample},async()=>{
+  const model=await importHiNote(await unzip(sample),'sample');
+  const output=await exportHiNote(model,{editableHiNote:true});
+  const saved=await importHiNote(await unzip(output.bytes),'sample');
+  assert.deepEqual(saved.pages.map(page=>page.size),model.pages.map(page=>page.size));
+  assert.equal(output.nativeStrokes,10);
+  assert.equal(output.flattenedObjects,10);
+  assert.ok(output.warnings.some(warning=>warning.includes('8 个可写入原生层的对象')));
+  assert.ok(saved.pages.every(page=>page.paper));
+  assert.equal(output.objectEncoding.filter(row=>row.reason==='保留遮挡顺序').length,8);
+  assert.equal(output.objectEncoding.filter(row=>row.reason==='PDF 底图保留喷枪渐变').length,2);
+  for (const [i,page] of model.pages.entries()) {
+    const rows=output.objectEncoding.filter(row=>row.page===i+1 && row.method==='native-layer');
+    const after=new Map(saved.pages[i].annotations.map(item=>[item.targetObjectId,item]));
+    assert.equal(after.size,rows.length);
+    for (const row of rows) {
+      const ink=page.annotations[row.modelObject-1];
+      assert.equal(row.sourceObjectId,ink.sourceId);
+      assert.equal(row.targetObjects.length,1);
+      const [target]=row.targetObjects;
+      assert.equal(target.page,i+1);
+      const readback=after.get(target.targetObjectId);
+      assert.ok(readback);
+      assert.equal(readback.hinotePenCode,target.penCode);
+      after.delete(target.targetObjectId);
+      assert.equal(readback.brush,ink.brush);
+      assert.equal(readback.color,ink.color);
+      assert.ok(Math.abs(readback.opacity-ink.opacity)<1e-6);
+      assert.equal(readback.points.length,ink.points.length);
+      ink.points.forEach(([x,y],k)=>{
+        assert.ok(Math.hypot(x-readback.points[k][0],y-readback.points[k][1])<1e-4);
+        assert.ok(Math.abs(ink.width*ink.widthFactors[k]-readback.width*readback.widthFactors[k])<1e-6);
+      });
+    }
+    assert.equal(after.size,0);
+  }
+});
+test('HiNote 1.0.5 native sample across all target formats',{skip:!sample},async()=>{
   const file=new File([sample],'sample.hinote');
   const model=await importHiNote(await unzip(file),'sample');
   const strokes=p=>p.annotations.filter(a=>a.kind==='stroke');
@@ -44,13 +151,111 @@ test('HiNote 1.0.5 mixed pages and four local exports',{skip:!sample},async()=>{
   assert.equal(model.pages[0].paper,null);
   assert.equal(model.pages[1].paper.index,0);
   for (const target of targets('hinote')) {
-    const {bytes,pages}=await convert(file,target,{editableText:true});
+    const {bytes,pages,report,note}=await convert(file,target,{editableText:true});
     assert.equal(pages,2);
+    assert.deepEqual(report.omittedAttachments.map(item=>item.sourceType),[6]);
+    if (target==='starnote') {
+      const result=await importStarNote(await unzip(bytes),'sample');
+      assert.equal(result.pages.length,2);
+      assert.ok(result.pages.every(page=>page.paper));
+      assert.deepEqual(result.pages.map(page=>page.annotations.length),[9,1]);
+      const seen=new Set();
+      let pencilCount=0;
+      for (const trace of report.objectEncoding.filter(item=>item.method==='native-layer')) {
+        const original=model.pages[trace.page-1].annotations[trace.object-1];
+        assert.equal(original.kind,'stroke');
+        assert.equal(trace.targetObjects.length,1);
+        const [{page,targetObjectId}]=trace.targetObjects;
+        assert.equal(page,trace.page);
+        assert.ok(!seen.has(targetObjectId));
+        seen.add(targetObjectId);
+        const label=`StarNote page ${page}, source object ${trace.object}`;
+        const ink=strokes(result.pages[page-1]).find(item=>item.sourceId===targetObjectId);
+        assert.ok(ink,label);
+        assert.equal(ink.color,original.color,label);
+        assert.equal(ink.opacity,Math.round(original.opacity*255)/255,label);
+        assert.ok(Math.abs(ink.width-original.width)<1e-4,label);
+        assert.equal(ink.points.length,original.points.length,label);
+        original.points.forEach(([x,y],index)=>{
+          const [actualX,actualY]=ink.points[index];
+          assert.ok(Math.hypot(actualX-x,actualY-y)<1e-4,`${label}, point ${index}`);
+          const originalWidth=original.width*(original.widthFactors?.[index]??1);
+          const actualWidth=ink.width*(ink.widthFactors?.[index]??1);
+          assert.ok(Math.abs(actualWidth-originalWidth)<1e-4,`${label}, width ${index}`);
+        });
+        if (original.brush==='pencil') {
+          assert.equal(ink.brush,'pencil',label);
+          pencilCount++;
+        }
+      }
+      assert.equal(seen.size,10);
+      assert.ok(pencilCount>0);
+      assert.equal(report.pdfLayerObjects,10);
+      assert.equal(report.pdfBackgrounds.find(item=>item.page===1)?.method,'rebuilt');
+      assert.match(note,/[12] 页使用重建的 PDF 底图/);
+      assert.equal(report.objectEncoding[0].method,'pdf-layer');
+      assert.match(report.objectEncoding[0].reason,/默认字体/);
+      assert.equal(report.appVerification,'not-tested');
+      continue;
+    }
     if (target==='pdf') {
       assert.equal((await readPdf(bytes)).getPageCount(),2);
       continue;
     }
+    if (target==='marginpkg') {
+      const archive=await unzip(bytes);
+      const result=await importMarginNote(archive,'sample');
+      assert.equal(result.pages.length,2);
+      assert.ok(result.pages.every(page=>page.paper));
+      assert.equal(report.modelObjects.total,20);
+      assert.equal(report.pdfLayerObjects,20);
+      assert.equal(report.nativeObjects.total,0);
+      assert.equal(report.nativeCards,1);
+      assert.match(note,/1 个文本对象另写入 MarginNote 卡片/);
+      const localized=english(pages+' 页 · '+note);
+      assert.match(localized,/0 native page objects, 20 objects merged into the PDF background/);
+      assert.match(localized,/1 text object also saved as a MarginNote card/);
+      assert.ok(!/\p{Script=Han}/u.test(localized),localized);
+      const initSql=(await import('sql.js/dist/sql-wasm-inline.js')).default;
+      const {Database}=await initSql();
+      const [,database]=[...archive].find(([path])=>path.endsWith('.marginnotes'));
+      const db=new Database(database);
+      try {
+        const [cards]=db.exec('SELECT ZSTARTPAGE,ZENDPAGE,ZNOTES_TEXT FROM ZBOOKNOTE WHERE ZTYPE=256');
+        assert.deepEqual(cards.values,[[1,1,'Test']]);
+      } finally {db.close();}
+      continue;
+    }
     const result=await readers[target](await unzip(bytes),'sample');
+    if (target==='goodnotes') {
+      assert.deepEqual(result.pages.map(p=>strokes(p).length),[9,1]);
+      assert.deepEqual(result.pages[1].size,model.pages[1].size);
+      assert.ok(result.pages.every(page=>page.paper));
+      assert.equal(report.pdfLayerObjects,10);
+      assert.equal(report.encodedObjects,10);
+      const sprays=report.objectEncoding.filter(row=>row.reason?.includes('喷枪'));
+      assert.equal(sprays.length,2);
+      assert.ok(sprays.every(row=>row.page===1 && row.method==='pdf-background' && !row.targetObjects.length));
+      assert.equal(report.objectEncoding.filter(row=>row.reason?.includes('遮挡顺序')).length,8);
+      for (const trace of report.objectEncoding.filter(row=>row.method==='native-layer')) {
+        const source=model.pages[trace.sourcePage-1].annotations[trace.modelObject-1];
+        const [target]=trace.targetObjects;
+        const reopened=result.pages[trace.page-1].annotations.find(item=>item.targetObjectId===target.targetObjectId);
+        assert.ok(reopened);
+        assert.equal(reopened.blend,!!source.blend);
+        assert.ok(Math.abs(reopened.opacity-source.opacity)<1e-6);
+        assert.equal(reopened.color,source.color);
+        assert.equal(reopened.points.length,source.points.length);
+        source.points.forEach(([x,y],i)=>{
+          const [u,v]=reopened.points[i];
+          assert.ok(Math.hypot(x-u,y-v)<.001);
+          const before=source.width*(source.widthFactors?.[i]??1);
+          const after=reopened.width*(reopened.widthFactors?.[i]??1);
+          assert.ok(Math.abs(before-after)<.001);
+        });
+      }
+      continue;
+    }
     assert.deepEqual(result.pages.map(p=>strokes(p).length),[17,1]);
     const objects=result.pages[0].annotations;
     assert.deepEqual(objects.filter(a=>a.kind==='text').map(a=>a.text),['Test']);
@@ -79,12 +284,33 @@ test('Huawei writer preserves variable width, native marker, layer order and att
   const {stroke,sheet,documentModel}=await import('../src/model.js');
   const {gunzipSync}=await import('node:zlib');
   const {createHash}=await import('node:crypto');
-  const line=stroke([[20,25],[44,77]],[1,3],'#734612',1);
-  const marker=stroke([[10,13],[12,38]],[9,9],'#ffee00',.45,true);
+  const line=stroke([[20,25],[24,77]],[1,3],'#734612',1);
+  const marker=stroke([[10,13],[12,38]],[9,9],'#ffee00',.45);
   const text={kind:'text',rect:[30,30,150,110],fontSize:14,text:'A&B',color:'#111111'};
   const model=documentModel('demo',[sheet([300,400],null,[line,text,marker])]);
   assert.equal((await exportHiNote(model)).nativeStrokes,1);
   const result=await exportHiNote(model,{editableHiNote:true});
+  const overlapping={...line,points:[[35,40],[42,60]]};
+  const spray={...marker,airbrush:true,points:[[40,50],[60,50]]};
+  const layered=await exportHiNote(documentModel('Overlaps',[sheet([300,400],null,[line,overlapping,text,spray,marker])]),{editableHiNote:true});
+  const reopened=await importHiNote(await unzip(layered.bytes),'Overlaps');
+  assert.equal(layered.flattenedObjects,3);
+  assert.equal(layered.nativeText,0);
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.color),[line.color,marker.color]);
+  const multiply={...marker,blend:true,points:[[18,48],[26,48]]};
+  const mixed=documentModel('Multiply',[sheet([300,400],null,[line,multiply,marker])]);
+  for (const editableHiNote of [false,true]) {
+    const result=await exportHiNote(mixed,{editableHiNote});
+    assert.equal(result.flattenedObjects,2);
+    assert.equal(result.nativeStrokes,1);
+    assert.equal(result.objectEncoding[1].reason,'PDF 底图保留笔迹混合模式');
+    const {pages}=await importHiNote(await unzip(result.bytes),'Multiply');
+    const [{paper,annotations}]=pages;
+    assert.equal(annotations[0].targetObjectId,result.objectEncoding[2].targetObjects[0].targetObjectId);
+    assert.equal(annotations.length,1);
+    const pdfText=Buffer.from(await paper.pdf.save({useObjectStreams:false})).toString('latin1');
+    assert.ok(pdfText.includes('/BM /Multiply'));
+  }
   const files=await unzip(result.bytes);
   const sha=b=>createHash('sha256').update(b).digest('hex');
   const md=JSON.parse(gunzipSync(files.get('custom_md.jhinote'))).customMdContents;
@@ -101,6 +327,66 @@ test('Huawei writer preserves variable width, native marker, layer order and att
       assert.ok(Math.abs(ink[i].width*ink[i].widthFactors[j]-original.width*original.widthFactors[j])<1e-4);
     });
   }
+});
+
+test('Huawei reports font substitution and keeps unsupported text alignment off the native layer',async()=>{
+  const {sheet,documentModel}=await import('../src/model.js');
+  const label={kind:'text',rect:[30,30,44,50],fontSize:12,text:'AB',fontKey:'Helvetica'};
+  const center={...label,rect:[20,80,120,100],align:'center'};
+  for (const editableHiNote of [false,true]) {
+    const model=documentModel('Text QA',[sheet([600,800],null,[center,label])]);
+    const out=await exportHiNote(model,{editableHiNote});
+    assert.equal(out.nativeText,1);
+    assert.equal(out.fontSubstitutions,1);
+    assert.equal(out.approximateObjects,1);
+    assert.equal(out.objectEncoding[0].method,'pdf-background');
+    assert.deepEqual(out.objectEncoding[1].fontSubstitution,{from:'Helvetica',to:'target-default'});
+    const {pages}=await importHiNote(await unzip(out.bytes),'Text QA');
+    const [reopened]=pages[0].annotations;
+    assert.equal(reopened.targetObjectId,out.objectEncoding[1].targetObjects[0].targetObjectId);
+    assert.equal(reopened.text,label.text);
+    assert.ok(reopened.rect.slice(0,2).every((value,i)=>Math.abs(value-label.rect[i])<1e-7));
+  }
+});
+
+test('Huawei fine ink retains sub-point widths after repeated exports',async()=>{
+  const {stroke,sheet,documentModel}=await import('../src/model.js');
+  const widths=[0,.02,.21,.8];
+  const thin={...stroke([[20,25],[23,28],[25,30],[30,35]],widths,'#172839',1),brush:'fine-pen'};
+  let model=documentModel('Width QA',[sheet([600,800],null,[thin])]);
+  for (let pass=0;pass<2;pass++) {
+    const output=await exportHiNote(model);
+    const [target]=output.objectEncoding[0].targetObjects;
+    model=await importHiNote(await unzip(output.bytes),'Width QA');
+    const [saved]=model.pages[0].annotations;
+    assert.equal(saved.targetObjectId,target.targetObjectId);
+    assert.equal(saved.brush,'fine-pen');
+    assert.equal(saved.points.length,thin.points.length);
+    assert.ok(saved.points.every(([x,y],i)=>Math.hypot(x-thin.points[i][0],y-thin.points[i][1])<1e-5));
+    assert.equal(saved.widthFactors.length,widths.length);
+    for (const [i,width] of widths.entries()) {
+      assert.ok(Math.abs(width-saved.width*saved.widthFactors[i])<1e-7);
+    }
+  }
+});
+
+test('Huawei reports a variable pencil mapped to the pressure pen',async()=>{
+  const {stroke,sheet,documentModel}=await import('../src/model.js');
+  const points=[[20,25],[30,35]];
+  const variable={...stroke(points,[.2,1.4],'#172839',1),brush:'pencil'};
+  const fixed={...stroke(points,[1.4,1.4],'#172839',1),brush:'pencil'};
+  const output=await exportHiNote(documentModel('Brush QA',[sheet([600,800],null,[variable,fixed])]));
+  const [change]=output.brushChanges;
+  assert.equal(output.brushChanges.length,1);
+  assert.deepEqual([change.object,change.from,change.to,change.penCode],[1,'pencil','pressure-pen',1]);
+  const {pages}=await importHiNote(await unzip(output.bytes),'Brush QA');
+  const [saved,unchanged]=pages[0].annotations;
+  assert.equal(saved.targetObjectId,change.targetObjectId);
+  assert.equal(saved.hinotePenCode,change.penCode);
+  assert.equal(unchanged.brush,'pencil');
+  assert.equal(unchanged.hinotePenCode,11);
+  assert.ok(Math.abs(saved.width*saved.widthFactors[0]-.2)<1e-6);
+  assert.ok(Math.abs(saved.width*saved.widthFactors[1]-1.4)<1e-6);
 });
 
 test('referenced Huawei M4A is opt-in and copied byte-for-byte to Notability',async()=>{

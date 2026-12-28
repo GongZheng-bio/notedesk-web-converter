@@ -88,20 +88,50 @@ function paths(geometry, subtype, shapeType) {
 const solids=new Set(['cube','cuboid','pentagonal_prism','hexagonal_prism','triangular_prism',
   'triangular_prism_inverted','triangular_prism_right','square_pyramid','triangular_pyramid',
   'pyramid_frustum','cone','cone_frustum','cylinder','cylinder_annular','sphere','regular_sphere','hemispheroid']);
-export function drawFeatures(collection, transform, emit, depth=0, solid=solids.has(collection.universalShapeType)) {
-  if (depth>10) throw Error('StarNote 图形嵌套过深');
-  for (const {geometry,properties} of collection.features) {
+
+// Native features can name the coordinate format and the shape separately.
+// Only known names may fall back to connecting the supplied coordinates.
+const closedShapes=new Set(['Circle','Oval','Polygon','Rectangle','Square','RoundRectangle','Stadium',
+  'Hexagon','Triangle','Star','Pentagon','Cylinder','Cone','Cube','Pyramid','Diamond','Parallelogram','Octagon']);
+const featureTypes=new Set([...closedShapes,'LineString','MultiLineString','Polyline','MultiPoint',
+  'Line','DirectionLine','BidirectionalLine','Trapezoid','IsoscelesTrapezoid','RightTrapezoid','Rhombus',
+  'Arc','WaveLine','Bracket','Curve','CurvyArrow','BidirectionalCurvyArrow']);
+
+export function drawFeatures(collection, transform, emit, parentPath=[], solid=solids.has(collection.universalShapeType)) {
+  if (parentPath.length>10) throw Error('StarNote 图形嵌套过深');
+  for (const [index,{geometry,properties}] of collection.features.entries()) {
+    const path=[...parentPath,index+1];
     if (geometry.features) {
-      drawFeatures(geometry,transform,emit,depth+1,solid || solids.has(geometry.universalShapeType));
+      drawFeatures(geometry,transform,emit,path,solid || solids.has(geometry.universalShapeType));
       continue;
     }
     const style=properties.strokeAttr;
-    if (!style?.enableColor) continue;
+    const fill=properties.fillAttr;
+    if (!style?.enableColor && !fill?.enableColor) continue;
     const subtype=properties.subType||geometry.type;
+    const unknownType=[geometry.type,subtype].findIndex(type=>!featureTypes.has(type));
+    if (unknownType!==-1) {
+      const type=unknownType===0?geometry.type:subtype;
+      throw Error('未识别的 StarNote 子图形 '+path.join('.')+' 类型 '+(type??'（缺失）'));
+    }
     if (collection.universalShapeType==='three_dimensional_coordinate' && subtype==='MultiPoint') continue;
     const explicitDash=properties.lineStyle?.dashLineIntervals?.length>0;
     const brace=subtype==='Bracket' && geometry.coordinates.length===3 && geometry.coordinates.every(q=>q.length===2);
     const lines=brace ? [bracePath(geometry.coordinates.map(transform),Math.abs(transform([1,0])[0]-transform([0,0])[0]))] : paths(geometry,subtype,collection.universalShapeType);
+    if (fill?.enableColor) {
+      const outline=lines[0];
+      const closed=outline?.length>=4 && Math.hypot(
+        outline[0][0]-outline.at(-1)[0],outline[0][1]-outline.at(-1)[1],
+      )<1e-6;
+      const polygon=geometry.type==='Polygon' && outline?.length>=3;
+      if (lines.length!==1 || (!closed && !polygon) || !Number.isInteger(fill.color)) {
+        throw Error('无法保留 StarNote 图形填充');
+      }
+      const solidBorder=style?.enableColor && !explicitDash && !['dashed','dotted'].includes(style.lineStyle);
+      emit(outline.map(transform),solidBorder?style:{width:0},{closed:true,fillColor:fill.color});
+      if (solidBorder) continue;
+    }
+    if (!style?.enableColor) continue;
     const pattern=properties.lineStyle;
     const pageDash=solid && explicitDash && pattern.editable===false && pattern.type===1 &&
       pattern.dashLineIntervals.length===2 && pattern.dashLineIntervals.every(n=>Math.abs(n-3*style.width)<.001);
@@ -114,7 +144,7 @@ export function drawFeatures(collection, transform, emit, depth=0, solid=solids.
     const strokes=explicitDash?lines.flatMap(p=>dashedPaths(pageDash?p.map(transform):p,dash)):lines;
     for (const line of strokes) {
       const points=brace||pageDash?line:line.map(transform);
-      emit(points,style,{closed:!explicitDash&&['Circle','Oval','Polygon','Rectangle','Square','RoundRectangle','Stadium','Hexagon','Triangle','Star','Pentagon','Cylinder','Cone','Cube','Pyramid','Diamond','Parallelogram','Octagon'].includes(subtype),line:explicitDash?'solid':style.lineStyle==='dashed'?'dashed':style.lineStyle==='dotted'?'dotted':'solid'});
+      emit(points,style,{closed:!explicitDash&&closedShapes.has(subtype),line:explicitDash?'solid':style.lineStyle==='dashed'?'dashed':style.lineStyle==='dotted'?'dotted':'solid'});
       if (/DirectionLine|directionalLine|Arrow/.test(subtype)) {
         const tip=([x,y],[u,v])=>{
           const angle=Math.atan2(v-y,u-x);

@@ -34,18 +34,28 @@ const phrases = new Map(Object.entries({
   '笔迹已绘制到 PDF 页面':'Handwriting rendered on PDF pages', '已生成 PDF 页面':'PDF created',
   'PDF 分层导入':'Imported PDF layers', '页面使用独立方格纸模板':'Separate grid paper template',
   '页面以 PDF 底图导入':'PDF pages imported as backgrounds',
+  '已保留完整 PDF 底图':'The complete PDF is embedded as the background.',
+  'StarNote 暂不提取 PDF 对象，已保留完整 PDF 底图':'The complete PDF is embedded as the background. PDF object extraction is unavailable for StarNote.',
   '已提取部分 PDF 对象，其他内容保留在底图。字体、位置和遮挡顺序可能变化':'Some PDF objects were extracted. Other content remains in the background. Fonts, positions and layer order may change.',
   '原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框':'Text boxes may have a white background or clipped text. Turn off native text boxes to preserve the layout.',
   '在 Notability 中长按“新建”，选择“批量导入”并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件':'In Notability, press and hold New, choose Bulk Import and select a folder containing only the converted files. Layer order may change. Keep the originals.',
   '页面书签未随笔记导出':'Page bookmarks were omitted.', '尚未识别此纸张样式，线格可能缺失':'Unrecognized paper style. Grid lines may be missing.',
   '原生对象与底图内容重叠时，遮挡顺序可能改变':'Layer order may change where objects overlap the background.',
   '原字体需在目标设备可用，否则自由笔记可能替换字体':'FreeNotes may substitute fonts missing on the destination device.',
+  'MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF':'MarginNote export creates an experimental single-document package. You may need to relink the source PDF on first open.',
+  '未识别对象未全面统计。视觉效果及选择、擦除和编辑能力未完成实际软件验证':'Unrecognized objects were not fully counted. Appearance, selection, erasing and editing have not been verified in the target app.',
   '原字体需在目标设备可用，否则 Goodnotes 可能替换字体':'Goodnotes may substitute fonts missing on the destination device.'
 }));
 const counts = new Map(Object.entries({
+  '个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中':'text objects also saved as MarginNote cards. Page text remains in the PDF background.',
+  '项附件未随笔记导出':'attachments omitted',
+  '页复用原始 PDF 字节':'pages reference the original PDF bytes',
+  '页使用重建的 PDF 底图':'pages use rebuilt PDF backgrounds',
   '条写入原生笔迹层':'native strokes', '条合入 PDF 底图':'strokes merged into PDF background',
   '个文本框写入原生文字层':'native text boxes', '个文本框已绘制到页面，字体与排版可能有差异':'text boxes rendered on the page (fonts and layout may vary)',
   '张图片写入原生对象层':'editable images', '张图片合入页面':'flattened images', '个图形合入页面':'flattened shapes',
+  '条页面跳转链接未随笔记导出':'page navigation links omitted',
+  '个笔迹对象存在笔刷映射差异，详见报告':'strokes have brush mapping differences. See the report.',
   '段录音未随笔记导出':'recordings omitted', '页未提取对象，保留原页':'pages kept as backgrounds',
   '个图片资源缺失':'missing images', '条遮字胶带转为普通笔迹，无法点击揭开':'tapes converted to static strokes',
   '条自由笔记胶带无法点击揭开，未提供印花的胶带按纯色显示':'static tapes (solid color if no pattern provided)',
@@ -64,6 +74,18 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  if (value === '1 个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中')
+    return '1 text object also saved as a MarginNote card. Page text remains in the PDF background.';
+  const model = value.match(/^转换模型对象 (\d+) 个（笔迹 (\d+)、文本 (\d+)、图片 (\d+)、图形 (\d+)）$/);
+  if (model) return model[1] + ' model objects (' + model[2] + ' strokes, ' + model[3] + ' text, ' + model[4] + ' images, ' + model[5] + ' shapes)';
+  const objects = value.match(/^原生对象 (?:(\d+) 个|写入 (\d+) 条记录（含拆分）)(?:，合入 PDF 底图 (\d+) 个)?$/);
+  if (objects) {
+    const [, native, records, flattened] = objects;
+    const summary = native === undefined ? records + ' native object records (including split objects)' : native + ' native page objects';
+    return flattened === undefined ? summary : summary + ', ' + flattened + ' objects merged into the PDF background';
+  }
+  const unknown = value.match(/^未识别对象 (\d+) 个。视觉效果及选择、擦除和编辑能力未完成实际软件验证$/);
+  if (unknown) return unknown[1] + ' unrecognized objects. Appearance, selection, erasing and editing have not been verified in the target app.';
   const n = value.match(/^(\d+) (.+)$/);
   if (n && counts.has(n[2])) return n[1] + ' ' + counts.get(n[2]);
   return phrases.get(value) ?? value;

@@ -4,6 +4,7 @@ import {keyedValues} from './objects.js';
 import {Wire} from './wire.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {readPdf, pageSize} from './pdf.js';
+import {marginPdfFingerprint,marginCardFingerprint} from './marginnote-export.js';
 export {exportMarginNote} from './marginnote-export.js';
 
 const view = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -66,7 +67,6 @@ function picture(raw) {
   const png=view(bytes);
   if(png.getUint32(0)!==0x89504e47||png.getUint32(4)!==0x0d0a1a0a||png.getUint32(12)!==0x49484452) throw Error();
   const width=png.getUint32(16),height=png.getUint32(20);
-  if(width===1&&height===1) return null;
   if(!width||!height||width*height>16000000) throw Error();
   const scale=Math.min(1,300/width,500/height);
   return {bytes,w:width*scale,h:height*scale};
@@ -74,15 +74,51 @@ function picture(raw) {
 
 async function appendNotes(db,pages,warnings,documents) {
   const query=sql=>db.exec(sql)[0]?.values??[];
-  const books=new Map();
-  for(const [short,long,title] of query('SELECT ZMD5,ZMD5LONG,ZTITLE FROM ZBOOKCONFIG')) {
+  const books=new Map(), flattenedCards=new Map();
+  const bookColumns=new Set(query('PRAGMA table_info(ZBOOKCONFIG)').map(row=>row[1]));
+  const optionsColumn=bookColumns.has('ZOPTIONS')?'ZOPTIONS':'NULL';
+  const missing=[];
+  for(const [short,long,title,options] of query(`SELECT ZMD5,ZMD5LONG,ZTITLE,${optionsColumn} FROM ZBOOKCONFIG`)) {
+    let config;
+    try { config=JSON.parse(options); } catch {}
     const matches=documents.filter(d=>d.name===title);
     if(!matches.length) matches.push(...documents.filter(d=>d.name===title?.replace(/ \d+$/,'')));
-    if(matches.length===1) for(const key of [short,long]) if(key) books.set(key,matches[0]);
+    if(matches.length===1) {
+      const [doc]=matches, marker=config?.noteDeskFlattenedCards;
+      const cards=marker?.version===1 && marker.pdf===short && marker.cards &&
+        marker.pdf===marginPdfFingerprint(doc.bytes) ? marker.cards : null;
+      for(const key of [short,long]) if(key) {
+        books.set(key,doc);
+        if(cards) flattenedCards.set(key,cards);
+      }
+    }
+    if(matches.length!==1 && title) {
+      const maxPageNo=config?.maxPageNo;
+      if(Number.isInteger(maxPageNo) && maxPageNo>0) {
+        const reason=matches.length?'存在多个同名 PDF，无法确定源文档':'备份中缺少对应的 PDF 文档';
+        missing.push({page:null,type:'MarginNote PDF 底图',document:title,reason});
+      }
+    }
+  }
+  if(missing.length) {
+    const first=missing[0];
+    const error=objectFailure(first.page,first.type,first.document+' · '+first.reason);
+    error.objectIssues=missing;
+    throw error;
   }
   const blanks=findBlanks(query,books),groups=new Map(),nodes=new Map(),seen=new Map();
   const columns=new Set(query('PRAGMA table_info(ZBOOKNOTE)').map(row=>row[1]));
-  const extra=['ZMINDPOS','ZHIGHLIGHT_PIC'].map(k=>columns.has(k)?k:'NULL').join(',');
+  const extra=['ZMINDPOS','ZHIGHLIGHT_PIC','ZENDPOS','ZMEDIA_LIST','ZHIGHLIGHTS','ZNOTES'].map(k=>columns.has(k)?k:'NULL').join(',');
+  const relatedCards=new Set();
+  if(flattenedCards.size) {
+    for (const [parent,links] of query('SELECT ZGROUPNOTEID,ZMINDLINKS FROM ZBOOKNOTE')) {
+      if(parent) relatedCards.add(parent);
+      for(const link of links?.split('|')??[]) if(link) relatedCards.add(link);
+    }
+    if(query('PRAGMA table_info(ZTOPIC)').some(row=>row[1]==='ZMINDLINKS') &&
+        query('SELECT 1 FROM ZTOPIC WHERE length(ZMINDLINKS)>0 LIMIT 1').length) flattenedCards.clear();
+  }
+  let skippedCards=0;
   const pictures=new Map(),standalone=Symbol();
   const sourcePage=(book,no)=>books.get(book)?.pages[no-1] ? books.get(book).start+no : (no || null);
   function collect(node,key) {
@@ -90,7 +126,13 @@ async function appendNotes(db,pages,warnings,documents) {
     if(!pictures.has(key)) pictures.set(key,new Set());
     pictures.get(key).add(node);
   }
-  for(const [type,topic,id,book,no,end,title,quote,note,links,parent,pos,mindPos,pic] of query('SELECT ZTYPE,ZTOPICID,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZNOTETITLE,ZHIGHLIGHT_TEXT,ZNOTES_TEXT,ZMINDLINKS,ZGROUPNOTEID,ZSTARTPOS,'+extra+' FROM ZBOOKNOTE WHERE ZTYPE IN (7,256) ORDER BY ZTYPE DESC,CASE WHEN length(ZGROUPNOTEID)>0 THEN 1 ELSE 0 END,Z_PK')) {
+  for(const [type,topic,id,book,no,end,title,quote,note,links,parent,pos,mindPos,pic,endPos,media,highlights,notes] of query('SELECT ZTYPE,ZTOPICID,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZNOTETITLE,ZHIGHLIGHT_TEXT,ZNOTES_TEXT,ZMINDLINKS,ZGROUPNOTEID,ZSTARTPOS,'+extra+' FROM ZBOOKNOTE WHERE ZTYPE IN (7,256) ORDER BY ZTYPE DESC,CASE WHEN length(ZGROUPNOTEID)>0 THEN 1 ELSE 0 END,Z_PK')) {
+    const card=flattenedCards.get(book)?.[id];
+    if(type===256 && typeof card==='string' && !quote && !links && !parent && !pic && !media && !highlights && !notes &&
+        !relatedCards.has(id) && card===marginCardFingerprint([topic,no,end,title,note,pos,endPos,mindPos])) {
+      skippedCards++;
+      continue;
+    }
     const parts=[...new Set([title,quote,note].map(s=>s?.trim()).filter(Boolean))];
     const paint=pic&&excerptKey(pic);
     if(pic&&!paint) throw objectFailure(sourcePage(book,no),'MarginNote 图片摘录','无法读取图片索引');
@@ -118,7 +160,6 @@ async function appendNotes(db,pages,warnings,documents) {
       for(const [key,owners] of pictures) {
         try {
           const image=picture(lookup.getAsObject([key]).ZDATA);
-          if(!image) throw Error();
           for(const node of owners) {node.pictures.push(image);extracted++;}
         } catch {throw objectFailure([...owners][0]?.pageNumber??null,'MarginNote 图片摘录','缺少可读取的图片资源');}
       }
@@ -166,7 +207,7 @@ async function appendNotes(db,pages,warnings,documents) {
     for(const n of group) if(n.source) {
       const p=n.source;
       const y=Number.isFinite(n.sourceY)?p.originalHeight-n.sourceY:30;
-      const anchor=y+(pending.get(p)?[...pending.get(p).values()].reduce((a,g)=>a+(g.at<=y?g.height:0),0):0);
+      const anchor=y+(p.marginNoteGaps??[]).reduce((offset,gap)=>offset+(gap.at<=y?gap.height:0),0);
       const tags=p.links??=[];
       let top=Math.min(p.size[1]-22,Math.max(4,anchor));
       while(tags.some(t=>Math.abs(t.rect[1]-top)<20)) top+=20;
@@ -182,21 +223,34 @@ async function appendNotes(db,pages,warnings,documents) {
   }
   for(const lines of fallback) pages.push(drawingPage(lines));
   if(fallback.length) warnings.push(fallback.length+' 组手写无法定位，保留为附页');
+  return skippedCards;
 }
 
 export async function importMarginNote(files,name,{editable=false,linkedPdf=false}={}) {
-  const pdfs=[...files].filter(([path,b])=>path.toLowerCase().endsWith('.pdf')&&b?.length).sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}));
-  if(!pdfs.length) throw Error('MarginNote 备份中没有可读取的 PDF 文档');
+  const pdfs=[...files].filter(([path])=>path.toLowerCase().endsWith('.pdf')).sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}));
+  const type='MarginNote PDF 底图';
+  if(!pdfs.length) throw objectFailure(null,type,'备份中缺少 PDF 文档');
   const pages=[], warnings=[], documents=[];
   for(const [path,bytes] of pdfs) {
-    const pdf=await readPdf(bytes);
-    const local=pdf.getPages().map((p,index)=>sheet(pageSize(p),{pdf,index}));
+    const filename=path.split('/').pop();
+    let pdf;
+    try {
+      if (!bytes?.length) throw Error('PDF 文件为空');
+      pdf=await readPdf(bytes);
+    } catch (error) {
+      throw objectFailure(pages.length+1,type,filename+' · '+error.message);
+    }
+    const local=pdf.getPages().map((p,index)=>{
+      try { return sheet(pageSize(p),{pdf,index,...(!editable && {originalBytes:bytes})}); }
+      catch (error) { throw objectFailure(pages.length+index+1,type,filename+' · '+error.message); }
+    });
     if(editable) await liftPdfObjects({pages:local},pdf,{trimFonts:true});
     for(const p of local) p.originalHeight=p.size[1];
-    documents.push({name:path.split('/').pop().slice(0,-4),pages:local,start:pages.length,number:documents.length+1});
+    documents.push({name:path.split('/').pop().slice(0,-4),bytes,pages:local,start:pages.length,number:documents.length+1});
     pages.push(...local);
   }
   const sourcePages=pages.length;
+  let cardsAlreadyInPdf=0;
   if(editable||linkedPdf) {
     if(editable) warnings.push('未能提取的正文保留在底图，字体和排版可能变化');
     const SQL=globalThis.process?.versions?.node
@@ -204,8 +258,11 @@ export async function importMarginNote(files,name,{editable=false,linkedPdf=fals
       : await (await import('./vendor/sql-wasm-inline.js')).default();
     for(const [path,bytes] of files) if(path.toLowerCase().endsWith('.marginnotes')) {
       const db=new SQL.Database(bytes);
-      try {db.run('PRAGMA query_only=ON');await appendNotes(db,pages,warnings,documents);} finally {db.close();}
+      try {db.run('PRAGMA query_only=ON');cardsAlreadyInPdf+=await appendNotes(db,pages,warnings,documents);} finally {db.close();}
     }
   } else warnings.push('仅导入源 PDF，未提取数据库批注');
-  return {...documentModel(name,pages),sourceFormat:'marginpkg',sourcePages,warnings};
+  if(cardsAlreadyInPdf) warnings.push(cardsAlreadyInPdf+' 张未修改的卡片已保留在原 PDF 页，未重复生成附页');
+  const originalPdf=!editable && documents.length===1 &&
+    pages.every(page=>page.paper?.originalBytes===documents[0].bytes) ? documents[0].bytes : null;
+  return {...documentModel(name,pages,originalPdf),sourceFormat:'marginpkg',sourcePages,cardsAlreadyInPdf,warnings};
 }

@@ -3,10 +3,81 @@ import assert from 'node:assert/strict';
 import initSqlJs from 'sql.js/dist/sql-wasm-inline.js';
 import {PDFDocument} from '../src/vendor/pdf-lib.mjs';
 import {UID,writePlist} from '../src/plist.js';
-import {mindPage} from '../src/margin-layout.js';
-import {importMarginNote} from '../src/marginnote.js';
+import {insertBlanks,mindPage} from '../src/margin-layout.js';
+import {documentModel,sheet} from '../src/model.js';
+import {importMarginNote,exportMarginNote} from '../src/marginnote.js';
+import {unzip,zipStore} from '../src/archive.js';
+import {convert} from '../src/converter.js';
+
+test('MarginNote reopens exported PDF pages without duplicating unchanged cards',async()=>{
+  const text=value=>({kind:'text',text:value,rect:[10,20,110,45],fontSize:14,
+    color:'#253658',opacity:1});
+  const model=documentModel('Card round trip',[sheet([200,300],null,[text('First card')]),
+    sheet([300,200],null,[text('Second card')]),sheet([210,297],null,[text('Excluded card')])]);
+  model.pageOrder=[2,1];
+  const out=await exportMarginNote(model);
+  assert.equal(out.nativeCards,2);
+  assert.equal(out.flattenedObjects,2);
+  const files=await unzip(out.bytes);
+  const restored=await importMarginNote(files,model.name,{linkedPdf:true});
+  assert.deepEqual(restored.pages.map(page=>page.size),[[300,200],[200,300]]);
+  assert.equal(restored.cardsAlreadyInPdf,2);
+  const pdfPath=[...files.keys()].find(path=>path.endsWith('.pdf'));
+  const converted=await convert(new File([zipStore([...files])],'roundtrip.marginpkg'),'pdf');
+  assert.deepEqual(converted.bytes,files.get(pdfPath));
+  assert.equal(converted.report.marginNoteLayout.cardsAlreadyInPdf,2);
+  assert.equal(converted.report.marginNoteLayout.appendedPages,0);
+
+  const SQL=await initSqlJs();
+  const dbPath=[...files.keys()].find(path=>path.endsWith('.marginnotes'));
+  const db=new SQL.Database(files.get(dbPath));
+  db.run("UPDATE ZBOOKNOTE SET ZNOTES_TEXT='Edited card' WHERE ZSTARTPAGE=1");
+  files.set(dbPath,db.export());
+  db.close();
+  const edited=await importMarginNote(files,model.name,{linkedPdf:true});
+  assert.equal(edited.pages.length,3);
+  assert.equal(edited.cardsAlreadyInPdf,1);
+  assert.ok(edited.pages[2].annotations.some(item=>item.text==='Edited card'));
+
+  const replacement=await PDFDocument.create();
+  replacement.addPage([300,200]);
+  replacement.addPage([200,300]);
+  files.set(pdfPath,await replacement.save());
+  const changedPdf=await importMarginNote(files,model.name,{linkedPdf:true});
+  assert.equal(changedPdf.cardsAlreadyInPdf,0);
+  assert.ok(changedPdf.pages[2].annotations.some(item=>item.text==='First card'));
+});
 
 const node=(id,mindPos,links=[])=>({id,mindPos,links,title:id,ref:'',body:'',drawings:[]});
+test('MarginNote records only applied page gaps in source coordinates',async()=>{
+  const pdf=await PDFDocument.create();
+  pdf.addPage([200,300]);
+  const page=sheet([200,300],{pdf,index:0});
+  assert.equal(await insertBlanks(page,[{at:400,height:20}]),false);
+  assert.equal(page.marginNoteGaps,undefined);
+  assert.equal(await insertBlanks(page,[
+    {at:180,height:30,lines:[]},{at:60,height:20,lines:[]},
+  ]),true);
+  assert.deepEqual(page.marginNoteGaps,[{at:60,height:20},{at:180,height:30}]);
+  assert.deepEqual(page.size,[200,350]);
+});
+
+test('MarginNote keeps cropped and annotated source pages intact',async()=>{
+  const pdf=await PDFDocument.create();
+  const cropped=pdf.addPage([200,300]);
+  cropped.setCropBox(10,20,180,250);
+  const annotated=pdf.addPage([200,300]);
+  annotated.node.addAnnot(pdf.context.register(pdf.context.obj({
+    Type:'Annot',Subtype:'Text',Rect:[20,20,40,40],
+  })));
+  for(const index of [0,1]) {
+    const page=sheet([200,300],{pdf,index});
+    assert.equal(await insertBlanks(page,[{at:60,height:20,lines:[]}]),false);
+    assert.deepEqual(page.paper,{pdf,index});
+    assert.deepEqual(page.size,[200,300]);
+  }
+});
+
 test('anchored siblings respect vertical order while style-only siblings keep their slot',async()=>{
   const root=node('root',null,['a','b','c','a','root']);
   const a=node('a','20,300;;;900,0'),b=node('b',';;;900,0'),c=node('c','20,100;;;900,0');

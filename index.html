@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="在浏览器中免费批量转换 MarginNote、华为笔记、Goodnotes、Notability、自由笔记和 PDF 文件，所有处理都在浏览器本地完成。">
+  <meta name="description" content="在浏览器中免费批量转换 MarginNote、华为笔记、Goodnotes、Notability、自由笔记、StarNote 和 PDF 文件，所有处理都在浏览器本地完成。">
   <title data-en="NoteDesk | MarginNote, Huawei Notes, Goodnotes, Notability, FreeNotes &amp; PDF Converter">笔记格式转换器</title>
   <link rel="stylesheet" href="./src/styles.css?v=8">
 </head>
@@ -53,10 +53,11 @@
         <span class="add-icon" aria-hidden="true">+</span>
         <strong data-en="Choose files">选择笔记文件</strong>
         <span class="drop-hint" data-en="Select multiple files">支持多选<span class="drag-hint" data-en=" or drag them here">，也可拖到这里</span></span>
-        <small data-en="StarNote export is experimental and currently limited to plain pages and basic ink. .note formats are identified by content.">StarNote 实验导出目前仅支持白纸页面和基础笔迹。自动按内容区分两种 .note 文件。</small>
+        <small data-en="StarNote and Notability .note files are identified by content.">自动按内容区分 StarNote 和 Notability 的 .note 文件。</small>
       </label>
       <section id="queue" hidden aria-label="转换队列" data-en-label="Conversion queue">
         <ul id="items" class="items"></ul>
+        <p id="starnote-export-hint" class="status" hidden data-en="StarNote export writes a -StarNote.note file. It embeds PDF backgrounds and supports basic ink, selected polygons, simple text, and unrotated, uncropped PNG/JPEG images. Opening and editing in StarNote are unverified.">StarNote 导出生成「原文件名-StarNote.note」，可嵌入 PDF 底图，支持基础笔迹、部分多边形、简单文本和未旋转、未裁切的 PNG/JPEG 图片。StarNote 应用内打开和编辑尚未验证。</p>
         <label id="hinote-option" class="photo-option" hidden>
           <input type="checkbox" id="editable-hinote">
           <span data-en="Prefer editable Huawei ink (experimental)">优先保留华为可编辑笔迹（实验）<small data-en="Ink may cover images and text. Leave off to preserve stacking. Device compatibility is unverified.">开启后笔迹可能遮挡图片和文字。关闭时优先保留遮挡顺序，部分笔迹会合入底图。华为设备兼容性待验证。</small></span>
@@ -101,7 +102,7 @@
         <div class="actions">
           <button class="primary" id="convert" type="button" data-en="Start conversion">开始转换</button>
           <button class="text-button" id="cancel" type="button" hidden data-en="Cancel">取消</button>
-          <button class="text-button" id="download-all" type="button" hidden data-en="Download all">下载全部</button>
+          <button class="text-button" id="download-all" type="button" hidden data-en="Download all with reports">下载全部及报告</button>
         </div>
       </section>
       <p id="status" class="status" role="status" aria-live="polite"></p>
@@ -119,6 +120,6 @@
       <ul id="details" class="details"></ul>
     </dialog>
   </main>
-  <script type="module" src="./src/main.js?v=8"></script>
+  <script type="module" src="./src/main.js?v=11"></script>
 </body>
 </html>

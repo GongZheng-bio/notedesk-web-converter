@@ -33,13 +33,23 @@ export function recordInkChange(changes, page, object, original, encoded, minimu
 export const hexColor = n => '#' + ((n >>> 0) & 0xffffff).toString(16).padStart(6, '0');
 
 
-// A native layer renders above its PDF background. Lift only a contiguous
-// suffix so text or images never switch stacking order with lower strokes.
-export function partitionNative(pages, canLift = ink => ink.kind === 'stroke' && ink.line === 'solid') {
+// The native layer renders above its PDF background. Earlier items can cross
+// the boundary only when the exporter can rule out a visual conflict.
+export function partitionNative(pages, canLift = ink => ink.kind === 'stroke' && ink.line === 'solid', canCrossPdf) {
   const native = [];
   const background = pages.map(page => {
     let first = page.annotations.length;
     while (first > 0 && canLift(page.annotations[first-1], page)) first--;
+    if (canCrossPdf && first > 0) {
+      const lifted=[], flattened=[];
+      for (let i=first-1;i>=0;i--) {
+        const item=page.annotations[i];
+        if (canLift(item,page) && canCrossPdf(item,flattened)) lifted.push(item);
+        else flattened.push(item);
+      }
+      native.push(lifted.reverse().concat(page.annotations.slice(first)));
+      return {...page,annotations:flattened.reverse()};
+    }
     native.push(page.annotations.slice(first));
     return {...page, annotations:page.annotations.slice(0,first)};
   });
@@ -64,6 +74,39 @@ export function displayPaths(ink) {
   // against the original and the corresponding stroke in the destination app.
   const width = ink.displayWidth ?? (ink.sourceHighlighter === 'freenotes' ? ink.width*1.5 : ink.width);
   return [width===ink.width ? ink : {...ink,width,sourceHighlighter:undefined}];
+}
+
+export function paintBounds(item) {
+  let left=Infinity, top=Infinity, right=-Infinity, bottom=-Infinity;
+  const include=([x,y])=>{
+    left=Math.min(left,x); top=Math.min(top,y);
+    right=Math.max(right,x); bottom=Math.max(bottom,y);
+  };
+  if (item.kind==='text' || item.kind==='image') {
+    const box=item.glyphBounds??item.rect;
+    if (!box) return null;
+    const [x,y,u,v]=box;
+    const angle=(item.rotation??0)*Math.PI/180;
+    const cx=(x+u)/2, cy=(y+v)/2;
+    for(const [px,py] of [[x,y],[x,v],[u,y],[u,v]]) {
+      include([cx+(px-cx)*Math.cos(angle)-(py-cy)*Math.sin(angle),
+        cy+(px-cx)*Math.sin(angle)+(py-cy)*Math.cos(angle)]);
+    }
+  } else {
+    for(const point of item.points??[]) include(point);
+    for(const command of item.path??[]) for(const point of command.points) include(point);
+    if(item.tapeRect) {
+      const [x,y,u,v]=item.tapeRect;
+      include([x,y]); include([u,v]);
+    }
+  }
+  const pad=item.width??0;
+  const bounds=[left-pad,top-pad,right+pad,bottom+pad];
+  return bounds.every(Number.isFinite)?bounds:null;
+}
+
+export function mayOverlap(a,b) {
+  return !a || !b || (a[0]<=b[2] && a[2]>=b[0] && a[1]<=b[3] && a[3]>=b[1]);
 }
 
 export function dashStyle(item) {

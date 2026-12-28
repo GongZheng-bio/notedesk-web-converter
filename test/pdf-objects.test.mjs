@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PDFDocument,PDFName,degrees,rgb,decodePDFRawStream} from '../src/vendor/pdf-lib.mjs';
 import {convert} from '../src/converter.js';
-import {readPdf} from '../src/pdf.js';
+import {makePdf,readPdf} from '../src/pdf.js';
 import {documentModel,sheet} from '../src/model.js';
 import {liftPdfObjects} from '../src/pdf-objects.js';
 import {pageSize} from '../src/pdf.js';
@@ -10,6 +10,72 @@ import {unzip} from '../src/archive.js';
 import {importGoodNotes} from '../src/goodnotes.js';
 import {importNotability} from '../src/notability.js';
 import {importFreeNotes} from '../src/freenotes.js';
+
+test('PDF-backed images fail with object location when embedding would omit pages or annotations',async()=>{
+  for (const annotated of [true,false]) {
+    const asset=await PDFDocument.create();
+    const art=asset.addPage([100,100]);
+    art.drawRectangle({x:10,y:10,width:80,height:80,color:rgb(1,0,0)});
+    if (annotated) {
+      art.node.addAnnot(asset.context.register(asset.context.obj({
+        Type:'Annot',Subtype:'Square',Rect:[20,20,40,40],C:[0,0,1],F:4,
+      })));
+    } else asset.addPage([100,100]);
+    const image={kind:'image',sourceId:'vector-01',bytes:await asset.save(),rect:[10,10,90,90]};
+    const model=documentModel('Vector asset',[sheet([120,120]),sheet([120,120],null,[image])]);
+    await assert.rejects(makePdf(model),{objectIssue:{page:2,type:'image',object:1,sourceObjectId:'vector-01',
+      reason:annotated?'无法保留图片：矢量图片的 PDF 包含独立批注，嵌入时无法保留批注外观':'无法保留图片：矢量图片包含多页 PDF，无法确认应显示的页面'}});
+  }
+});
+
+test('PDF-backed images retain the selected annotation appearance outside page content clipping',async()=>{
+  const asset=await PDFDocument.create();
+  const art=asset.addPage([160,110]);
+  art.drawRectangle({x:0,y:0,width:160,height:110,color:rgb(1,.8,.2)});
+  art.node.addContentStream(asset.context.register(asset.context.flateStream(
+    '0 0 10 10 re W n 1 0 0 1 30 0 cm')));
+  const appearance=asset.context.register(asset.context.flateStream('0 0 1 rg 2 3 10 20 re f',{
+    Type:'XObject',Subtype:'Form',BBox:[2,3,22,23],Matrix:[0,1,-1,0,30,5],Resources:{},
+  }));
+  art.node.addAnnot(asset.context.register(asset.context.obj({
+    Type:'Annot',Subtype:'Stamp',F:4,Rect:[40,25,80,65],AP:{N:{Active:appearance}},AS:'Active',
+  })));
+  const image={kind:'image',bytes:await asset.save(),rect:[0,0,160,110]};
+  const pdf=await readPdf(await makePdf(documentModel('Annotation',[sheet([160,110],null,[image])])));
+  const [[,ref]]=pdf.getPage(0).node.Resources().lookup(PDFName.of('XObject')).entries();
+  const form=pdf.context.lookup(ref);
+  const [[appearanceName,appearanceRef]]=form.dict.lookup(PDFName.of('Resources'))
+    .lookup(PDFName.of('XObject')).entries();
+  const decode=stream=>new TextDecoder().decode(decodePDFRawStream(stream).decode());
+  assert.match(decode(form),/0 0 10 10 re W n 1 0 0 1 30 0 cm\s+Q\s+q\s+2 0 0 2 26 11 cm/);
+  assert.ok(decode(form).includes(appearanceName+' Do'));
+  assert.equal(decode(pdf.context.lookup(appearanceRef)),'0 0 1 rg 2 3 10 20 re f');
+});
+
+test('PDF-backed images retain the crop, rotation and group opacity',async()=>{
+  const asset=await PDFDocument.create();
+  const art=asset.addPage([100,100]);
+  art.drawRectangle({x:0,y:0,width:75,height:100,color:rgb(1,0,0)});
+  art.drawRectangle({x:25,y:0,width:75,height:100,color:rgb(0,0,1)});
+  art.setCropBox(10,20,60,40);
+  art.setRotation(degrees(90));
+  const image={kind:'image',bytes:await asset.save(),rect:[10,10,90,70],opacity:.5};
+  const pdf=await readPdf(await makePdf(documentModel('Vector alpha',[sheet([120,120],null,[image])])));
+  const resources=pdf.getPage(0).node.Resources();
+  const [[stateName,state]]=resources.lookup(PDFName.of('ExtGState')).entries();
+  assert.equal(Number(state.get(PDFName.of('ca')).toString()),.5);
+  const [[formName,ref]]=resources.lookup(PDFName.of('XObject')).entries();
+  const form=pdf.context.lookup(ref).dict;
+  assert.equal(String(form.lookup(PDFName.of('BBox'))),'[ 10 20 70 60 ]');
+  assert.equal(String(form.lookup(PDFName.of('Matrix'))),'[ 0 -1 1 0 -20 70 ]');
+  const group=form.lookup(PDFName.of('Group'));
+  assert.equal(String(group.get(PDFName.of('S'))),'/Transparency');
+  assert.equal(String(group.get(PDFName.of('I'))),'true');
+  const commands=streamText({pdf,index:0});
+  assert.ok(commands.includes(stateName+' gs'));
+  assert.ok(commands.includes(formName+' Do'));
+  assert.ok(commands.includes('2 0 0 1 0 0 cm'));
+});
 
 async function sample() {
   const pdf=await PDFDocument.create();

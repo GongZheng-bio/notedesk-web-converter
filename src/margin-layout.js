@@ -17,6 +17,9 @@ function blankRecords(raw) {
 export async function insertBlanks(page,gaps) {
   const [w,h]=page.size,source=page.paper.pdf.getPage(page.paper.index);
   const box=source.getMediaBox();
+  const crop=source.getCropBox();
+  // Embedded page forms do not include annotations or preserve a separate crop box.
+  if(source.node.Annots()?.size() || Object.keys(box).some(key=>box[key]!==crop[key])) return false;
   if(source.getRotation().angle||box.x||box.y||gaps.length>100) return false;
   gaps.sort((a,b)=>a.at-b.at);
   const height=gaps.reduce((sum,g)=>sum+g.height,h);
@@ -51,7 +54,10 @@ export async function insertBlanks(page,gaps) {
     }
     offset+=g.height;
   }
-  page.paper={pdf,index:0};page.size=[w,height];return true;
+  page.paper={pdf,index:0};
+  page.size=[w,height];
+  page.marginNoteGaps=gaps.map(({at,height})=>({at,height}));
+  return true;
 }
 
 export function findBlanks(query,books) {

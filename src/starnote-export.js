@@ -1,7 +1,8 @@
-import {concat,jsonBytes,zipCompact,zipStore} from './archive.js';
+import {concat,crc32,jsonBytes,zipCompact,zipStore} from './archive.js';
 import {field,uuid} from './wire.js';
-import {objectFailure,recordInkChange} from './model.js';
-import {PDFArray, PDFName, decodePDFRawStream} from './vendor/pdf-lib.mjs';
+import {dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange} from './model.js';
+import {imageSize} from './image-size.js';
+import {makePdf,pageSize} from './pdf.js';
 
 const units=254/72;
 const json=(key,value)=>field(key,jsonBytes(value));
@@ -9,26 +10,271 @@ const message=(key,...fields)=>field(key,concat(fields));
 const identifier=()=>uuid().toLowerCase();
 const identity=[1,0,0,0,1,0,0,0,1];
 const encoder=new TextEncoder();
+// The desktop importer copies a PNG cover before registering the document.
+// This placeholder adds no content to the actual pages.
+const coverPng=Uint8Array.of(
+  137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,
+  8,6,0,0,0,31,21,196,137,0,0,0,13,73,68,65,84,120,156,99,248,255,255,
+  255,127,0,9,251,3,253,42,134,227,138,0,0,0,0,73,69,78,68,174,66,96,130,
+);
+const penTypes=new Map([['standard-ink',2],['fine-pen',2],['pencil',46]]);
+
+const argb=(color,opacity)=>Math.round(255*opacity)*0x1000000+parseInt(color.slice(1),16);
+const nativeArgb=color=>BigInt.asUintN(64,BigInt(color));
+const solidLine={lineStyle:{type:0,phase:0,dashLineIntervals:[]},
+  arrowStyle:{direction:0,arrowLenFactor:6,arrowHeight:8,halfBottomLine:5.5}};
+const textEntities={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'};
+const escapeText=value=>value.replace(/[&<>"]/g,ch=>textEntities[ch]);
+
+function nativeTag(item,plate) {
+  const tags=item.starTag?.data?.tagList;
+  return item.sourceType===45 && item.sourceId && plate?.starTagPlate && plate.sourceId===item.sourceId &&
+    item.rect?.every((value,axis)=>value===plate.rect?.[axis]) && tags?.length>0 &&
+    tags.every(entry=>entry.modeType===1 && entry.type===2 && entry.status===0 &&
+      !entry.parentId && !entry.documentId && !entry.pageUniqueId && typeof entry.content==='string') &&
+    tags.map(entry=>'# '+entry.content).join(' ')===item.text;
+}
+
+function tagRecord(item,id,page,key,time) {
+  const [left,top,right,bottom]=item.rect.map(value=>value*units);
+  const {data,style,matrix,color}=item.starTag;
+  return message(1,field(1,id),field(2,time),field(3,time),field(4,nativeArgb(color)),field(5,1,5),
+    json(7,{left,top,right,bottom}),json(8,{values:[...matrix,0,0,1]}),json(9,style),
+    json(10,data),field(12,45),field(16,key),json(17,solidLine),field(18,page),
+    json(19,[]),json(21,[]),field(23,nativeArgb(color)),json(24,{repo:{}}),field(27,0xffffffffffffffffn));
+}
+
+function canEncodeText(item) {
+  const {text,rect,fontKey,fontSize}=item;
+  const opacity=item.opacity??1, inkColor=item.color??'#000000';
+  return Boolean(text && rect?.length===4 && rect.every(v=>Number.isFinite(v) && Math.abs(v*units)<1e7) &&
+    rect[0]<rect[2] && rect[1]<rect[3] && Number.isFinite(fontSize) && fontSize>0 &&
+    fontKey && /^[\p{L}\p{N} _.-]+$/u.test(fontKey) &&
+    /^#[0-9a-f]{6}$/i.test(inkColor) && opacity>0 && opacity<=1 &&
+    (!item.align || item.align==='left') && !item.rotation && !item.strikethrough && !item.runs?.length &&
+    !item.backgroundColor && !item.glyphBounds && !item.lineHeight && !item.letterSpacing);
+}
+
+function textRecord(item,id,page,key,time) {
+  if (!canEncodeText(item)) return;
+  const {text,rect,fontKey,fontSize}=item;
+  const opacity=item.opacity??1, inkColor=item.color??'#000000';
+  const [left,top,right,bottom]=rect.map(v=>v*units);
+  const color=argb(inkColor,opacity), textSize=fontSize*units;
+  const style={pointScale:1,textSpacing:1,textHeight:bottom-top,textWidth:right-left,
+    alignType:0,paddingEnd:0,paddingStart:0,fontFace:fontKey,orientation:0,vertical:false,
+    textLayoutMode:'UNDEFINED',textConvertType:'NONE',textSize,
+    textBold:!!item.bold,textItalic:!!item.italic,textUnderline:!!item.underline};
+  const css=['font-size:'+textSize+'px','font-family:'+fontKey,'color:#'+color.toString(16).padStart(8,'0').toUpperCase()];
+  if (item.bold) css.push('font-weight:bold');
+  if (item.italic) css.push('font-style:italic');
+  if (item.underline) css.push('text-decoration:underline');
+  const html='<version data-client="iOS" data-version="3"></version><div align="left">'+
+    '<font face="'+escapeText(fontKey)+'" data-size="'+textSize+'px" style="'+escapeText(css.join(';'))+';">'+
+    escapeText(text).replaceAll('\n','<br>')+'</font></div>';
+  return message(1,field(1,id),field(2,time),field(3,time),field(4,color),json(7,{left,top,right,bottom}),
+    json(8,{values:identity}),json(9,style),field(10,text+'\n'),field(12,16),field(16,key),json(17,solidLine),
+    field(18,page),json(19,[]),json(20,{audioMarkList:[],textSize:0,audioDataSetList:[],textContent:'',audioInfoList:[]}),
+    json(21,[]),field(22,html),field(23,color),json(24,{repo:{KEY_SHAPE_VERSION:3}}),field(27,0xffffffffffffffffn));
+}
+
+function polygonRecord(item,id,page,time) {
+  if (!(item.kind==='shape' || (item.kind==='stroke' && item.starGeometry)) ||
+      !item.closed || item.path || item.blend || item.behindContent || item.texture || item.tapePattern || item.shadow || item.airbrush ||
+      (item.brush && item.brush!=='standard-ink') ||
+      (item.line && item.line!=='solid') || item.widthFactors?.some(f=>f!==1)) return;
+  const vertices=[...(item.points??[])];
+  if (!vertices.every(p=>p.length===2 && p.every(n=>Number.isFinite(n) && Math.abs(n*units)<1e7))) return;
+  const distance=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+  if (vertices.length>1 && distance(vertices[0],vertices.at(-1))<1e-7) vertices.pop();
+  const n=vertices.length;
+  if (n<3 || n>6 || new Set(vertices.map(p=>p.join(','))).size!==n) return;
+  const edges=vertices.map(([x,y],i)=>{
+    const [u,v]=vertices[(i+1)%n];
+    return [u-x,v-y];
+  });
+  // Native regular-polygon controls are appropriate for convex figures only.
+  const turns=edges.map(([x,y],i)=>{
+    const [u,v]=edges[(i+1)%n];
+    return (x*v-y*u)/(Math.hypot(x,y)*Math.hypot(u,v));
+  });
+  if (!(turns.every(t=>t>1e-7) || turns.every(t=>t< -1e-7))) return;
+  const orientation=Math.sign(turns[0]);
+  if (!edges.every(([dx,dy],i)=>vertices.every(([x,y],j)=>
+    j===i || j===(i+1)%n || orientation*(dx*(y-vertices[i][1])-dy*(x-vertices[i][0]))>0))) return;
+  let type={3:'triangle',5:'pentagon',6:'hexagon'}[n];
+  if (n===4) {
+    if (!turns.every(t=>Math.abs(t)>1-1e-12)) return;
+    type=Math.abs(distance(vertices[0],vertices[1])-distance(vertices[1],vertices[2]))<1e-7?'square':'rectangle';
+  }
+  if (item.starGeometry && item.starGeometry!==type &&
+      !(['rectangle','square'].includes(type) && ['rectangle','square'].includes(item.starGeometry))) return;
+
+  const opacity=item.opacity??1, fillOpacity=item.fillOpacity??1;
+  const validColor=value=>/^#[0-9a-f]{6}$/i.test(value);
+  if (!Number.isFinite(item.width) || item.width<0 || !validColor(item.color) ||
+      (item.fill && !validColor(item.fill)) ||
+      ![opacity,fillOpacity].every(a=>Number.isFinite(a) && a>=0 && a<=1)) return;
+  const hasStroke=item.width>0 && opacity>0;
+  const hasFill=!!item.fill && fillOpacity>0;
+  if (!hasStroke && !hasFill) return;
+  const color=argb(item.color,opacity);
+  const xs=vertices.map(p=>p[0]*units), ys=vertices.map(p=>p[1]*units);
+  const left=Math.min(...xs),top=Math.min(...ys),right=Math.max(...xs),bottom=Math.max(...ys);
+  const local=xs.map((x,i)=>[x-left,ys[i]-top]);
+  const coords=local.map((p,i)=>[p,local[(i+1)%n]]);
+  const props={drawOrigin:'LEFT_TOP',subType:'',underContent:false,ignoreFirstColumn:false,
+    ignoreFirstRow:false,radius:0,forceFullFit:false};
+  const rectangle=n===4;
+  const collection={type:'FeatureCollection',version:2,fromShapeType:-1,universalShapeType:type,
+    properties:{...props,selectionPointType:rectangle?'SCALE':'DRAG',
+      useFixedRatio:['square','pentagon','hexagon'].includes(type),
+      ...(!rectangle && {createAttr:{selectionPointIndex:1,selectionPointType:'SCALE'}})},
+    features:[{type:'Feature',geometry:{type:'Polygon',fromShapeType:-1,coordinates:coords},
+      properties:{...props,selectionPointType:'SCALE',useFixedRatio:false,
+        strokeAttr:{enableColor:hasStroke,color:color|0,roundCorner:true,
+          width:item.width*units,colorTransformMode:0},
+        fillAttr:{enableColor:hasFill,color:hasFill?argb(item.fill,fillOpacity)|0:0}}}]};
+  return geometryRecord(collection,item.width,color,{left,top,right,bottom},id,page,time);
+}
+
+function geometryRecord(collection,width,color,box,id,page,time,repo={}) {
+  const {left,top}=box;
+  return message(1,field(1,id),field(2,time),field(3,time),field(4,color),field(5,width*units,5),
+    json(7,box),json(8,{values:[1,0,left,0,1,top,0,0,1]}),field(12,40),
+    json(17,solidLine),field(18,page),json(19,[]),json(20,{featureCollection:JSON.stringify(collection),
+      audioMarkList:[],audioDataSetList:[],audioInfoList:[],textSize:0,textContent:''}),
+    json(21,[]),json(24,{repo}),field(27,0xffffffffffffffffn));
+}
+
+function shapeRecord(item,id,page,time) {
+  if (item.kind!=='shape' || item.shapeType!=='line') return polygonRecord(item,id,page,time);
+  const {points,width,color,opacity=1}=item;
+  if (points?.length!==2 || !points.every(point=>point.length===2 && point.every(n=>Number.isFinite(n) && Math.abs(n*units)<1e7)) ||
+      points[0].every((n,i)=>n===points[1][i]) || !Number.isFinite(width) || !(width>0) ||
+      !/^#[0-9a-f]{6}$/i.test(color) || !(opacity>0 && opacity<=1) ||
+      item.closed || item.path || item.fillOpacity || item.blend || item.behindContent || item.texture || item.shadow ||
+      item.brush || item.widthFactors || item.parallelSpacing || (item.line && item.line!=='solid')) return;
+  const [[x,y],[u,v]]=points.map(point=>point.map(n=>n*units));
+  const left=Math.min(x,u),top=Math.min(y,v),right=Math.max(x,u),bottom=Math.max(y,v);
+  const rgba=argb(color,opacity);
+  const attributes={drawOrigin:'LEFT_TOP',subType:'',underContent:false,ignoreFirstColumn:false,
+    ignoreFirstRow:false,radius:0,forceFullFit:false,useFixedRatio:false};
+  const collection={type:'FeatureCollection',version:2,fromShapeType:-1,universalShapeType:'line',
+    properties:{...attributes,selectionPointType:'DRAG'},
+    features:[{type:'Feature',geometry:{type:'LineString',fromShapeType:5,coordinates:[[x-left,y-top],[u-left,v-top]]},
+      properties:{...attributes,selectionPointType:'SCALE',strokeAttr:{enableColor:true,color:rgba|0,
+        roundCorner:true,width:width*units,colorTransformMode:0}}}]};
+  return geometryRecord(collection,width,rgba,{left,top,right,bottom},id,page,time,
+    {KEY_NEW_SUB_SHAPE_TYPE:5,KEY_SHAPE_VERSION:2});
+}
+
+function pictureExtension(item) {
+  const {rect,bytes}=item;
+  if (!rect || rect.length!==4 || !rect.every(Number.isFinite) || rect[0]>=rect[2] || rect[1]>=rect[3] ||
+      (item.crop && Object.keys(item.crop).length) || item.glyphBounds || item.blend || !bytes || !imageSize(bytes)) return;
+  return bytes[0]===255?'jpg':bytes[0]===137?'png':undefined;
+}
+
+function canEncodePicture(item) {
+  return !(item.rotation??0) && (item.opacity??1)===1;
+}
+
+function hasCompletePictureData(bytes, extension) {
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  if (extension==='jpg') {
+    // Locate the start of the compressed scan without interpreting metadata
+    // payloads as markers. JPEG files can contain padding after EOI.
+    for (let at=2;at+4<=bytes.length;) {
+      if (bytes[at++]!==255) return false;
+      while (bytes[at]===255) at++;
+      const marker=bytes[at++];
+      if (at+2>bytes.length) return false;
+      const length=view.getUint16(at);
+      if (length<2 || at+length>bytes.length) return false;
+      at+=length;
+      if (marker===218) {
+        for (let end=at+1;end+1<bytes.length;end++) {
+          if (bytes[end]===255 && bytes[end+1]===217) return true;
+        }
+        return false;
+      }
+      if (marker===217) return false;
+    }
+    return false;
+  }
+  let hasImageData=false;
+  for (let at=8;at+12<=bytes.length;) {
+    const length=view.getUint32(at), type=view.getUint32(at+4);
+    const end=at+8+length;
+    if (end+4>bytes.length || crc32(bytes.subarray(at+4,end))!==view.getUint32(end)) return false;
+    if (type===0x49444154 && length) hasImageData=true; // IDAT
+    if (type===0x49454e44) return hasImageData && length===0; // IEND
+    at=end+4;
+  }
+  return false;
+}
+
+function imageRecord(item,id,page,doc,revision,time,files,resources) {
+  const extension=pictureExtension(item);
+  if (!extension || !canEncodePicture(item)) return;
+  if (!hasCompletePictureData(item.bytes,extension)) throw Error('图片数据截断或校验失败');
+  const resource=identifier().replaceAll('-','');
+  const filename=identifier().replaceAll('-','')+'.'+extension;
+  const relativePath='/'+filename;
+  files.push([doc+'/resource/data/'+filename,item.bytes]);
+  resources.push(message(1,field(1,resource),field(2,doc),field(3,time),field(4,time),field(8,relativePath),field(11,revision)));
+  const [left,top,right,bottom]=item.rect.map(value=>value*units);
+  return message(1,field(1,id),field(2,time),field(3,time),field(4,0xff000000),field(5,1,5),
+    json(7,{left,top,right,bottom}),json(8,{values:identity}),field(12,19),
+    json(14,{uniqueId:resource,documentId:doc,type:0,status:0,relativePath}),field(18,page),
+    json(19,[]),json(21,[]),json(24,{repo:{KEY_BOTTOM:false}}),field(27,0xffffffffffffffffn));
+}
+
+function recordingRecord({recording,trace},page,key,doc,revision,time,files,resources,targetPage) {
+  const id=identifier();
+  const resource=identifier();
+  const filename=identifier().replaceAll('-','')+'.mp3';
+  const relativePath='/'+filename;
+  const audioDuration=Math.round(recording.duration*1000);
+  const metadata={uniqueId:resource,documentId:doc,revisionId:revision,type:2,fromType:0,
+    status:0,audioDuration,title:recording.title??'',relativePath,localPath:'',ossUrl:'',fileExtension:''};
+  files.push([doc+'/resource/data/'+filename,recording.bytes]);
+  resources.push(message(1,field(1,resource),field(2,doc),field(3,time),field(4,time),
+    field(5,7),field(6,audioDuration),field(7,2),field(8,relativePath),field(11,revision)));
+  Object.assign(trace,{status:'exported',targetFile:filename,targetObjectId:id,targetPage,
+    durationSeconds:audioDuration/1000,timingPreserved:false,pageAssociationPreserved:targetPage==null?null:true});
+  return message(1,field(1,id),field(2,recording.recordedAt),field(3,time),
+    field(4,nativeArgb(-16777216)),field(5,1,5),json(7,{left:0,top:0,right:0,bottom:0}),
+    json(8,{values:identity}),field(12,23),json(14,metadata),field(16,key),json(17,solidLine),
+    field(18,page),json(19,[]),json(20,{audioMarkList:[],textSize:0,audioDataSetList:[],textContent:'',audioInfoList:[]}),
+    json(21,[]),field(23,nativeArgb(-16777216)),json(24,{repo:{}}),field(27,0xffffffffffffffffn));
+}
 
 function pointFile(page,key,strokes) {
-  const directory=76+strokes.reduce((n,{ink})=>n+4+16*ink.points.length,0);
+  const pointSize=({ink,pointBytes})=>pointBytes?.length??4+16*ink.points.length;
+  const directory=76+strokes.reduce((n,record)=>n+pointSize(record),0);
   const bytes=new Uint8Array(directory+44*strokes.length+4);
   const view=new DataView(bytes.buffer);
   view.setUint32(0,1);
   bytes.set(encoder.encode(page.replaceAll('-','').padEnd(36)),4);
   bytes.set(encoder.encode(key),40);
   let offset=76;
-  for (const [i,{ink,id}] of strokes.entries()) {
-    const size=4+16*ink.points.length;
+  for (const [i,record] of strokes.entries()) {
+    const {ink,id,pointBytes}=record;
+    const size=pointSize(record);
     const entry=directory+i*44;
     bytes.set(encoder.encode(id),entry);
     view.setUint32(entry+36,offset);
     view.setUint32(entry+40,size);
-    for (const [j,[x,y]] of ink.points.entries()) {
-      const pos=offset+4+j*16;
-      view.setFloat32(pos,x*units);
-      view.setFloat32(pos+4,y*units);
-      view.setUint16(pos+10,Math.round(32767*(ink.widthFactors?.[j]??1)));
+    if (pointBytes) bytes.set(pointBytes,offset);
+    else {
+      for (const [j,[x,y]] of ink.points.entries()) {
+        const pos=offset+4+j*16;
+        view.setFloat32(pos,x*units);
+        view.setFloat32(pos+4,y*units);
+        view.setUint16(pos+10,Math.round(32767*(ink.widthFactors?.[j]??1)));
+      }
     }
     offset+=size;
   }
@@ -36,7 +282,14 @@ function pointFile(page,key,strokes) {
   return bytes;
 }
 
-function inkRow({ink,id},page,key,time) {
+function tapeRecord(tape,id,page,key,time) {
+  return message(1,field(1,id),field(2,time),field(3,time),field(4,nativeArgb(tape.color)),
+    field(5,tape.diameter,5),field(7,tape.box),field(8,tape.matrix),field(11,tape.brush),
+    field(12,39),field(16,key),field(17,tape.line),field(18,page),json(19,[]),json(21,[]),
+    field(23,nativeArgb(tape.secondaryColor)),field(24,tape.properties),field(27,0xffffffffffffffffn));
+}
+
+function inkRow({ink,id,penType},page,key,time) {
   const color=(Math.round(255*ink.opacity)*0x1000000+parseInt(ink.color.slice(1),16))>>>0;
   let left=Infinity, top=Infinity, right=-Infinity, bottom=-Infinity;
   for (const [x,y] of ink.points) {
@@ -47,85 +300,418 @@ function inkRow({ink,id},page,key,time) {
   return message(1,field(1,id),field(2,time),field(3,time),field(4,color),field(5,ink.width*units,5),
     json(7,rect),json(8,{values:identity}),json(11,{brushShape:1,maxPressure:32767,dpi:254,displayScale:1,
       directionEnabled:true,pressureSensitivity:.25,velocitySensitivity:0,alphaFactor:1,smoothLevel:.2}),
-    field(12,ink.brush==='pencil'?46:2),field(16,key),
-    json(17,{lineStyle:{type:0,phase:0,dashLineIntervals:[]},arrowStyle:{direction:0,arrowLenFactor:6,arrowHeight:8,halfBottomLine:5.5}}),
+    field(12,penType),field(16,key),
+    json(17,solidLine),
     field(18,page),json(19,[]),json(21,[]),field(23,color),json(24,{repo:{KEY_SHAPE_VERSION:2}}),field(27,0xffffffffffffffffn));
 }
 
-// Native note formats sometimes wrap a blank page in an empty PDF. Only
-// discard that wrapper if its boxes and streams cannot contribute artwork.
-function isBlankPaper({pdf,index}) {
-  const page=pdf.getPage(index);
-  const media=page.getMediaBox(), crop=page.getCropBox();
-  if (page.getRotation().angle || Object.keys(media).some(key=>media[key]!==crop[key])) return false;
-  try {
-    if (page.node.Annots()?.size() || page.node.has(PDFName.of('Group'))) return false;
-    const contents=page.node.Contents();
-    if (!contents) return true;
-    const streams=contents instanceof PDFArray ? contents.asArray() : [contents];
-    const decoder=new TextDecoder();
-    for (const stream of streams) {
-      const text=decoder.decode(decodePDFRawStream(pdf.context.lookup(stream)).decode());
-      let operands=0;
-      for (const token of text.split(/\s+/)) {
-        if (!token) continue;
-        if ((token==='q' || token==='Q') && operands===0) continue;
-        if (token==='cm' && operands===6) { operands=0; continue; }
-        if (operands===6 || !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(token)) return false;
-        operands++;
-      }
-      if (operands) return false;
-    }
-    return true;
-  } catch {
-    return false;
+// A retained PDF contains every source page. Only reuse its bytes when
+// each of those pages is included in the export, including after reordering.
+function reusablePdfResources(model) {
+  const selectedPages=new Map();
+  const eligiblePages=new Map();
+  for (const [index,physical] of model.pageOrder.entries()) {
+    const page=model.pages[physical-1], paper=page.paper;
+    const bytes=paper?.originalBytes;
+    if (!paper || !bytes || page.paperTemplate || page.paperBackgroundColor) continue;
+    let size;
+    try { size=pageSize(paper.pdf.getPage(paper.index)); }
+    catch (error) { throw objectFailure(index+1,'PDF 底图',error.message); }
+    if (size.some((value,axis)=>Math.abs(value-page.size[axis])>=1e-7)) continue;
+    if (!selectedPages.has(paper.pdf)) selectedPages.set(paper.pdf,new Set());
+    selectedPages.get(paper.pdf).add(paper.index);
+    eligiblePages.set(page,bytes);
   }
+  for (const page of eligiblePages.keys()) {
+    const {pdf}=page.paper;
+    if (selectedPages.get(pdf).size!==pdf.getPageCount()) eligiblePages.delete(page);
+  }
+  return eligiblePages;
+}
+
+// Only flatten objects for which the PDF renderer can preserve the model's
+// appearance. A PDF layer must sit under every remaining native object.
+function canDrawOnPdf(item) {
+  if (item.texture || item.tapePattern || item.shadow ||
+      item.brush==='pencil') return false;
+  if (item.kind==='image') return !!pictureExtension(item) && Number.isFinite(item.rotation??0) &&
+    Number.isFinite(item.opacity??1) && (item.opacity??1)>=0 && (item.opacity??1)<=1;
+  if (item.kind==='shape') return !item.blend && !item.widthFactors &&
+    (!item.line || ['solid','dashed','dotted'].includes(item.line));
+  if (item.kind==='text') return /^[ -~]+$/.test(item.text) && !item.fontKey && !item.runs?.length &&
+    !item.rotation && !item.bold && !item.italic && !item.underline && !item.strikethrough &&
+    !item.backgroundColor && (!item.align || item.align==='left') && item.fontSize>0;
+  return item.kind==='stroke' && (!item.brush || ['standard-ink','fine-pen'].includes(item.brush)) &&
+    (!item.line || ['solid','dashed','dotted'].includes(item.line));
+}
+
+function canEncodeInk(item) {
+  return item.kind==='stroke' && !item.blend && !item.tapePattern && !item.behindContent &&
+    !item.texture && !item.closed && !item.shadow && !item.airbrush &&
+    (!item.line || ['solid','dashed','dotted'].includes(item.line)) &&
+    penTypes.has(item.brush??'standard-ink') && !item.widthFactors?.some(f=>f<.1 || f>1);
+}
+
+function starPaintBounds(item) {
+  if (item.texture || item.tapePattern || item.shadow) return [null];
+  if (item.kind==='text') {
+    const boxes=[item.rect,item.glyphBounds].filter(Boolean);
+    if (!boxes.length || !Number.isFinite(item.fontSize) || item.fontSize<=0) return [null];
+    if (item.rect && Number.isFinite(item.wrappingWidth) && item.wrappingWidth>item.rect[2]-item.rect[0]) {
+      const [left,top,right,bottom]=item.rect;
+      const extra=item.wrappingWidth-(right-left);
+      const leftExtra=item.align==='right' ? extra : item.align==='center' ? extra/2 : 0;
+      boxes.push([left-leftExtra,top,right+extra-leftExtra,bottom]);
+    }
+    const fontSize=(item.runs??[]).reduce((max,run)=>Math.max(max,run.fontSize??0),item.fontSize);
+    // Include both the text box and the measured glyph bounds. Allow space
+    // around the box for glyph overhang and differences in client metrics.
+    if (!item.text?.includes('\n') && canEncodeText(item)) {
+      return boxes.map(([left,top,right,bottom])=>[
+        left-fontSize,top-fontSize/2,right+fontSize,bottom+fontSize/2,
+      ]);
+    }
+    return boxes.map(rect=>paintBounds({...item,rect,glyphBounds:undefined,width:fontSize}));
+  }
+  return displayPaths(item).map(path=>{
+    // Include the full stroke width and extra clearance for joins and caps.
+    const factor=path.widthFactors?.reduce((peak,width)=>Math.max(peak,width),1)??1;
+    const width=(path.width??0)*factor;
+    // PDF airbrush rings extend by at most half the largest diameter.
+    if (path.airbrush) return paintBounds({...path,width:width/2+1});
+    return paintBounds({...path,width:Math.max(width,item.width??0)*2+1});
+  });
+}
+
+function exportObjectFailure(page, item, index, reason, type=item.kind) {
+  const error=objectFailure(page,type,reason);
+  error.objectIssue.object=index+1;
+  error.objectIssue.sourceObjectId=item.sourceId??item.id??null;
+  return error;
+}
+
+function planPdfObjects(page,pageNumber) {
+  // Under-content ink sits above the source paper and below the other note objects.
+  const underlay=[], foreground=[];
+  for (const [i,item] of page.annotations.entries()) {
+    (item.behindContent ? underlay : foreground).push(i);
+  }
+  const paintingOrder=[...underlay,...foreground];
+  const requiresPdf=new Set();
+  for (const [i,item] of page.annotations.entries()) {
+    if (!canDrawOnPdf(item) || canEncodeInk(item) || (item.kind==='image' && canEncodePicture(item))) continue;
+    if (!shapeRecord(item,'','',0)) {
+      requiresPdf.add(i);
+    }
+  }
+  // Walk from front to back so an object moved into the PDF also keeps
+  // any earlier objects it overlaps below it.
+  const pdfIndices=new Set(), pdfBounds=[];
+  let comparisons=0;
+  for (let position=paintingOrder.length-1;position>=0;position--) {
+    const i=paintingOrder[position];
+    if (!requiresPdf.has(i) && !pdfBounds.length) continue;
+    const item=page.annotations[i], bounds=starPaintBounds(item);
+    if (!requiresPdf.has(i) && !pdfBounds.some(later=>
+      ++comparisons>100000 || bounds.some(box=>later.some(other=>mayOverlap(box,other))))) continue;
+    if (!canDrawOnPdf(item)) {
+      throw exportObjectFailure(pageNumber,item,i,'无法在合入 PDF 底图时保留此对象的外观或层级');
+    }
+    pdfIndices.add(i);
+    pdfBounds.push(bounds);
+  }
+  return {order:[...pdfIndices].reverse(), indices:pdfIndices, required:requiresPdf};
 }
 
 export async function exportStarNote(model) {
-  const doc=identifier(), time=Date.now(), pageInfoMap={}, pageNameList=[], files=[];
-  const objectEncoding=[], widthChanges=[];
-  let nativeStrokes=0;
+  if (model.sourceFormat==='goodnotes') {
+    const tapeFailures=[];
+    for (const [page,physical] of model.pageOrder.entries()) {
+      for (const [index,item] of model.pages[physical-1].annotations.entries()) {
+        if (item.brush!=='tape') continue;
+        tapeFailures.push(exportObjectFailure(page+1,item,index,
+          '原档未提供可用于转换的胶带外观，无法确认图案及遮盖状态。可从 Goodnotes 导出显示所需遮盖状态的 PDF，再转为 StarNote',
+          'Goodnotes 胶带'));
+      }
+    }
+    if (tapeFailures.length) {
+      const [error]=tapeFailures;
+      error.objectIssues=tapeFailures.map(failure=>failure.objectIssue);
+      throw error;
+    }
+  }
+  const doc=identifier(), revision=identifier(), time=Date.now(), pageInfoMap={}, pageNameList=[], files=[];
+  files.push([doc+'/'+doc+'.png',coverPng]);
+  const objectEncoding=[], widthQuantization=[], widthChanges=[], brushChanges=[], resources=[], omittedPageLinks=[];
+  let approximateObjects=0, fontSubstitutions=0;
+  const virtualPages=[], pdfResources=new Map(), reusablePdfs=reusablePdfResources(model);
+  let nativeStrokes=0, nativeImages=0, nativeShapes=0, nativeText=0, nativeTags=0, nativeTapes=0;
+  let pdfBackgroundPages=0, flattenedObjects=0;
+  const pdfBackgrounds=[];
+  const recordingEncoding=[], recordingsByPage=new Map();
+  const targetPages=new Map(model.pageOrder.map((page,index)=>[page,index+1]));
+  for (const [index,recording] of (model.recordings??[]).entries()) {
+    const targetPage=targetPages.get(recording.page);
+    const trace={object:index+1,page:recording.page??null,sourceObjectId:recording.sourceId??null,
+      status:'omitted',targetFile:null,timingPreserved:null,pageAssociationPreserved:null};
+    recordingEncoding.push(trace);
+    if (!recording.bytes?.length) trace.reason='录音资源缺失或为空';
+    else if (model.sourceFormat!=='starnote' || !/\.mp3$/i.test(recording.name)) trace.reason='StarNote 暂仅保留原生 MP3 录音';
+    else if (recording.page!=null && !targetPage) trace.reason='录音关联页不在导出范围内';
+    else if (!Number.isSafeInteger(Math.round(recording.duration*1000)) || recording.duration<.001 ||
+        !Number.isSafeInteger(recording.recordedAt) || recording.recordedAt<1) trace.reason='录音时长或创建时间缺失或无效';
+    else {
+      const scope=targetPage??null;
+      if (!recordingsByPage.has(scope)) recordingsByPage.set(scope,[]);
+      recordingsByPage.get(scope).push({recording,trace});
+    }
+  }
+  const pdfPlans=model.pageOrder.map((physical,index)=>planPdfObjects(model.pages[physical-1],index+1));
+  // A link in reused bytes must not land on a stale copy of a rebuilt page.
+  const rebuiltPdfs=new Set();
+  for (const [index,physical] of model.pageOrder.entries()) {
+    const page=model.pages[physical-1];
+    if (page.paper && (!reusablePdfs.has(page) || pdfPlans[index].order.length)) rebuiltPdfs.add(page.paper.pdf);
+  }
+  for (const page of reusablePdfs.keys()) {
+    if (rebuiltPdfs.has(page.paper.pdf)) reusablePdfs.delete(page);
+  }
+  const groups=new Map(), groupSlots=new Map();
+  for (const [index,physical] of model.pageOrder.entries()) {
+    const page=model.pages[physical-1];
+    const pdf=page.paper?.pdf;
+    if (!rebuiltPdfs.has(pdf)) continue;
+    if (!groups.has(pdf)) groups.set(pdf,[]);
+    const group=groups.get(pdf);
+    groupSlots.set(index,group.length);
+    group.push({page,index});
+  }
+  const groupedLinkStats=new Map();
   for (const [index,physical] of model.pageOrder.entries()) {
     const page=model.pages[physical-1], pageNumber=index+1;
-    if ((page.paper && !isBlankPaper(page.paper)) || page.paperTemplate || page.edits?.length) {
-      throw objectFailure(pageNumber,'PDF 底图','StarNote 实验导出尚无法保留此页面底图');
-    }
+    if (page.edits?.length) throw objectFailure(pageNumber,'PDF 底图','StarNote 尚无法保留此页面对底图的编辑');
     const background=page.paperBackgroundColor??'#ffffff';
     if (!/^#[0-9a-f]{6}$/i.test(background) || (page.paperBackgroundOpacity??1)!==1) {
       throw objectFailure(pageNumber,'纸张底色','StarNote 实验导出尚无法保留此纸张底色');
     }
     const paperColor=(0xff000000+parseInt(background.slice(1),16))|0;
     const id=identifier().replaceAll('-',''), key=identifier();
+    const {order:pdfOrder,indices:pdfIndices,required:requiredPdf}=pdfPlans[index];
+    const pdfObjects=pdfOrder.map(i=>page.annotations[i]);
+    const linkStats={omitted:page.links?.length??0};
     pageNameList.push(id);
     pageInfoMap[id]={width:page.size[0]*units,height:page.size[1]*units,lastModifyTime:0,title:'',colorTheme:0,
       currentLayerId:0,layerList:[{opacity:1,updatedAt:time,show:true,removed:false,lock:false,status:0,id:0}]};
-    files.push([doc+'/template/json/'+id+'.template_json',jsonBytes({properties:{layoutType:'LayoutResVector',
-      drawOrigin:'LEFT_TOP',resourceAttr:{resName:'template_empty'},fillAttr:{enableColor:true,color:paperColor}}})]);
-    const strokes=page.annotations.map((ink,i)=>{
-      if (ink.kind!=='stroke' || ink.blend || ink.tapePattern || ink.behindContent || ink.texture || ink.closed ||
-          (ink.line && ink.line!=='solid') ||
-          (ink.brush && ink.brush!=='pencil') || ink.widthFactors?.some(f=>f<.1 || f>1)) {
-        throw objectFailure(pageNumber,ink.kind,'StarNote 实验导出暂无法保留此对象的外观');
+    const rect={left:0,top:0,right:page.size[0]*units,bottom:page.size[1]*units};
+    const templatePath='template/json/'+id+'.template_json';
+    let contentType='geo_layout', contentPath='/document/'+doc+'/'+templatePath, contentPageId=id;
+    if (page.paperTemplate || page.paper || pdfObjects.length) {
+      const group=groups.get(page.paper?.pdf);
+      try {
+        const original=pdfObjects.length ? null : reusablePdfs.get(page);
+        const resourceKey=original ?? group ?? page;
+        let filename=pdfResources.get(resourceKey);
+        if (!filename) {
+          filename='background-'+(pdfResources.size+1)+'.pdf';
+          let bytes=original;
+          if (group) {
+            const stats={omitted:0,byPage:group.map(()=>0)};
+            const pages=group.map(({page,index})=>({...page,links:[],
+              annotations:pdfPlans[index].order.map(i=>page.annotations[i])}));
+            bytes=await makePdf({...model,originalPdf:null,pages},pages.map((_,i)=>i+1),1,stats);
+            groupedLinkStats.set(group,stats.byPage);
+          } else if (!bytes) {
+            bytes=await makePdf({...model,originalPdf:null,
+              pages:[{...page,annotations:pdfObjects,links:[]}],pageOrder:[1]},[1],1,linkStats);
+          }
+          files.push([doc+'/resource/content/'+filename,bytes]);
+          pdfResources.set(resourceKey,filename);
+        }
+        const pageIndex=original ? page.paper.index : groupSlots.get(index)??0;
+        if (group) linkStats.omitted+=groupedLinkStats.get(group)[pageIndex];
+        contentType='import_pdf';
+        contentPath='/document/'+doc+'/resource/content/'+filename;
+        contentPageId=JSON.stringify({pageReferenceId:'pdf-'+doc+'-'+filename+'-'+pageIndex,pageIndex,pageUUID:''});
+        pdfBackgrounds.push({page:pageNumber,resource:filename,resourcePage:pageIndex+1,
+          method:original?'original-bytes':'rebuilt',flattenedObjects:pdfObjects.length});
+        pdfBackgroundPages++;
+      } catch (error) {
+        if (error.objectIssue?.object>0) {
+          const failed=group?.[error.objectIssue.page-1]??{page,index};
+          const object=pdfPlans[failed.index].order[error.objectIssue.object-1];
+          throw exportObjectFailure(failed.index+1,failed.page.annotations[object],object,error.objectIssue.reason);
+        }
+        if (error.objectIssue) {
+          const failed=group?.[error.objectIssue.page-1]??{index};
+          throw objectFailure(failed.index+1,error.objectIssue.type,error.objectIssue.reason);
+        }
+        if (pdfObjects.length) throw objectFailure(pageNumber,'PDF 底图','无法合入页面对象：'+error.message);
+        throw objectFailure(pageNumber,'PDF 底图',error.message);
       }
-      const targetObjectId=identifier();
-      const width=Math.fround(ink.width*units)/units;
-      const widthFactors=ink.widthFactors?.map(factor=>Math.round(factor*32767)/32767);
-      recordInkChange(widthChanges,pageNumber,i+1,ink,{...ink,width,widthFactors});
-      objectEncoding.push({page:pageNumber,object:i+1,sourceObjectId:ink.sourceId??ink.id??null,method:'native-layer',
-        targetObjects:[{page:pageNumber,targetObjectId,kind:'stroke'}]});
-      return {ink,id:targetObjectId};
-    });
-    if (!strokes.length) continue;
+    } else {
+      files.push([doc+'/'+templatePath,jsonBytes({properties:{layoutType:'LayoutResVector',
+        drawOrigin:'LEFT_TOP',resourceAttr:{resName:'template_empty'},fillAttr:{enableColor:true,color:paperColor}}})]);
+    }
+    if (linkStats.omitted) omittedPageLinks.push({page:pageNumber,count:linkStats.omitted});
+    virtualPages.push(message(1,field(1,id),field(2,time),field(3,time),field(4,pageNumber,5),
+      json(6,rect),json(7,rect),json(8,rect),field(9,contentType),field(10,contentPath),field(11,contentPageId),
+      ...(contentType==='geo_layout' ? [field(12,id)] : []),field(15,0xffffffffffffffffn)));
+    const strokes=[], rows=[];
+    const tagIds=new Map();
+    for (const [i,item] of page.annotations.entries()) {
+      if (model.sourceFormat==='starnote' && item.kind==='text' &&
+          !pdfIndices.has(i) && !pdfIndices.has(i-1) && nativeTag(item,page.annotations[i-1])) {
+        tagIds.set(i-1,identifier());
+      }
+    }
+    for (const [i,ink] of page.annotations.entries()) {
+      const stamp=time+rows.length;
+      const trace={page:pageNumber,object:i+1,sourceObjectId:ink.sourceId??ink.id??null,method:'native-layer',
+        targetObjects:[]};
+      if (pdfIndices.has(i)) {
+        trace.method='pdf-layer';
+        trace.reason=requiredPdf.has(i)?'目标缺少能保留此对象外观的原生编码':'随下方 PDF 图层保留原有叠放顺序';
+        if (ink.kind==='text') {
+          trace.reason+='，使用默认字体绘制，排版待实测';
+          approximateObjects++;
+          fontSubstitutions++;
+        }
+        objectEncoding.push(trace);
+        flattenedObjects++;
+        continue;
+      }
+      if (ink.kind==='image') {
+        if (tagIds.has(i)) {
+          trace.method='native-tag-component';
+          trace.partOfTargetObjectId=tagIds.get(i);
+          objectEncoding.push(trace);
+          continue;
+        }
+        const targetObjectId=identifier();
+        let row;
+        try {
+          row=imageRecord(ink,targetObjectId,id,doc,revision,stamp,files,resources);
+        } catch (error) {
+          throw exportObjectFailure(pageNumber,ink,i,error.message);
+        }
+        if (!row) throw exportObjectFailure(pageNumber,ink,i,'StarNote 实验导出暂无法保留此图片的编码、方向或裁切');
+        rows.push(row);
+        trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'image'});
+        objectEncoding.push(trace);
+        nativeImages++;
+        continue;
+      }
+      if (ink.kind==='text') {
+        const tagId=tagIds.get(i-1);
+        const targetObjectId=tagId??identifier();
+        const row=tagId ? tagRecord(ink,targetObjectId,id,key,stamp) : textRecord(ink,targetObjectId,id,key,stamp);
+        if (!row) throw exportObjectFailure(pageNumber,ink,i,'StarNote 实验导出暂无法保留此文本的字体、样式或布局');
+        rows.push(row);
+        trace.targetObjects.push({page:pageNumber,targetObjectId,kind:tagId?'tag':'text'});
+        objectEncoding.push(trace);
+        if (tagId) nativeTags++;
+        else nativeText++;
+        continue;
+      }
+      if (model.sourceFormat==='starnote' && ink.starTape) {
+        const targetObjectId=identifier();
+        strokes.push({ink,id:targetObjectId,pointBytes:ink.starTape.pointBytes});
+        rows.push(tapeRecord(ink.starTape,targetObjectId,id,key,stamp));
+        trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'tape'});
+        objectEncoding.push(trace);
+        nativeTapes++;
+        continue;
+      }
+      if (ink.kind==='shape' || ink.starGeometry) {
+        const targetObjectId=identifier();
+        const row=shapeRecord(ink,targetObjectId,id,stamp);
+        if (row) {
+          rows.push(row);
+          trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'shape'});
+          objectEncoding.push(trace);
+          nativeShapes++;
+          continue;
+        }
+      }
+      const sourceBrush=ink.brush??'standard-ink';
+      const penType=penTypes.get(sourceBrush);
+      const segmented=ink.line==='dashed' || ink.line==='dotted';
+      if (!canEncodeInk(ink)) {
+        throw exportObjectFailure(pageNumber,ink,i,'StarNote 实验导出暂无法保留此对象的外观');
+      }
+      if (sourceBrush==='fine-pen') {
+        brushChanges.push({page:pageNumber,object:i+1,from:sourceBrush,to:'ballpoint',
+          reason:'StarNote 使用圆珠笔保留细笔线宽和路径，笔锋待实测'});
+      }
+      const visiblePaths=displayPaths(ink);
+      let paths=visiblePaths;
+      if (segmented) {
+        try {
+          paths=visiblePaths.flatMap(path=>dashRuns(path).map(run=>({
+            ...path,
+            line:'solid',
+            points:run.map(([x,y])=>[x,y]),
+            widthFactors:run.map(([, , factor])=>factor),
+          })));
+          if (!paths.length) throw Error('虚线没有可写入的可见线段');
+        } catch (error) {
+          throw exportObjectFailure(pageNumber,ink,i,error.message,ink.line);
+        }
+        trace.reason='虚线或点线以独立笔迹保留，不能整体调整间距';
+      } else if (paths.length>1) {
+        trace.reason='双线分为两条可独立编辑的原生笔迹';
+      }
+      if (segmented || paths.length>1 || sourceBrush==='fine-pen') approximateObjects++;
+      for (const path of paths) {
+        const targetObjectId=identifier();
+        trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'stroke'});
+        const width=Math.fround(path.width*units)/units;
+        const widthFactors=path.widthFactors?.map(factor=>Math.max(.1,Math.round(factor*32767)/32767));
+        recordInkChange(widthQuantization,pageNumber,i+1,path,{...path,width,widthFactors});
+        const encoded={ink:path,id:targetObjectId,penType};
+        strokes.push(encoded);
+        rows.push(inkRow(encoded,id,key,time+rows.length));
+      }
+      // Capture stored-to-visible width differences once per source stroke.
+      recordInkChange(widthChanges,pageNumber,i+1,ink,visiblePaths[0]);
+      objectEncoding.push(trace);
+    }
+    for (const entry of recordingsByPage.get(pageNumber)??[]) {
+      rows.push(recordingRecord(entry,id,key,doc,revision,time,files,resources,pageNumber));
+    }
+    if (!rows.length) continue;
     const entry=id+'#'+key+'#'+time;
-    files.push([doc+'/shape/'+entry+'.zip',zipStore([[entry,concat(strokes.map((s,i)=>inkRow(s,id,key,time+i))) ]])]);
-    files.push([doc+'/point/'+id+'/'+id+'#'+key+'#points',pointFile(id,key,strokes)]);
+    files.push([doc+'/shape/'+entry+'.zip',zipStore([[entry,concat(rows)]])]);
+    if (strokes.length) files.push([doc+'/point/'+id+'/'+id+'#'+key+'#points',pointFile(id,key,strokes)]);
     nativeStrokes+=strokes.length;
   }
-  files.push([doc+'/note/pb/note_info',message(1,field(1,doc),field(2,time),field(3,time),field(6,'starnote'),
-    json(7,{activeScene:-1}),field(8,1),json(12,{pageInfoMap}),json(14,{size:{height:0,width:0},deviceName:''}),
+  const documentRecordings=recordingsByPage.get(null)??[];
+  if (documentRecordings.length) {
+    const key=identifier();
+    const rows=documentRecordings.map(entry=>recordingRecord(entry,doc,key,doc,revision,time,files,resources,null));
+    const entry=doc+'#'+key+'#'+time;
+    files.push([doc+'/shape/'+entry+'.zip',zipStore([[entry,concat(rows)]])]);
+  }
+  if (resources.length) files.push([doc+'/resource/pb/'+revision+'#'+time,concat(resources)]);
+  files.push([doc+'/note/pb/note_info',message(1,field(1,doc),field(2,time),field(3,time),field(6,model.name||'StarNote'),
+    json(7,{activeScene:pdfBackgroundPages?3:0}),field(8,1),json(12,{pageInfoMap}),json(14,{size:{height:0,width:0},deviceName:''}),
     json(20,{pageNameList}),json(21,{pageNameList:[]}),field(29,pageNameList[0]),field(31,1),field(37,1),
     json(44,{pageNameList:[]}),json(45,[]))]);
-  const bytes=await zipCompact([['extraInfo',jsonBytes({version:2})],['Document.note',await zipCompact(files)]]);
-  return {bytes,nativeStrokes,objectEncoding,widthChanges,flattenedObjects:0};
+  const first=pageInfoMap[pageNameList[0]];
+  files.push([doc+'/virtual/page/pb/'+revision,concat(virtualPages)]);
+  files.push([doc+'/virtual/doc/pb/'+doc,concat([field(1,doc),field(2,time),field(3,time),field(4,pageNameList[0]),
+    field(5,1,5),json(9,{sizeFormat:'CUSTOM',contentType:'geo_layout',
+      contentPageSize:{left:0,top:0,right:first.width,bottom:first.height}})])]);
+  files.push([doc+'/extra/pb/extra',concat([field(1,1),field(4,doc)])]);
+  const bytes=await zipCompact(files);
+  const omittedLinks=omittedPageLinks.reduce((sum,{count})=>sum+count,0);
+  const warnings=omittedLinks?[omittedLinks+' 条页面跳转链接未随笔记导出']:[];
+  const nativeRecordings=recordingEncoding.filter(trace=>trace.status==='exported').length;
+  if (nativeRecordings) warnings.push('录音保留原音频和文档或页面关联，笔迹同步和转写未迁移');
+  for (const trace of recordingEncoding.filter(item=>item.status==='omitted')) {
+    warnings.push('第 '+trace.object+' 段录音未导出：'+trace.reason);
+  }
+  return {bytes,nativeStrokes:nativeStrokes-nativeTapes,nativeImages,nativeShapes,nativeText,nativeTags,nativeTapes,objectEncoding,widthQuantization,
+    widthChanges,brushChanges,approximateObjects,fontSubstitutions,flattenedObjects,pdfBackgroundPages,pdfBackgrounds,omittedLinks,omittedPageLinks,
+    nativeRecordings,recordingEncoding,warnings};
 }

@@ -6,6 +6,10 @@ const now = () => Date.now() / 1000 - 978307200;
 const uuid = () => crypto.randomUUID().toUpperCase();
 const hex = bytes => [...bytes].map(n => n.toString(16).padStart(2, '0')).join('');
 const md5hex = bytes => hex(md5(bytes));
+const encoder = new TextEncoder();
+
+export const marginPdfFingerprint = md5hex;
+export const marginCardFingerprint = fields => md5hex(encoder.encode(JSON.stringify(fields)));
 
 const schema = `
 CREATE TABLE ZACTIVITY ( Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, Z_OPT INTEGER, ZVISITED INTEGER, ZTIME TIMESTAMP, ZACTION VARCHAR, ZAUTHOR VARCHAR, ZINFO VARCHAR, ZNEWTEXT VARCHAR, ZNOTEID VARCHAR, ZTOPICID VARCHAR, ZNEWMEDIA BLOB );
@@ -47,25 +51,32 @@ export async function exportMarginNote(model, {title = model.name} = {}) {
   const short = md5hex(bytes);
   const long = short;
   const topicId = uuid();
-  const noteIds = [];
+  const flattenedCards = {};
   const SQL = globalThis.process?.versions?.node
     ? await (await import('sql.js/dist/sql-wasm-inline.js')).default()
     : await (await import('./vendor/sql-wasm-inline.js')).default();
   const db = new SQL.Database();
   db.run(schema);
   const ts = now();
-  for (const [ent,name,max] of [[1,'Activity',0],[2,'Book',0],[3,'BookComment',0],[4,'BookConfig',1],[5,'BookNote',noteIds.length],[6,'BookNoteSync',0],[7,'BookTag',0],[8,'EpubRange',0],[9,'Media',0],[10,'Setting',0],[11,'Topic',1],[12,'User',0]]) insert(db, 'Z_PRIMARYKEY', ['Z_ENT','Z_NAME','Z_SUPER','Z_MAX'], [ent,name,0,max]);
+  for (const [ent,name,max] of [[1,'Activity',0],[2,'Book',0],[3,'BookComment',0],[4,'BookConfig',1],[5,'BookNote',0],[6,'BookNoteSync',0],[7,'BookTag',0],[8,'EpubRange',0],[9,'Media',0],[10,'Setting',0],[11,'Topic',1],[12,'User',0]]) insert(db, 'Z_PRIMARYKEY', ['Z_ENT','Z_NAME','Z_SUPER','Z_MAX'], [ent,name,0,max]);
   insert(db, 'Z_METADATA', ['Z_VERSION','Z_UUID','Z_PLIST'], [1, uuid(), new Uint8Array()]);
   insert(db, 'ZTOPIC', ['Z_PK','Z_ENT','Z_OPT','ZTOPICFLAGS','ZUSNFTS','ZUSNPROPERTIES','ZDATE','ZHISTORYDATE','ZLASTVISIT','ZAUTHOR','ZBOOKLIST','ZLOCALBOOKMD5','ZTITLE','ZTOPICID','ZISCHINA','ZISLINK','ZPRIVATEFORUM','ZSYNCDIRTY','ZSYNCMODE'], [1,11,1,0,0,0,ts,ts,ts,'',long,long,title,topicId,0,0,0,1,0]);
-  insert(db, 'ZBOOKCONFIG', ['Z_PK','Z_ENT','Z_OPT','ZCURRPAGE','ZCURRPAGEOFF','ZSYNCMODE','ZUSNFTS','ZUSNPROPERTIES','ZCURRPAGEPERCENT','ZFONTSCALE','ZMD5','ZMD5LONG','ZOPTIONS','ZTITLE'], [1,4,1,1,0,0,0,0,0,1,short,long,JSON.stringify({maxPageNo:model.pages.length}),title]);
-  for (let i=0; i<model.pages.length; i++) {
-    const page = model.pages[model.pageOrder[i]-1];
+  let nativeCards=0, flattenedObjects=0;
+  for (const [i,physical] of model.pageOrder.entries()) {
+    const page = model.pages[physical-1];
+    flattenedObjects+=page.annotations.length;
     for (const item of page.annotations.filter(item => item.kind === 'text' && item.text)) {
-      const id = uuid(); noteIds.push(id);
+      const id=uuid(), pageNumber=i+1, cardTitle=item.text.slice(0,120);
       const [x,y,right,bottom] = item.rect ?? [0,0,0,0];
-      insert(db, 'ZBOOKNOTE', ['Z_PK','Z_ENT','Z_OPT','ZSTARTPAGE','ZENDPAGE','ZTYPE','ZNOTE_DATE','ZBOOKMD5','ZNOTEID','ZNOTETITLE','ZNOTES_TEXT','ZSTARTPOS','ZENDPOS','ZTOPICID','ZMINDPOS'], [noteIds.length,5,1,i+1,i+1,256,ts,short,id,item.text.slice(0,120),item.text,`${x},${y}`,`${right},${bottom}`,topicId,';;;900.000000,0.000000']);
+      const start=`${x},${y}`, end=`${right},${bottom}`, mindPos=';;;900.000000,0.000000';
+      insert(db, 'ZBOOKNOTE', ['Z_PK','Z_ENT','Z_OPT','ZSTARTPAGE','ZENDPAGE','ZTYPE','ZNOTE_DATE','ZBOOKMD5','ZNOTEID','ZNOTETITLE','ZNOTES_TEXT','ZSTARTPOS','ZENDPOS','ZTOPICID','ZMINDPOS'], [++nativeCards,5,1,pageNumber,pageNumber,256,ts,short,id,cardTitle,item.text,start,end,topicId,mindPos]);
+      flattenedCards[id]=marginCardFingerprint([topicId,pageNumber,pageNumber,cardTitle,item.text,start,end,mindPos]);
     }
   }
+  const options={maxPageNo:model.pageOrder.length};
+  if (nativeCards) options.noteDeskFlattenedCards={version:1,pdf:short,cards:flattenedCards};
+  insert(db, 'ZBOOKCONFIG', ['Z_PK','Z_ENT','Z_OPT','ZCURRPAGE','ZCURRPAGEOFF','ZSYNCMODE','ZUSNFTS','ZUSNPROPERTIES','ZCURRPAGEPERCENT','ZFONTSCALE','ZMD5','ZMD5LONG','ZOPTIONS','ZTITLE'], [1,4,1,1,0,0,0,0,0,1,short,long,JSON.stringify(options),title]);
+  db.run('UPDATE Z_PRIMARYKEY SET Z_MAX=? WHERE Z_ENT=5',[nativeCards]);
   db.run('VACUUM');
   const database = db.export();
   db.close();
@@ -73,5 +84,5 @@ export async function exportMarginNote(model, {title = model.name} = {}) {
   const pdfName = `${folder}/${title}.pdf`;
   const dbName = `${folder}/${title}.marginnotes`;
   const archive = await zipCompact([[pdfName,bytes],[dbName,database]]);
-  return {bytes:archive, nativeText: noteIds.length, flattenedObjects:model.pages.reduce((n,p)=>n+p.annotations.length,0), warnings:['MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
+  return {bytes:archive,nativeCards,flattenedObjects,warnings:['MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
 }

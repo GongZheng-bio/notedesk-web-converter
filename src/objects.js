@@ -30,6 +30,8 @@ export function freeText(raw, scale) {
     const fontKey = value(font.NSName ?? font.UIFontName) ?? 'PingFangSC-Regular';
     const fontSize = (value(font.NSSize ?? font.UIFontPointSize) ?? 16) / scale;
     const style = {fontKey, fontSize, color:hexColor(color), opacity:value(ink.UIAlpha) ?? 1};
+    const height=value(props.NSParagraphStyle?.NSMinLineHeight ?? props.NSParagraphStyle?.NSMinimumLineHeight);
+    if(height>0) style.lineHeight=height/scale;
     if (/bold/i.test(fontKey)) style.bold = true;
     if (/italic|oblique/i.test(fontKey)) style.italic = true;
     if (props.NSUnderline) style.underline = true;
@@ -85,7 +87,8 @@ const rtfAlign = {ql:'left',qc:'center',qr:'right',qj:'justify'};
 const rtfFlags = {b:'bold',i:'italic',ul:'underline',strike:'strikethrough'};
 
 export function readRtf(raw) {
-  const input = rtfDecoder.decode(raw);
+  // Cocoa encodes hard breaks as a backslash followed by a physical newline.
+  const input = rtfDecoder.decode(raw).replace(/\\(\r\n?|\n)/g, '\\line ');
   if (!input.startsWith('{\\rtf')) throw Error('Goodnotes 文字样式无效');
   const destinations = new Set(['fonttbl','colortbl','stylesheet','info','pict','object','generator','fldinst','listtable','listoverridetable']);
   const fonts = new Map(), colors = [];
@@ -144,6 +147,7 @@ export function readRtf(raw) {
       if (state.destination) continue;
       if (word === 'deff') { defaultFont=n; state={...state,font:n}; }
       else if (word === 'f') state={...state,font:n};
+      else if (word === 'sl' && n<0) state={...state,lineHeight:-n/20};
       else if (word === 'fs' && n>0) state={...state,fontSize:n/2};
       else if (word === 'cf') state={...state,colorIndex:n};
       else if (Object.hasOwn(rtfFlags,word)) state={...state,[rtfFlags[word]]:Boolean(n)};
@@ -160,14 +164,21 @@ export function readRtf(raw) {
     if (ch !== undefined) { if (fallback) fallback--; else append(ch); }
   }
   flushBytes();
+  // Cocoa terminates the last paragraph even in single-line boxes.
+  const cocoa=input.includes('\\cocoartf');
+  if(cocoa && spans.at(-1)?.chars.at(-1)==='\n') spans.at(-1).chars.pop();
+  const lineHeight=spans[0]?.state.lineHeight;
   const align = spans[0]?.state.align ?? 'left';
   let text = '', offset = 0, base;
   const runs = [];
   for (const {state,chars} of spans) {
     const content = chars.join('');
+    if (!content) continue;
     const face = fonts.get(state.font);
     const style = {fontSize:state.fontSize,color:colors[state.colorIndex] ?? '#000000',
-      ...(face && face!=='Helvetica' ? {fontKey:face} : {}),
+      // NoteDesk uses Helvetica as its default placeholder. Cocoa RTF
+      // also uses it explicitly for Latin prefixes alongside CJK runs.
+      ...(face && (face!=='Helvetica' || cocoa || fonts.size>1) ? {fontKey:face} : {}),
       ...(state.bold ? {bold:true} : {}),...(state.italic ? {italic:true} : {}),...(state.underline ? {underline:true} : {}),
       ...(state.strikethrough ? {strikethrough:true} : {})};
     base ??= style;
@@ -177,7 +188,7 @@ export function readRtf(raw) {
     text += content; offset=end;
   }
   return {kind:'text',text,opacity:1,...(base??{fontSize:16,color:'#000000'}),
-    ...(align!=='left'?{align}:{}),...(runs.length?{runs}:{})};
+    ...(lineHeight?{lineHeight}:{}),...(align!=='left'?{align}:{}),...(runs.length?{runs}:{})};
 }
 
 export function writeRtf(item) {

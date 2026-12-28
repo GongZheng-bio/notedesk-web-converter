@@ -7,8 +7,9 @@ import md5 from './vendor/md5.js';
 import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipStore} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
-import {dashRuns,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
-import {makePdf, readPdf, pageSize} from './pdf.js';
+import {dashRuns,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
+import {foldPdfAnnotationAppearances, makePdf, readPdf, pageSize} from './pdf.js';
+import {PDFDocument, PDFName} from './vendor/pdf-lib.mjs';
 
 function templateBytes() {
   const raw=atob(freeNotesTextTemplate), bytes=new Uint8Array(raw.length);
@@ -27,14 +28,23 @@ function writeTextStyles(objects, item, scale) {
   // NSParagraphStyle uses the UIKit alignment values in FreeNotes archives.
   const alignment = {left:0,right:1,center:2,justify:3}[item.align] ?? 0;
   Object.assign(objects[10], {NSAlignment:alignment, savedAlignment:alignment});
+  if(item.lineHeight>0) {
+    const height=new PlistReal(item.lineHeight*scale);
+    // FDParagraphStyle can reuse another box's leading when only the
+    // Apple keys differ. Its own lineHeight is an archived NSNumber.
+    Object.assign(objects[10],{NSMinLineHeight:height,NSMaxLineHeight:height,lineHeight:add(height)});
+  }
   function fontName(style) {
     let font = style.fontKey ?? 'PingFangSC-Regular';
     if (font === 'Helvetica Neue') font = 'HelveticaNeue';
-    if (/^Helvetica(?:Neue)?(?:-Bold|-Oblique|-Italic|-BoldOblique|-BoldItalic)?$/.test(font)) {
+    // FreeNotes reads the PostScript face from NSFont. Goodnotes can
+    // store the family and weight separately, even in a rich text run.
+    if (font === 'Futura') return style.bold ? 'Futura-Bold' : style.italic ? 'Futura-MediumItalic' : 'Futura-Medium';
+    if (/^(?:Helvetica(?:Neue)?|Georgia)(?:-Bold|-Oblique|-Italic|-BoldOblique|-BoldItalic)?$/.test(font)) {
       const bold = style.bold ?? /Bold/.test(font);
       const italic = style.italic ?? /Oblique|Italic/.test(font);
       const family = font.split('-')[0];
-      const slant = family === 'HelveticaNeue' ? 'Italic' : 'Oblique';
+      const slant = family === 'Helvetica' ? 'Oblique' : 'Italic';
       const suffix = (bold ? 'Bold' : '') + (italic ? slant : '');
       font = suffix ? family+'-'+suffix : family;
     }
@@ -105,24 +115,238 @@ function writeTextStyles(objects, item, scale) {
   objects[1].NSAttributeInfo = add({$class:dataClass, 'NS.data':join(info)});
 }
 
-function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key=uuid()) {
+// PingFang SC Regular ASCII advances from AppKit, rounded up in hundredths
+// of an em. A uniform Latin width overestimates parentheses and misses W/M.
+const pingFangAdvances=[
+  34,33,44,60,60,95,73,27,33,33,49,60,27,61,27,49,
+  59,40,60,59,60,60,60,55,60,60,27,27,61,61,61,55,
+  87,66,68,73,71,64,58,75,73,24,52,70,59,89,72,77,
+  65,77,68,64,62,72,64,94,64,67,63,33,49,33,53,50,
+  34,56,59,55,59,56,38,60,56,26,27,53,24,86,57,59,
+  59,59,37,51,36,57,49,76,52,50,49,32,20,32,50
+];
+const fallbackGlyph=/[\u2460-\u24ff\u25a0-\u25ff\u2776-\u2793\p{Extended_Pictographic}]/u;
+function goodnotesTextLayout(item,scale,width,pageWidth,columns) {
+  const base=(item.fontSize??16)*scale, fixed=(item.lineHeight??0)*scale;
+  const runs=item.runs??[];
+  let offset=0,index=0,x=0,largest=0,height=0,longest=0,hardWidth=0,maxSize=0;
+  const start=item.rect[0]*scale;
+  // Float32 transforms on axis-aligned Goodnotes labels can contain a few
+  // millionths of a degree. Keep the transform, but allow inset compensation.
+  const room=Math.abs(item.rotation??0)>1e-4 ? 0 : item.align==='right' ? start : item.align==='center' ?
+    2*Math.min(start,pageWidth-start-width) : pageWidth-start-width;
+  const allowance=Math.max(0,Math.min(room,base+8));
+  let widestRow=0,descent=0,fallbackRow=false,rows=0;
+  const measuredRow=item.wrappingWidth && !fixed && !item.text.includes('\n') && (item.rect[3]-item.rect[1])*scale<base*1.6 &&
+    Array.from(item.text).reduce((sum,ch)=>sum+(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(ch) ? 1 : .2),0)*base<=width &&
+    width+1e-6>=(item.rect[2]-item.rect[0])*scale+8;
+  const mixed=!fixed && /^Helvetica/.test(item.fontKey??'') && /[\uFF01-\uFF60\u25a0-\u25ff•²³]/u.test(item.text);
+  function finishLine(){
+    rows++;
+    widestRow=Math.max(widestRow,x);
+    const size=largest || base;
+    // TextKit may expand individual rows containing fallback glyphs such
+    // as circled numbers. Ordinary rows only need descent at the end.
+    // Automatic leading can expand for CJK fallback in Latin text.
+    height+=Math.max(fixed,size*(mixed ? 1.7 : 1.4));
+    descent=fixed ? size*.36 : 0;
+    if(fallbackRow){height+=descent;descent=0;}
+    fallbackRow=false;
+    x=largest=0;
+  }
+  for(const ch of item.text){
+    while(index<runs.length && offset>=runs[index].end) index++;
+    const run=runs[index], style=run && offset>=run.start ? run : item;
+    offset++;
+    if(ch==='\n'){longest=Math.max(longest,hardWidth);hardWidth=0;finishLine();continue;}
+    const size=(style.fontSize??item.fontSize??16)*scale;
+    // Conservative fallback when font metrics aren't available in the worker.
+    const face=style.fontKey ?? item.fontKey;
+    const latin=face==='PingFangSC-Regular' && !style.bold && !style.italic && /[ -~]/.test(ch) ?
+      pingFangAdvances[ch.charCodeAt(0)-32]/100 : .65;
+    const advance=ch==='\t'?size*4:/[\p{Mark}\u200d]/u.test(ch)?0:/[ -~]/.test(ch)?size*latin:size;
+    maxSize=Math.max(maxSize,size);
+    hardWidth+=advance;
+    // A measured Goodnotes row wider than its glyphs already includes
+    // fallback space. Avoid a spurious second row from estimated advances.
+    // Estimated Latin advances can substantially overstate the width of
+    // narrow glyphs. Trust a measured row unless even a conservative
+    // estimate exceeds its width, then reserve all soft-wrapped rows.
+    if(x && x+advance>width && !measuredRow) finishLine();
+    // Explicit Apple Color Emoji runs already have their own font metrics.
+    if(fallbackGlyph.test(ch) && face!=='AppleColorEmoji') fallbackRow=true;
+    x+=advance;
+    largest=Math.max(largest,size);
+  }
+  finishLine();
+  longest=Math.max(longest,hardWidth);
+  // Only rescue near-fit lines. Long paragraphs keep their original wrap width.
+  const explicitLines=item.text.split('\n').length;
+  const hasWrapRoom=(item.rect[3]-item.rect[1])*scale >= (explicitLines+1)*(fixed || base*1.4)-.01;
+  // FreeNotes also needs the inset on soft-wrapped CJK rows. Limit this
+  // compensation to less than one glyph so the next character stays wrapped.
+  const wrapped=hasWrapRoom || longest>width+base;
+  const inset=wrapped ? Math.min(8,base*.5) : 8;
+  // On wide wrapped paragraphs the fractional space after the last glyph
+  // belongs to the source line. Restore both TextKit insets in full.
+  const paragraph=wrapped && explicitLines>1 && width>=base*4 && !item.wrappingWidth;
+  const target=paragraph ? width : wrapped ? Math.min(width,widestRow) : longest;
+  const needed=Math.max(0,target+inset-width);
+  let grow=Math.min(allowance,needed);
+  // Avoid a second line of empty selection area when the last glyph fits.
+  if(grow && explicitLines===1 && longest+8<=width+grow){
+    height=0;
+    rows=0;
+    largest=maxSize;
+    finishLine();
+  }
+  // Flow rows already carry their own leading. Avoid extending their
+  // editable frames into adjacent rows when all glyphs fit in the line.
+  const fitsRow=item.positionedLine && rows===1 && fixed>=maxSize*1.2 && longest+8<=width+grow &&
+    !fallbackGlyph.test(item.text);
+  // Goodnotes flow text spans the entire page, including any floating
+  // column on the right. Keep a full glyph of slack and both frame insets.
+  let trim=0;
+  if(columns?.length && item.positionedLine && rows===1 && !item.rotation &&
+      (!item.align || item.align==='left') && !item.text.includes('\t')){
+    const top=item.rect[1]*scale-Math.max(0,fixed-base*1.4);
+    const bottom=top+Math.max(height+descent+2,(item.rect[3]-item.rect[1])*scale);
+    let available=width;
+    for(const [left,y,,end] of columns){
+      if(left*scale>start && y*scale<bottom && end*scale>top)
+        available=Math.min(available,left*scale-start-10);
+    }
+    if(available>=Math.max(longest,Array.from(item.text).length*maxSize)+maxSize+8)
+      trim=width-available;
+  }
+  // A neighbouring text frame starts five canvas units before its first
+  // glyph. For a narrow label at a column boundary, use empty space on
+  // the left rather than pushing the last glyph into that hit target.
+  let shift=0;
+  // At the page edge borrow only the missing inset from the opposite
+  // side. Keep the page-facing edge fixed and avoid adjacent captions.
+  if(!wrapped && !item.rotation && !item.positionedLine && explicitLines===1 &&
+      needed>grow && needed<=8 && start>=0 && start+width<=pageWidth+1e-6){
+    const leftGap=start, rightGap=Math.max(0,pageWidth-start-width);
+    const anchor=item.align==='right' ? 1 : item.align==='center' ? .5 : 0;
+    const borrow=Math.min(needed,leftGap+rightGap);
+    const move=Math.max(borrow-rightGap,Math.min(leftGap,anchor*borrow));
+    const blocked=columns?.some(rect=>rect!==item.rect && rect[3]>item.rect[1] && rect[1]<item.rect[3] &&
+      rect[2]*scale>start-move-5 && rect[0]*scale<start+width+borrow-move+5);
+    if(!blocked && borrow>grow){
+      shift=move-anchor*borrow;
+      grow=borrow;
+    }
+  }
+  if(grow && !item.positionedLine && !item.rotation && columns?.length &&
+      (!item.align || item.align==='left') && width<pageWidth/3){
+    let leftLimit=5,rightLimit=pageWidth;
+    for(const rect of columns){
+      if(rect===item.rect || rect[3]<=item.rect[1] || rect[1]>=item.rect[3]) continue;
+      if(rect[0]*scale>start) rightLimit=Math.min(rightLimit,rect[0]*scale);
+      else leftLimit=Math.max(leftLimit,rect[2]*scale+10);
+    }
+    if(rightLimit<pageWidth && rightLimit>=start+width-base*.15){
+      const intrusion=start+width+grow-rightLimit;
+      // The first glyph sits about three units inside the original border.
+      // Keep it inside the border when borrowing space for the last glyph.
+      shift=Math.max(shift,Math.min(intrusion,start-leftLimit,base*.5,3));
+    }
+  }
+  // The native hit area extends 5 units left of the nominal frame. Keep
+  // that margin inside a roomy right column beside a tight single label.
+  if(columns?.length && !item.positionedLine && !item.rotation && rows===1 &&
+      (!item.align || item.align==='left') && width>pageWidth/2 &&
+      offset*maxSize+maxSize+13<width && !item.text.includes('\t')){
+    for(const rect of columns){
+      const gap=start-rect[2]*scale;
+      if(gap>=0 && gap<5 && rect[3]>item.rect[1] && rect[1]<item.rect[3]){
+        trim=Math.max(trim,5-gap);
+      }
+    }
+    shift=-trim;
+  }
+  return {height:fitsRow ? fixed : height+descent+2,grow:grow-trim,fitsRow,shift};
+}
+
+function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key=uuid(), pageWidth=0, columns, pageHeight=0) {
   const archive=readPlist(templateBytes(), {preserveReals:true}), objects=archive.$objects;
   const [left,top,right,bottom]=item.rect, size=Math.max(0.1,(item.fontSize??16)*scale);
   const text = String(item.text ?? '');
-  const contentWidth = Math.max(right-left, item.wrappingWidth ?? 0);
+  // Modern Goodnotes stores a wrapping limit even for one-character labels.
+  // The measured frame already accounts for the font and its alignment.
+  const lines=text.split('\n').length;
+  // Preserve multiline wrap limits that fit the page. An oversized limit
+  // on a short title otherwise makes the entire page a selection target.
+  const measured=pageWidth && !item.backgroundColor && item.wrappingWidth>right-left &&
+    (lines===1 || item.wrappingWidth*scale>pageWidth);
+  const slack=Array.from(text).length===1 ? 8 : size*1.5+8;
+  const room=item.align==='right' ? left : item.align==='center' ?
+    2*Math.min(left,pageWidth/scale-right) : pageWidth/scale-right;
+  const originalWidth = measured ? right-left+Math.max(0,Math.min(item.wrappingWidth-(right-left),slack/scale,room)) :
+    Math.max(right-left, item.wrappingWidth ?? 0);
+  const layout=pageWidth && !item.backgroundColor ? goodnotesTextLayout(item,scale,originalWidth*scale,pageWidth,columns) : null;
+  const contentWidth=originalWidth+(layout?.grow??0)/scale;
   const width = contentWidth*scale+(item.backgroundColor ? 0 : 10);
-  const height = Math.max((bottom-top)*scale,(item.minFreeNotesHeight ?? 0)*scale,size*1.35);
+  // Reserve the full final line and rounding space without shrinking the glyphs.
+  const tallest=(item.runs??[]).reduce((n,r)=>Math.max(n,(r.fontSize??0)*scale),size);
+  const fixedHeight=item.lineHeight>0 ? item.lineHeight*scale : 0;
+  const required=layout?.fitsRow ? fixedHeight : lines>1 || fixedHeight ? Math.max(fixedHeight,tallest*1.4)+
+    (lines-1)*(fixedHeight || size*1.4)+2 : tallest*1.35;
+  // Modern Goodnotes supplies a padded estimate for multiline captions.
+  // Keep the source height and calculated line metrics when that estimate
+  // alone would extend the selection into the next caption.
+  let minimum=(item.minFreeNotesHeight ?? 0)*scale;
+  if(measured && lines>1 && !item.rotation && columns){
+    for(const [x,y,end] of columns){
+      if(y>=bottom && x<right && end>left) minimum=Math.min(minimum,(y-top)*scale);
+    }
+  }
+  const height = Math.max((bottom-top)*scale,minimum,required,
+    layout?.height ?? 0);
   const angle=(item.rotation??0)*Math.PI/180, dx=Math.cos(angle), dy=Math.sin(angle);
   // FreeNotes 4.1 places the first glyph about 3 units farther inside
   // the box than the Notability caption anchor. Follow the local text axis.
-  const insetCorrection = item.notabilityCaption ? 3 : 0;
-  const extraWidth = (contentWidth-(right-left))*scale/2;
+  const insetCorrection = item.notabilityCaption ? 3 : layout?.shift??0;
+  const anchor=item.align==='center' ? .5 : item.align==='right' ? 1 : 0;
+  const extraWidth = measured ? (contentWidth-(right-left))*scale*(.5-anchor) :
+    (contentWidth-(right-left))*scale/2-anchor*(layout?.grow??0);
   const cx = (left+right)*scale/2 + (extraWidth-insetCorrection)*dx;
   // Grow short PDF text boxes downwards to keep their original top edge.
-  const extraHeight = item.minFreeNotesHeight || anchorTop ? (height-(bottom-top)*scale)/2 : 0;
-  const cy = (top+bottom)*scale/2 + (extraWidth-insetCorrection)*dy + extraHeight*dx;
+  const extraHeight = item.minFreeNotesHeight || anchorTop || pageWidth || fixedHeight || lines>1 ? (height-(bottom-top)*scale)/2 : 0;
+  // Goodnotes flow text already includes a baseline inset. FreeNotes adds
+  // the difference between fixed leading and the natural PingFang line box.
+  const leading=item.positionedLine ? Math.min(Math.max(0,top*scale),Math.max(0,fixedHeight-size*1.4)) : 0;
+  const centerY = (top+bottom)*scale/2 + (extraWidth-insetCorrection)*dy + extraHeight*dx-leading;
+  let originX=cx-extraHeight*dy-width/2, originY=centerY-height/2;
+  if(pageWidth && !item.rotation){
+    originY=Math.max(0,top*scale-leading);
+    // Modern floating captions use the outer origin. Compare the glyphs
+    // against the original grid and highlighter: FreeNotes already adds
+    // about three horizontal canvas units inside its editable frame.
+    if(item.goodnotesFloatingText && !item.backgroundColor){
+      const roomX=Math.max(0,pageWidth-originX-width+5);
+      if(!anchor) originX+=Math.min(roomX,Math.max(0,10*scale-3));
+      originY+=8*scale;
+    }
+    if(!item.backgroundColor && originY+height>pageHeight)
+      originY=Math.max(0,pageHeight-height);
+  }else if(pageWidth && !item.backgroundColor){
+    // The stored rectangle is unrotated. Constrain the projected content,
+    // excluding the five-unit selection handles on the local horizontal axis.
+    const halfX=(Math.abs(dx)*contentWidth*scale+Math.abs(dy)*height)/2;
+    const halfY=(Math.abs(dy)*contentWidth*scale+Math.abs(dx)*height)/2;
+    if(2*halfX<=pageWidth)
+      originX=Math.max(halfX,Math.min(pageWidth-halfX,originX+width/2))-width/2;
+    originY=Math.max(halfY,Math.min(Math.max(halfY,pageHeight-halfY),centerY))-height/2;
+  }
   objects[2]=text;
-  writeTextStyles(objects, item, scale);
+  // Goodnotes flow headings can specify 30 units of leading for a 34 pt
+  // face in a 40.8-unit row. FreeNotes clips the top within that line even
+  // in a taller frame. Use the available single row without resizing glyphs.
+  const heading=pageWidth && item.positionedLine && lines===1 && fixedHeight>0 && fixedHeight<size;
+  const rowHeight=Math.min(bottom-top,size*1.2/scale);
+  writeTextStyles(objects,heading && rowHeight>item.lineHeight ? {...item,lineHeight:rowHeight} : item,scale);
   const data=writePlist(archive);
   const digest=attachmentDigest(data);
   const background = item.backgroundColor
@@ -130,7 +354,7 @@ function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key
     : 0xffffff00;
   const rich=join([f(1,uuid()),f(2,2),f(3,data),f(4,digest),f(5,background),f(6,0)]);
   const transform=join([real(1,dx),real(4,dx),...(Math.abs(dy)>1e-9?[real(2,dy),real(3,-dy)]:[])]);
-  const origin=join([f(1,pairs(cx-width/2,cy-height/2)),f(2,pairs(width,height))]);
+  const origin=join([f(1,pairs(originX,originY)),f(2,pairs(width,height))]);
   const stamp=join([f(1,seconds),f(2,(order+1)*10000)]);
   const object=join([f(1,key),f(3,stamp),f(4,origin),f(5,transform),f(6,rich),f(8,0),f(9,pairs(1,1)),real(11,seconds+(order+1)/100000)]);
   return join([f(1,key),f(2,join([f(1,object),f(2,page)]))]);
@@ -187,6 +411,11 @@ function preserveStarCorners(ink,scale) {
 }
 
 function freeSnap(ink,scale) {
+  if(ink.goodnotesStraight && ink.points.length<=500 && !ink.blend) {
+    const data=new Uint8Array(ink.points.length*16), view=new DataView(data.buffer);
+    ink.points.flat().forEach((n,i)=>view.setFloat64(i*8,n*scale,true));
+    return f(4,join([f(1,1001),f(2,data),real(3,ink.width*scale)]));
+  }
   const primitive=starPrimitive(ink,([x,y])=>[x*scale,y*scale]);
   if(!primitive) return;
   const {kind,geometry:g}=primitive;
@@ -370,6 +599,7 @@ function partialInk(item) {
 }
 
 function detailedOutline(item) {
+  if(item.goodnotesStraight) return item;
   const points = [item.points[0]];
   const path = item.closed ? [...item.points,item.points[0]] : item.points;
   for (let i=1; i<path.length; i++) {
@@ -521,7 +751,7 @@ function snappedStroke(path) {
   return null;
 }
 
-export async function importFreeNotes(files, name) {
+export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes} = {}) {
   const roots = [...files.keys()].filter(path => path.endsWith('.frnote/document.dat'));
   if (roots.length !== 1) throw Error('自由笔记文档目录无效');
   const root = roots[0].slice(0, -'document.dat'.length);
@@ -532,11 +762,19 @@ export async function importFreeNotes(files, name) {
   }
   const entries = new Wire(read('document.dat')).sub(4).all(1);
   if (!entries.length || entries.length > 3000) throw Error('自由笔记页数无效');
+  if (appearancePdf && appearancePdf.getPageCount()!==entries.length) {
+    const failure=objectFailure(null,'FreeNotes 手写 PDF','PDF 页数与原笔记不一致');
+    failure.pageCount=entries.length;
+    throw failure;
+  }
   const layout = new Map(new Wire(read('layout.dat')).all(3).map(raw => {
     const row = new Wire(raw);
     return [row.text(5), row];
   }));
   const papers = new Map(), pages = [];
+  const checkedAppearanceAssets = new Map();
+  const erasureIssues = [];
+  const appearancePages = [];
   let tapeCount = 0;
   for (const raw of entries) {
     const entry = new Wire(raw), row = layout.get(entry.text(1)), link = entry.sub(4);
@@ -547,9 +785,14 @@ export async function importFreeNotes(files, name) {
     if (!(scale > 0 && scale < 1e6)) throw Error('自由笔记页面比例无效');
     let paper = null, size;
     if (asset) {
-      if (!papers.has(asset)) papers.set(asset, await readPdf(read('PDFs/' + asset + '.pdf')));
+      try {
+        if (!papers.has(asset)) papers.set(asset, await readPdf(read('PDFs/' + asset + '.pdf')));
+      } catch (error) {
+        throw objectFailure(pages.length+1,'FreeNotes PDF 底图',error.message);
+      }
       const pdf = papers.get(asset);
-      if (!Number.isInteger(index) || index < 0 || index >= pdf.getPageCount()) throw Error('自由笔记底图页码无效');
+      if (!Number.isInteger(index) || index < 0 || index >= pdf.getPageCount())
+        throw objectFailure(pages.length+1,'FreeNotes PDF 底图','自由笔记底图页码无效');
       paper = {pdf, index};
       const dimensions = row?.sub(1);
       size = attachedPdf || !dimensions ? pageSize(pdf.getPage(index)) : [dimensions.num(1), dimensions.num(2)];
@@ -558,25 +801,38 @@ export async function importFreeNotes(files, name) {
       size = [dimensions?.num(1), dimensions?.num(2)];
     }
     const annotations = [];
+    const pageNumber = pages.length + 1;
+    const firstIssue = erasureIssues.length;
     const addObject = (raw, fullPage = false) => {
-      const obj=new Wire(raw).sub(2).sub(1), box=obj.sub(4), pos=box.sub(1), dims=box.sub(2), matrix=obj.sub(5);
+      const record=new Wire(raw), obj=record.sub(2).sub(1), box=obj.sub(4), pos=box.sub(1), dims=box.sub(2), matrix=obj.sub(5);
       const x=pos.num(1)/scale,y=pos.num(2)/scale,w=dims.num(1)/scale,h=dims.num(2)/scale;
       const rotation=Math.atan2(matrix.num(2),matrix.num(1,1))*180/Math.PI;
       const stamp = obj.sub(3);
       let item;
       if (obj.data(7).length) {
         const asset=obj.sub(7).sub(2);
-        item = {kind:'image',bytes:read('Objects/Images/'+asset.text(2)+'.'+asset.text(3)),rect:frame(x,y,w,h),rotation};
+        const bytes = files.get(root+'Objects/Images/'+asset.text(2)+'.'+asset.text(3));
+        if (!bytes?.length) {
+          throw objectFailure(pageNumber,'FreeNotes 图片','缺少图片资源，无法确认 PDF 底图包含该图片');
+        }
+        item = {kind:'image',bytes,rect:frame(x,y,w,h),rotation};
       } else {
+        if (!obj.data(6).length && !obj.data(10).length) {
+          throw objectFailure(pageNumber,'FreeNotes 对象','无法识别对象内容，也无法确认 PDF 底图包含该对象');
+        }
         const rich = obj.sub(obj.data(6).length?6:10), background = rich.num(5);
         const hasBackground = (background & 255) !== 0;
         const inset = hasBackground ? 0 : Math.min(5/scale,w/4);
-        item = {...freeText(rich.data(3),scale),rect:frame(x+inset,y,w-2*inset,h),rotation,
+        let text;
+        try { text = freeText(rich.data(3),scale); }
+        catch (error) { throw objectFailure(pageNumber,'FreeNotes 富文本',error.message); }
+        item = {...text,rect:frame(x+inset,y,w-2*inset,h),rotation,
           ...(hasBackground ? {backgroundColor:hexColor(background>>>8),backgroundOpacity:(background & 255)/255} : {})};
         // The full-page editor inserts a zero-width character into empty pages.
         if (fullPage && !hasBackground && !item.text.replaceAll('​','').trim()) return;
       }
-      item.targetObjectId=obj.text(1);
+      const sourceId=obj.text(1) || record.text(1);
+      if (sourceId) Object.assign(item,{sourceId,targetObjectId:sourceId});
       annotations.push({item,stamp,fullPage});
     };
     if (entry.data(9).length) {
@@ -588,27 +844,35 @@ export async function importFreeNotes(files, name) {
       const objects = new Wire(read('FNPages/' + new TextDecoder().decode(layer) + '.dat'));
 
       for (const item of objects.all(3)) {
-        const record = new Wire(item);
-        const ink = record.sub(2).sub(1), style = ink.sub(2), m = ink.sub(3), path = ink.sub(4);
-        const a=m.num(1,1), b=m.num(2), c=m.num(3), d=m.num(4,1), tx=m.num(5), ty=m.num(6);
-        const transform = ([x,y]) => [(x*a+y*c+tx)/scale,(x*b+y*d+ty)/scale];
-        const widthScale = Math.hypot(a,b)/scale;
-        const rgba = style.num(2,255), points = [], diameters = [];
-        // Geometry is the displayed snapped stroke. Masked ink needs separate
-        // handling before we can substitute its original, uncut geometry.
-        const geometry = !ink.fields.has(5) && snappedStroke(path);
-        if (geometry) {
-          for (const point of geometry.points) {
-            points.push(transform(point));
-            diameters.push(geometry.width*widthScale);
+        let sourceObjectId;
+        try {
+          const record = new Wire(item);
+          sourceObjectId = record.text(1);
+          const ink = record.sub(2).sub(1), style = ink.sub(2), m = ink.sub(3), path = ink.sub(4);
+          if (ink.fields.get(5)?.some(mask=>!(mask instanceof Uint8Array) || mask.length)) {
+            const reason = paper
+              ? '无法保留局部擦除蒙版，原 PDF 底图无法证明包含擦除后的笔迹'
+              : '无法保留局部擦除蒙版，此页没有可用的 PDF 底图';
+            erasureIssues.push({page:pageNumber,type:'FreeNotes 笔迹',reason,
+              ...(sourceObjectId ? {sourceObjectId} : {})});
+            continue;
           }
-        } else for (const value of path.all(2)) {
-          const sample = new Wire(value), p = sample.sub(1), x=p.num(1), y=p.num(2);
-          const diameter = sample.sub(3).num(1,1);
-          points.push(transform([x,y]));
-          diameters.push((style.num(1,1) === 1 && Math.abs(diameter-REFERENCE_PEN_DIAMETER)<0.0001 ? 0.8 : diameter) * widthScale);
-        }
-        if (diameters.some(n => n>0)) {
+          const a=m.num(1,1), b=m.num(2), c=m.num(3), d=m.num(4,1), tx=m.num(5), ty=m.num(6);
+          const transform = ([x,y]) => [(x*a+y*c+tx)/scale,(x*b+y*d+ty)/scale];
+          const widthScale = Math.hypot(a,b)/scale;
+          const rgba = style.num(2,255), points = [], diameters = [];
+          const geometry = snappedStroke(path);
+          if (geometry) {
+            for (const point of geometry.points) {
+              points.push(transform(point));
+              diameters.push(geometry.width*widthScale);
+            }
+          } else for (const value of path.all(2)) {
+            const sample = new Wire(value), p = sample.sub(1), x=p.num(1), y=p.num(2);
+            const diameter = sample.sub(3).num(1,1);
+            points.push(transform([x,y]));
+            diameters.push((style.num(1,1) === 1 && Math.abs(diameter-REFERENCE_PEN_DIAMETER)<0.0001 ? 0.8 : diameter) * widthScale);
+          }
           const tool = style.num(1), tape = tool === 4 && style.num(4) > 0;
           const pen = stroke(points, diameters, hexColor(rgba >>> 8), (rgba & 255)/255, tool === 4 && !tape);
           if (tape) {
@@ -632,12 +896,20 @@ export async function importFreeNotes(files, name) {
             }
           }
           if (tool === 2) pen.sourceHighlighter = 'freenotes';
-          pen.targetObjectId=record.text(1);
+          if (sourceObjectId) Object.assign(pen,{sourceId:sourceObjectId,targetObjectId:sourceObjectId});
           annotations.push({item:pen,stamp:path.sub(3)});
+        } catch (error) {
+          const failure = objectFailure(pageNumber,'FreeNotes 笔迹',error.message);
+          if (sourceObjectId) failure.objectIssue.sourceObjectId = sourceObjectId;
+          if (erasureIssues.length) {
+            failure.objectIssues = [...erasureIssues,failure.objectIssue];
+            failure.pageCount = entries.length;
+          }
+          throw failure;
         }
       }
       for (const raw of objects.all(6)) {
-        const glyph=new Wire(raw).sub(2).sub(1), matrix=glyph.sub(10), text=glyph.text(2);
+        const record=new Wire(raw), glyph=record.sub(2).sub(1), matrix=glyph.sub(10), text=glyph.text(2);
         const fontSize=glyph.num(3)*Math.min(matrix.num(1,1),matrix.num(2,1))/scale;
         const x=(glyph.num(7)+matrix.num(5))/scale, y=(glyph.num(6)+matrix.num(6))/scale;
         const fontKey = glyph.text(5) || 'PingFangSC-Regular';
@@ -648,12 +920,66 @@ export async function importFreeNotes(files, name) {
         const item = {kind:'text',text,fontKey,fontSize,color:hexColor(glyph.num(4,255)>>>8),opacity:(glyph.num(4,255)&255)/255,
           rect:frame(x,y-fontSize,fontSize*(Array.from(text).length+.5),fontSize*1.4),
           ...(glyphBounds ? {glyphBounds,baseline:y} : {})};
+        const sourceId=record.text(1);
+        if (sourceId) Object.assign(item,{sourceId,targetObjectId:sourceId});
         annotations.push({item,stamp:glyph.sub(9)});
       }
       objects.all(4).forEach(raw => addObject(raw));
     }
     annotations.sort((a,b) => Number(Boolean(b.fullPage))-Number(Boolean(a.fullPage)) ||
       a.stamp.num(1)-b.stamp.num(1) || a.stamp.num(2)-b.stamp.num(2));
+    if (appearancePdf) {
+      const index=pageNumber-1;
+      const pdfSize=pageSize(appearancePdf.getPage(index));
+      if (!size.every((value,axis)=>Math.abs(value-pdfSize[axis])<=0.5)) {
+        const failure=objectFailure(pageNumber,'FreeNotes 手写 PDF','页面尺寸或方向与原笔记不一致');
+        failure.objectIssues=[...erasureIssues,failure.objectIssue];
+        failure.pageCount=entries.length;
+        throw failure;
+      }
+      if (erasureIssues.length>firstIssue) {
+        if (asset && appearanceBytes) {
+          if (!checkedAppearanceAssets.has(asset)) {
+            const original=read('PDFs/' + asset + '.pdf');
+            checkedAppearanceAssets.set(asset,original.length===appearanceBytes.length &&
+              original.every((byte,i)=>byte===appearanceBytes[i]));
+          }
+          if (checkedAppearanceAssets.get(asset)) {
+            const failure=objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 与原笔记的底图文件完全相同，请选择包含手写内容的导出 PDF');
+            failure.objectIssues=[...erasureIssues,failure.objectIssue];
+            failure.pageCount=entries.length;
+            throw failure;
+          }
+        }
+        let fallback={pdf:appearancePdf,index};
+        let foldedAnnotationCount=0;
+        try {
+          const reference=appearancePdf.getPage(index);
+          const content=reference.node.Contents();
+          const hasContent=Boolean(content && (content.size?.() ?? 1)>0);
+          if (reference.node.Annots()?.size()) {
+            // Import a private copy so the source PDF and its other pages stay intact.
+            const pdf=await PDFDocument.create();
+            const [copy]=await pdf.copyPages(appearancePdf,[index]);
+            pdf.addPage(copy);
+            foldedAnnotationCount=foldPdfAnnotationAppearances(copy);
+            copy.node.delete(PDFName.of('Annots'));
+            fallback={pdf,index:0};
+          }
+          if (!hasContent && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
+        } catch (error) {
+          const failure=objectFailure(pageNumber,'FreeNotes 手写 PDF',error.message);
+          failure.objectIssues=[...erasureIssues,failure.objectIssue];
+          failure.pageCount=entries.length;
+          throw failure;
+        }
+        const objects=erasureIssues.splice(firstIssue);
+        appearancePages.push({page:pageNumber,objects,foldedAnnotations:foldedAnnotationCount>0,
+          foldedAnnotationCount,flattenedObjects:annotations.length+objects.length});
+        pages.push(sheet(size,fallback));
+        continue;
+      }
+    }
     const page = sheet(size, paper, annotations.map(({item})=>item));
     const paperStyle = entry.sub(5).sub(3);
     const style = paperStyle.num(1);
@@ -676,6 +1002,14 @@ export async function importFreeNotes(files, name) {
     }
     pages.push(page);
   }
+  if (erasureIssues.length) {
+    const {page,type,reason} = erasureIssues[0];
+    const failure = objectFailure(page,type,reason);
+    failure.message += '。如需保留页面外观，请在自由笔记中将当前笔记导出为包含手写的 PDF，再上传该 PDF 进行转换。';
+    failure.objectIssues = erasureIssues;
+    failure.pageCount = entries.length;
+    throw failure;
+  }
   const model=documentModel(name,pages);
   const audio = new Map([...files].filter(([path, bytes]) =>
     path.startsWith(root+'Records/') && bytes.length && /[.](m4a|wav|caf|mp3|aac)$/i.test(path)));
@@ -697,48 +1031,22 @@ export async function importFreeNotes(files, name) {
   }
   for (const [path, bytes] of audio) model.recordings.push({name:path.split('/').at(-1),bytes});
   model.warnings = [];
+  if (appearancePages.length) {
+    model.appearancePages=appearancePages;
+    model.warnings.push('第 '+appearancePages.map(item=>item.page).join('、')+' 页使用提供的手写 PDF 整页保留外观，页内对象不可单独编辑');
+  }
   if (tapeCount) model.warnings.push(tapeCount+' 条自由笔记胶带无法点击揭开，未提供印花的胶带按纯色显示');
   return model;
-}
-
-function paintBounds(item) {
-  let left=Infinity, top=Infinity, right=-Infinity, bottom=-Infinity;
-  const include=([x,y])=>{
-    left=Math.min(left,x); top=Math.min(top,y);
-    right=Math.max(right,x); bottom=Math.max(bottom,y);
-  };
-  if (item.kind==='text' || item.kind==='image') {
-    const box=item.glyphBounds??item.rect;
-    if (!box) return null;
-    const [x,y,u,v]=box;
-    const angle=(item.rotation??0)*Math.PI/180;
-    const cx=(x+u)/2, cy=(y+v)/2;
-    for(const [px,py] of [[x,y],[x,v],[u,y],[u,v]]) {
-      include([cx+(px-cx)*Math.cos(angle)-(py-cy)*Math.sin(angle),
-        cy+(px-cx)*Math.sin(angle)+(py-cy)*Math.cos(angle)]);
-    }
-  } else {
-    for(const point of item.points??[]) include(point);
-    for(const command of item.path??[]) for(const point of command.points) include(point);
-    if(item.tapeRect) {
-      const [x,y,u,v]=item.tapeRect;
-      include([x,y]); include([u,v]);
-    }
-  }
-  const pad=item.width??0;
-  const bounds=[left-pad,top-pad,right+pad,bottom+pad];
-  return bounds.every(Number.isFinite)?bounds:null;
-}
-
-function mayOverlap(a,b) {
-  return !a || !b || (a[0]<=b[2] && a[2]>=b[0] && a[1]<=b[3] && a[3]>=b[1]);
 }
 
 export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=false} = {}) {
   // Use native template pages for the known legacy grid, with an independent
   // vector paper asset. Keep the PDF-backed route for general input documents.
+  const firstPage = model.pages[0];
   const customGrid = model.pages.every(page => page.paperTemplate === 'notability-legacy-grid' && !page.paper &&
-    page.size.every((value,i) => value === model.pages[0].size[i]));
+    page.paperBackgroundColor === firstPage.paperBackgroundColor &&
+    page.paperBackgroundOpacity === firstPage.paperBackgroundOpacity &&
+    page.size.every((value,i) => value === firstPage.size[i]));
   const doc=uuid(), asset=uuid(), ref=uuid(), root=doc+'.frnote/';
   const seconds=Math.floor(Date.now()/1000), now=f(1,seconds), width=customGrid ? model.pages[0].size[0] : 791;
   const pages=[], rows=[], ids=[], mapping=[], bands=new Map(), files=[];
@@ -771,8 +1079,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       trace.targetObjects.push({page:i+1,targetObjectId,kind});
     }
     const objectIndex=new Map(page.annotations.map((item,index)=>[item,index+1]));
-    function addStroke(ink) {
-      const original=ink.points===sourceItem.points ? sourceItem : ink;
+    function prepareStroke(ink) {
+      let gridAdjusted=false, penAdjusted=false;
       // FreeNotes 4.1 renders marker diameters 7.77 and 15.53 at about
       // 11.6 and 27 page units. Invert that response for open marker lines.
       const marker = ink.blend || (ink.shapeType === 'line' && ink.opacity < 0.99);
@@ -785,7 +1093,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           // In FreeNotes 4.1 tool 4 tints intersecting handwriting even when
           // stored first. Use the same translucent ink as snapped highlights.
           ink = {...ink,width,widthFactors,blend:ink.blend && ink.opacity >= 0.99};
-          adjustedStrokes++;
+          gridAdjusted=true;
         }
       }
       // FreeNotes 4.1 pen swatches: 2.5, 2.85 and 3.5 canvas units
@@ -796,18 +1104,18 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       // 2.26 stored units give a visible floor of about 0.52 canvas units.
       const goodPen=['goodnotes','starnote'].includes(model.sourceFormat) && !ink.freeTape && !customGrid && pen && (!ink.brush || ink.brush==='fine-pen');
       if (goodPen && ink.brush) ink={...ink,brush:undefined};
-      if (ink.brush) mappedBrushes++;
-      if (original.brush) brushChanges.push({page:i+1,object:objectIndex.get(sourceItem),
-        from:original.brush,to:ink.freeTape?'tape':ink.blend?'highlighter':ink.brush??'standard-ink'});
-      const minimum=goodPen ? 2.26 : marginPen ? 2.3 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER : 0.01;
+      // FreeNotes macOS width swatches at 119%: 1.8 is barely visible and
+      // 2.1 is distinguishable for standard ink. Leave thin tips on otherwise
+      // visible strokes and keep native FreeNotes imports at their own widths.
+      const entirelyThinStandardInk = Boolean(model.sourceFormat) && model.sourceFormat !== 'freenotes' &&
+        !customGrid && pen && !ink.brush && !ink.freeTape && ink.kind === 'stroke' && ink.width * scale < 2.1;
+      const minimum=goodPen ? 2.26 : marginPen ? 2.3 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER :
+        entirelyThinStandardInk ? 2.1 : 0.01;
       if(marginPen || goodPen) {
         const encode=d=>Math.max(minimum,d,2+d/2);
         const peak=ink.width*scale, encoded=encode(peak);
         const factors=ink.widthFactors?.map(f=>encode(peak*f)/encoded);
-        if(encoded!==peak || factors?.some((f,i)=>Math.abs(f-ink.widthFactors[i])>1e-9)) {
-          if (goodPen) adjustedStrokes++;
-          else calibratedMarginStrokes++;
-        }
+        penAdjusted=encoded!==peak || Boolean(factors?.some((f,i)=>Math.abs(f-ink.widthFactors[i])>1e-9));
         ink={...ink,width:encoded/scale,widthFactors:factors};
       }
       // A 21-unit tape swatch spans 38 canvas units in FreeNotes 4.1.
@@ -817,35 +1125,96 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         const width=diameter(ink.width);
         ink={...ink,width,widthFactors:ink.widthFactors?.map(f=>diameter(ink.width*f)/width)};
       }
-      const snap=model.sourceFormat==='starnote'?freeSnap(ink,scale):undefined;
-      if(snap) nativeShapes++;
-      else if(model.sourceFormat==='starnote' && ink.sourceType===40) ink=preserveStarCorners(ink,scale);
       const peak=ink.widthFactors?.reduce((max,factor)=>Math.max(max,factor),0);
       const encoded=peak>0?{...ink,width:Math.max(ink.width,minimum/peak/scale)}:ink;
+      return {ink,encoded,peakDiameter:Math.max(minimum/scale,encoded.width*(peak??1)),
+        minimum,entirelyThinStandardInk,gridAdjusted,penAdjusted,goodPen,marginPen};
+    }
+    function addStroke(candidate) {
+      const original=candidate.points===sourceItem.points ? sourceItem : candidate;
+      let {ink,encoded,minimum,entirelyThinStandardInk,gridAdjusted,penAdjusted,goodPen,marginPen}=prepareStroke(candidate);
+      if (gridAdjusted) adjustedStrokes++;
+      if (penAdjusted && goodPen) adjustedStrokes++;
+      else if (penAdjusted && marginPen) calibratedMarginStrokes++;
+      if (ink.brush) mappedBrushes++;
+      if (original.brush) brushChanges.push({page:i+1,object:objectIndex.get(sourceItem),
+        from:original.brush,to:ink.freeTape?'tape':ink.blend?'highlighter':ink.brush??'standard-ink'});
+      const snap=model.sourceFormat==='starnote' || ink.goodnotesStraight?freeSnap(ink,scale):undefined;
+      if(snap && sourceItem.kind==='stroke') nativeShapes++;
+      const previousWidthChanges=widthChanges.length;
       recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,encoded,minimum/scale);
+      if (entirelyThinStandardInk && minimum===2.1 && widthChanges.length>previousWidthChanges) {
+        widthChanges.at(-1).calibration={
+          sourceFormat:model.sourceFormat,targetFormat:'freenotes',targetBrush:'standard-ink',
+          canvasUnitsPerPoint:scale,minimumCanvasWidth:minimum,
+          evidence:model.sourceFormat==='note'?'macos-sample-visible-and-whole-stroke-erase':'extrapolated-from-notability-sample',
+        };
+      }
+      // Report width changes at source points before inserting interpolated corner samples.
+      if(ink.goodnotesStraight || (!snap && model.sourceFormat==='starnote' && ink.sourceType===40)) ink=preserveStarCorners(ink,scale);
       addNative(snap?'shape':ink.freeTape?'tape':'stroke', key=>freeStrokeObject(ink,scale,id,now,entries.length,minimum,snap,key));
       strokeCount++;
+    }
+    function strokeCandidates(item) {
+      if (model.sourceFormat==='starnote' && item.tapePattern) {
+        if (!nativeTape) return tapePaths(item);
+        const body=item.tapeRect?tapePaths({...item,tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'})[0]:item;
+        return [{...body,freeTape:true,tapePattern:item.tapePattern}];
+      }
+      if (item.behindContent || (model.extractedPdf && item.opacity<.99)) {
+        // FreeNotes highlighter paints over text regardless of archive order.
+        // A translucent pen follows object order and paints about twice its
+        // stored diameter, minus roughly four canvas units.
+        const encoded=diameter=>Math.min(diameter,(diameter+4/scale)/2);
+        const width=encoded(item.width);
+        const widthFactors=item.widthFactors?.map(factor=>encoded(item.width*factor)/width);
+        return [{...item,width,widthFactors,blend:false}];
+      }
+      if (model.sourceFormat==='hinote' && !item.brush && item.opacity<.99) {
+        // Tool 2 paints 1.5 times the encoded width (see displayPaths).
+        return [{...item,width:item.width/1.5}];
+      }
+      return [item];
     }
     const underlay = customGrid ? isUnderlay : item => item.behindContent === true;
     const annotations = [...page.annotations.filter(underlay), ...page.annotations.filter(item => !underlay(item))];
     const planned = annotations.map(item => {
       const dimensions = item.kind === 'image' ? imageSize(item.bytes) : null;
       const forcePdf = vectorShapes && !customGrid && item.kind === 'shape';
-      const partial = !forcePdf && item.kind === 'shape' ? nativePaths(item) : null;
+      let partial = null;
+      if (!forcePdf && item.kind === 'shape') {
+        const thinNotabilityLine = model.sourceFormat==='note' && !customGrid &&
+          item.shapeType==='line' && item.points.length===2 && !item.closed && !item.path &&
+          !item.fillOpacity && !item.blend && !item.brush && item.opacity>=.99 &&
+          item.width>0 && item.width*scale<2.1 && (!item.line || item.line==='solid');
+        // Keep the two endpoints for thin Notability lines saved after erasing or moving ink.
+        partial = thinNotabilityLine ? [{...item,kind:'stroke',line:'solid',widthFactors:[1,1]}] : nativePaths(item);
+      }
       const canLift = !forcePdf && (partial?.length || dimensions ||
         (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && item.line === 'solid'));
       return {item,dimensions,partial,canLift};
     });
     // Keep editable objects unless moving them above a later PDF object
-    // could change what is visible. Include dependencies transitively.
+    // could change what is visible. Use the planned native width and keep
+    // the original bounds for anything that falls back to PDF.
     const pdfBounds=[];
     let comparisons=0;
     if (!customGrid) for(let index=planned.length-1;index>=0;index--) {
       const entry=planned[index];
       const bounds=paintBounds(entry.item);
-      entry.pdf=!entry.canLift || pdfBounds.some(later=>++comparisons>100000 || mayOverlap(bounds,later));
+      const candidates=entry.canLift && pdfBounds.length ?
+        entry.partial ?? (entry.item.kind==='stroke' ? strokeCandidates(entry.item) : []) : [];
+      const nativeBounds=candidates.map(candidate=>{
+        const {ink,peakDiameter}=prepareStroke(candidate);
+        return paintBounds({...ink,width:peakDiameter});
+      });
+      entry.pdf=!entry.canLift || pdfBounds.some(later=>++comparisons>100000 ||
+        mayOverlap(bounds,later) || nativeBounds.some(native=>++comparisons>100000 || mayOverlap(native,later)));
       if(entry.pdf) pdfBounds.push(bounds);
     }
+    const columns=model.sourceFormat==='goodnotes' ? planned.filter(({item,pdf})=>
+      !pdf && item.kind==='text' && !item.positionedLine && !item.rotation).map(({item})=>item.rect) : [];
+    let previousRow;
     for (const {item,dimensions,partial,canLift,pdf} of planned) {
       sourceItem=item;
       const order = entries.length;
@@ -869,32 +1238,34 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       }
       if (item.kind === 'text' && item.text?.length) {
         // Allow space for fallback glyphs without moving the label anchor.
-        const caption=model.sourceFormat==='starnote' ? {...item,
+        let caption=model.sourceFormat==='starnote' ? {...item,
           wrappingWidth:item.rect[2]-item.rect[0]+(item.sourceType===45 ? 0 : item.fontSize*(item.sourceGroup ? .36 : .75)),
           minFreeNotesHeight:item.sourceGroup ? item.rect[3]-item.rect[1]+item.fontSize*.65 : item.fontSize*1.5} : item.pdfCid ? {...item,wrappingWidth:item.rect[2]-item.rect[0]+item.fontSize+6/scale} : item;
-        addNative('text',key=>freeTextArchive(caption,scale,id,seconds,order,model.sourceFormat==='marginpkg'&&item.pdfCid,key));
+        if(model.sourceFormat==='goodnotes' && item.positionedLine){
+          // A tall heading can occupy the blank leading above the next row.
+          // Reduce the single-line leading and its upward offset together:
+          // FreeNotes places the baseline relative to the bottom of the line.
+          if(previousRow && previousRow.fontSize>item.fontSize &&
+              Math.abs(previousRow.rect[3]-item.rect[1])<.01 &&
+              Math.abs(previousRow.rect[0]-item.rect[0])<.01 &&
+              !item.rotation && !item.backgroundColor && !item.text.includes('\n') &&
+              item.lineHeight>item.fontSize*1.4 && !fallbackGlyph.test(item.text) &&
+              !item.runs?.some(r=>r.fontSize>item.fontSize)){
+            const natural=item.fontSize*1.4;
+            const layout=goodnotesTextLayout(item,scale,(item.rect[2]-item.rect[0])*scale,width,columns);
+            if(layout.fitsRow) caption={...item,lineHeight:natural,
+              rect:[item.rect[0],item.rect[1],item.rect[2],item.rect[1]+natural]};
+          }
+          previousRow=item;
+        }
+        addNative('text',key=>freeTextArchive(caption,scale,id,seconds,order,model.sourceFormat==='marginpkg'&&item.pdfCid,key,model.sourceFormat==='goodnotes'?width:0,columns,height));
         nativeText++;
         boxCount++;
       } else if (item.kind === 'stroke' && item.line === 'solid') {
-        // The FreeNotes highlighter renders over text even if stored first.
-        // Translucent pen strokes follow object order and retain their paths.
-        if(model.sourceFormat==='starnote' && item.tapePattern) {
-          if(nativeTape){
-            const body=item.tapeRect?tapePaths({...item,tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'})[0]:item;
-            addStroke({...body,freeTape:true,tapePattern:item.tapePattern});
-            nativeTapes++;
-          }else for(const path of tapePaths(item)) addStroke(path);
-        } else if (item.behindContent || (model.extractedPdf && item.opacity<.99)) {
-          // On the FreeNotes canvas, a broad translucent stroke paints close
-          // to twice its stored diameter, minus roughly four canvas units.
-          const encoded = diameter => Math.min(diameter,(diameter+4/scale)/2);
-          const width = encoded(item.width);
-          const widthFactors = item.widthFactors?.map(factor=>encoded(item.width*factor)/width);
-          addStroke({...item,width,widthFactors,blend:false});
-        } else if (model.sourceFormat==='hinote' && !item.brush && item.opacity<.99) {
-          // Tool 2 paints 1.5 times the encoded width (see displayPaths).
-          addStroke({...item,width:item.width/1.5});
-        } else addStroke(item);
+        for (const candidate of strokeCandidates(item)) {
+          addStroke(candidate);
+          if (candidate.freeTape && model.sourceFormat==='starnote' && item.tapePattern && nativeTape) nativeTapes++;
+        }
         nativeStrokes++;
       } else if (dimensions) {
         addNative('image',key=>freeImageObject(item,dimensions,scale,id,seconds,order,imageAssets,key));
