@@ -937,6 +937,26 @@ test('StarNote writes a filled triangle and an outlined rectangle as independent
     {objectIssue:{page:1,type:'stroke',object:1,sourceObjectId:pencil.id,reason:'无法在合入 PDF 底图时保留此对象的外观或层级'}});
 });
 
+test('StarNote reads back an unfilled native line as type 40 geometry',async()=>{
+  const line={kind:'shape',shapeType:'line',points:[[10,15],[70,32]],closed:false,width:2,
+    color:'#415263',opacity:1,fill:'#000000',fillOpacity:0};
+  const model=documentModel('Line',[sheet([120,100],null,[line])]);
+  const {verifyExportReadback}=await import('../src/converter.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const out=await exportStarNote(model);
+  const [page]=(await importStarNote(await unzip(out.bytes),model.name)).pages;
+  assert.equal(page.annotations.length,1);
+  const [actual]=page.annotations;
+  assert.equal(actual.sourceType,40);
+  assert.equal(actual.starGeometry,'line');
+  assert.equal(actual.sourceId,out.objectEncoding[0].targetObjects[0].targetObjectId);
+  assert.ok(Math.abs(actual.width-line.width)<1e-5);
+  const {shapeComparison:comparison}=await verifyExportReadback(out.bytes,'starnote',model.name,model,out.objectEncoding,out.pdfBackgrounds);
+  assert.equal(comparison.comparedRecords,1);
+  assert.equal(comparison.geometryMismatches,0);
+  assert.equal(comparison.attributeMismatches,0);
+});
+
 test('StarNote to Notability preserves native polygon fill, border and layer order',async()=>{
   const {exportStarNote}=await import('../src/starnote-export.js');
   const {importNotability}=await import('../src/notability.js');

@@ -196,7 +196,9 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     const actual=candidates.length===1 ? candidates[0] : undefined;
     const snappedShape=target==='freenotes' && record.kind==='shape' &&
       actual?.kind==='stroke' && actual.freeNotesSnappedGeometry===true;
-    if (!actual || (actual.kind!==record.kind && !snappedShape) || isNativeTape(target,actual) ||
+    const starShapePath=target==='starnote' && record.kind==='shape' && actual?.kind==='stroke' &&
+      actual.sourceType===40 && Boolean(actual.starGeometry);
+    if (!actual || (actual.kind!==record.kind && !snappedShape && !starShapePath) || isNativeTape(target,actual) ||
         (record.kind==='stroke' && actual.freeNotesSnappedGeometry===true)) {
       objectIssues.push({...record,reason:candidates.length>1?'回读发现多个同 ID 的笔迹或图形对象':actual?'回读对象类型与导出记录不一致':'未在导出笔记的对应页回读到此对象'});
       continue;
@@ -218,19 +220,21 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       const pointsMatch=sourcePoints && targetPoints && sourcePoints.length===targetPoints.length &&
         sourcePoints.every((point,index)=>point.length===targetPoints[index].length &&
           point.every((value,axis)=>numericClose(value,targetPoints[index][axis])));
-      const shapeProperties=[['closed',original?.closed??!!original?.starGeometry,actual.closed??false],
+      const unpaintedFill=starShapePath && (original?.fillOpacity??(original?.fill?1:0))===0;
+      const shapeProperties=[['closed',original?.closed??Boolean(original?.starGeometry && original.starGeometry!=='line'),actual.closed??false],
         ['color',original?.color??'#000000',actual.color??'#000000'],['opacity',original?.opacity??1,actual.opacity??1],
-        ['fill',original?.fill,actual.fill],['fillOpacity',original?.fillOpacity,actual.fillOpacity],
+        ...(!unpaintedFill ? [['fill',original?.fill,actual.fill],['fillOpacity',original?.fillOpacity,actual.fillOpacity]] : []),
         ['line',original?.line??'solid',actual.line??'solid'],['blend',!!original?.blend,!!actual.blend],
         ['shadow',original?.shadow,actual.shadow],['behindContent',!!original?.behindContent,!!actual.behindContent],
         ['width',original?.width,actual.width]];
       const mappedShapeType=original?.shapeType??original?.starGeometry;
-      if (mappedShapeType!==undefined) shapeProperties.push(['shapeType',mappedShapeType,actual.shapeType]);
+      if (mappedShapeType!==undefined) shapeProperties.push(['shapeType',mappedShapeType,actual.shapeType??actual.starGeometry]);
       const differences=shapeProperties.flatMap(([property,before,after])=>{
         const equal=typeof before==='number' && typeof after==='number'?numericClose(before,after):before===after;
         return equal?[]:[{property,before,after}];
       });
-      const geometryCompared=original?.kind==='shape' && actual.kind==='shape' &&
+      const geometryCompared=(original?.kind==='shape' || (starShapePath && original?.starGeometry)) &&
+        (actual.kind==='shape' || starShapePath) &&
         Array.isArray(original.points) && Array.isArray(actual.points);
       if (geometryCompared) {
         shapeComparison.comparedRecords++;
