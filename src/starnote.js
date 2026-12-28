@@ -251,6 +251,10 @@ async function addObject(row,page,files,root,points,warnings) {
       target.push({kind:'image',starTagPlate:true,rect:rect.map(q=>q*scale),bytes:await backplate(0xffffeb40,(u-x)/(v-y))});
       warnings.add('标签转为普通文字');
     }
+    // Recognized characters store the visible ink color separately from the text default.
+    const inkColor=type===48 && alpha(row.num(23)) ? row.num(23) : color;
+    const face=type===48 && typeof style.fontFace==='string' ?
+      style.fontFace.split(/[/\\]/).pop().replace(/\.(ttf|otf|ttc)$/i,'') : '';
     let fontSize=tag?30:style.textSize;
     if (type===48 || link) {
       const [x,y,u,v]=rect;
@@ -261,7 +265,8 @@ async function addObject(row,page,files,root,points,warnings) {
       warnings.add(link?'笔记链接转为标题文字，未保留跳转':'手写识别文字转为普通文字，字体和间距可能有差异');
     }
     target.push({kind:'text',text,rect:rect.map(v=>v*scale),fontSize:fontSize*scale,
-      fontKey:tag || type===48 || link?'PingFangSC-Regular':style.fontFace,color:tag?'#bd9c28':hexColor(color),opacity:tag?1:alpha(color),
+      fontKey:face || (tag || type===48 || link?'PingFangSC-Regular':style.fontFace),
+      color:tag?'#bd9c28':hexColor(inkColor),opacity:tag?1:alpha(inkColor),
       bold:!!style.textBold,italic:!!style.textItalic,underline:!!style.textUnderline,align:tag?'center':'left',
       ...(tag?{starTag:{data:tagData,style,matrix:[a,b,c,d,e,f],color}}:{})});
   } else if (type===298997141) {

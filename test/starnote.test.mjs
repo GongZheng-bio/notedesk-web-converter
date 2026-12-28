@@ -1374,3 +1374,15 @@ test('StarNote ignores stale deleted page IDs and resolves cross-page excerpts i
     objectIssue:{page:1,type:'StarNote 对象 2000',sourceObjectId:'missing',reason:'跨页引用未找到对应图片'},
   });
 });
+
+test('StarNote recognition uses glyph color and strips device paths from font names',async()=>{
+  const info=field(1,concat([field(12,jsonBytes({pageInfoMap:{p:{width:2100,height:2970}}})),field(20,jsonBytes({pageNameList:['p']}))]));
+  const glyph=(id,color)=>field(1,concat([field(1,id),field(4,0xff000000),field(12,48),
+    field(7,jsonBytes({left:10,top:30,right:60,bottom:35})),field(10,'一'),
+    field(9,jsonBytes({textSize:60,fontFace:'font/测试楷体.ttf'})),field(23,color)]));
+  const model=await importStarNote(new Map([['doc/note/pb/note_info',info],
+    ['doc/shape/p#key#1.zip',zipStore([['p',concat([glyph('red',0xffb33333),glyph('blue',0xff2b4faf),glyph('default',0)])]])]]),'glyph');
+  const items=model.pages[0].annotations;
+  assert.deepEqual(items.map(a=>a.color),['#b33333','#2b4faf','#000000']);
+  assert.ok(items.every(a=>a.fontKey==='测试楷体' && a.opacity===1));
+});

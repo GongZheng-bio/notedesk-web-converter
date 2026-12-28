@@ -25,9 +25,42 @@ function penCode(ink,sourceFormat) {
 
 const hasTextAlignment=item=>item.kind==='text' && item.align && item.align!=='left';
 function canWriteText(item) {
+  // A StarNote recognition box bounds the painted glyph, not a Huawei text frame.
+  if (item.sourceType===48 && typeof OffscreenCanvas!=='undefined') return false;
   return item.kind==='text' && item.text && item.fontSize>0 && !item.backgroundColor &&
     !item.runs?.length && !item.bold && !item.italic && !item.underline &&
     !item.strikethrough && !hasTextAlignment(item) && (item.opacity??1)===1;
+}
+
+// Some Huawei renderers stamp the individual samples. Keep adjacent stamps
+// overlapping within each freehand stroke, including at pressure transitions.
+function sampleHandwriting(ink, budget) {
+  const {points,width,widthFactors}=ink;
+  const steps=new Uint32Array(points.length);
+  let count=points.length;
+  for (let i=1;i<points.length;i++) {
+    const [x,y]=points[i-1], [u,v]=points[i];
+    const diameter=width*Math.min(widthFactors?.[i-1]??1,widthFactors?.[i]??1);
+    const n=Math.max(1,Math.ceil(Math.hypot(u-x,v-y)/Math.max(.05,.65*diameter)));
+    count+=n-1;
+    if (count>100000 || count-points.length>budget.extra) return ink;
+    steps[i]=n;
+  }
+  if (count===points.length) return ink;
+  budget.extra-=count-points.length;
+  const dense=[points[0]], factors=[widthFactors?.[0]??1];
+  for (let i=1;i<points.length;i++) {
+    const [x,y]=points[i-1], [u,v]=points[i];
+    const a=widthFactors?.[i-1]??1, b=widthFactors?.[i]??1;
+    for (let j=1;j<steps[i];j++) {
+      const t=j/steps[i];
+      dense.push([x+(u-x)*t,y+(v-y)*t]);
+      factors.push(a+(b-a)*t);
+    }
+    dense.push(points[i]);
+    factors.push(b);
+  }
+  return {...ink,points:dense,widthFactors:factors};
 }
 
 function pencil(paths,width,now) {
@@ -60,6 +93,7 @@ function pencil(paths,width,now) {
       f(p,ink.points[j][0]*scale);f(p+4,ink.points[j][1]*scale);u(p+8,8*j);
       f(p+12,ink.widthFactors?.[j]??1);f(p+20,.8);
       u(p+28,j===0?4:j===n-1?5:6);
+      f(p+32,j); // Native v65538 uses a float sample index ending at the header's n-1.
     }
   }
   u(p,40);u(p+4,3);u(p+8,65536);uid(p+16);
@@ -148,13 +182,16 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
   files.push([notesId+'.jhinote',await gzip({customNoteContent,fileList})]);
   let nativeText=0,nativeImages=0,nativeStrokes=0,fontSubstitutions=0;
   const objectEncoding=[], brushChanges=[];
+  const originalPoints=pages.reduce((n,page)=>page.paths.reduce((sum,p)=>sum+p.ink.points.length,n),0);
+  const budget={extra:Math.max(0,4000000-originalPoints)};
   for(const [i,{background,paths,elements,strokeCount,orderFallback}] of pages.entries()) {
     const sourcePage=model.pageOrder[i];
     const traces=new Map();
     for (const [index,item] of model.pages[sourcePage-1].annotations.entries()) {
       const trace={page:i+1,sourcePage,modelObject:index+1,sourceObjectId:item.sourceId,
         modelKind:item.kind,method:'pdf-background',targetObjects:[],appVerification:'not-tested'};
-      if (item.airbrush) trace.reason='PDF 底图保留喷枪渐变';
+      if (item.sourceType===48 && item.kind==='text' && !canWriteText(item)) trace.reason='识别单字按原位置绘入底图，避免文字框裁切';
+      else if (item.airbrush) trace.reason='PDF 底图保留喷枪渐变';
       else if (item.blend) trace.reason='PDF 底图保留笔迹混合模式';
       else if (orderFallback?.has(item)) trace.reason='保留遮挡顺序';
       else if (hasTextAlignment(item)) trace.reason='华为原生文本未支持源对齐方式，使用 PDF 底图';
@@ -182,6 +219,9 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
         if (sourceBrush && (sourcePen===undefined?sourceBrush!==brush:sourcePen!==pen)) {
           brushChanges.push({page:i+1,object:traces.get(source).modelObject,sourceObjectId:source.sourceId,
             targetObjectId,from:sourceBrush,to:brush,penCode:pen});
+        }
+        if (model.sourceFormat==='starnote' && [2,5,15,46,47,49].includes(source.sourceType) && source.line==='solid') {
+          ink=sampleHandwriting(ink,budget);
         }
         return {ink,targetObjectId,pen};
       });
@@ -223,11 +263,13 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
     files.push(['pages/'+notePageId+'.jhinote',await gzip({customNotePageContent:page,fileList:list})]);
   }
   files.push(['custom_md.jhinote',await gzip({customMdContents})]);
+  const glyphCount=pages.reduce((n,p)=>n+p.background.annotations.filter(a=>a.kind==='text' && a.sourceType===48).length,0);
   const airbrushCount=pages.reduce((count,page)=>count+page.background.annotations.filter(item=>item.airbrush).length,0);
   const orderCount=pages.reduce((count,page)=>count+(page.flattenedForOrder??0),0);
   return {bytes:await zipCompact(files),nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,
     fontSubstitutions,approximateObjects:nativeText,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
     warnings:[...warnings,...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
+      ...(glyphCount?[glyphCount+' 个手写识别文字已绘入底图，不能单独编辑']:[]),
       ...(airbrushCount?[airbrushCount+' 条喷枪笔迹以 PDF 底图保留渐变外观']:[]),
       ...(orderCount?[orderCount+' 个可写入原生层的对象合入 PDF 底图以保留遮挡顺序']:[]),
       ...(!thumbnails?['未生成华为页面缩略图']:[]),'实验格式，尚未在华为设备验证。特殊笔刷、文字与层次可能变化，请保留原件']};

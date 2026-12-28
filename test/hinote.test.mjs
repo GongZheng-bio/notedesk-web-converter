@@ -422,3 +422,30 @@ test('referenced Huawei M4A is opt-in and copied byte-for-byte to Notability',as
     if(includeRecordings) assert.ok(audio.equals(matches[0][1]));
   }
 });
+
+test('StarNote handwriting keeps pressure, endpoints and separate strokes with continuous Huawei samples',async()=>{
+  const {stroke,sheet,documentModel}=await import('../src/model.js');
+  const line={...stroke([[10,20],[15,22],[17,20]],[.2,1,.4],'#cc0022',1),sourceType:5};
+  const geometry={...stroke([[20,20],[25,20]],[.4,.4],'#000000',1),sourceType:40};
+  const model={...documentModel('Ink',[sheet([600,800],null,[line,geometry])]),sourceFormat:'starnote'};
+  for(const editableHiNote of [true,false]) {
+    const out=await exportHiNote(model,{editableHiNote});
+    const files=await unzip(out.bytes);
+    const bytes=[...files].find(([p])=>p.endsWith('.bin'))[1];
+    const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
+    const saved=(await importHiNote(files,'Ink')).pages[0].annotations;
+    assert.equal(saved.length,2);
+    const [ink,edge]=saved;
+    assert.equal(edge.points.length,2);
+    assert.equal(ink.color,line.color);
+    assert.ok(ink.points.length>3);
+    for(const [i,[x,y]] of ink.points.entries()) {
+      assert.equal(view.getFloat32(136+184+i*36+32),i);
+      if(i) assert.ok(Math.hypot(x-ink.points[i-1][0],y-ink.points[i-1][1])<=.651*ink.width*Math.min(ink.widthFactors[i],ink.widthFactors[i-1]));
+    }
+    line.points.forEach(([x,y],i)=>{
+      const j=ink.points.findIndex(([u,v])=>Math.hypot(x-u,y-v)<1e-4);
+      assert.ok(Math.abs(ink.width*ink.widthFactors[j]-line.width*line.widthFactors[i])<1e-5);
+    });
+  }
+});

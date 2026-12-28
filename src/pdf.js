@@ -569,14 +569,26 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
               if (typeof OffscreenCanvas !== 'undefined') {
                 const canvas=new OffscreenCanvas(1,1), ctx=canvas.getContext('2d');
                 const textWidth=right-left, textHeight=bottom-top;
-                const scale=Math.min(2,4096/Math.max(textWidth,textHeight),Math.sqrt(750000/(textWidth*textHeight)));
-                canvas.width=Math.max(1,Math.ceil(textWidth*scale)); canvas.height=Math.max(1,Math.ceil(textHeight*scale));
+                const glyph=ink.sourceType===48 && Array.from(ink.text).length===1 && ink.text.trim() && !ink.runs?.length;
+                const scale=Math.min(glyph?6:2,4096/Math.max(textWidth,textHeight),Math.sqrt(750000/(textWidth*textHeight)));
+                canvas.width=Math.max(glyph?4:1,Math.ceil(textWidth*scale)); canvas.height=Math.max(glyph?4:1,Math.ceil(textHeight*scale));
                 if (!ctx) throw Error('浏览器无法绘制文字');
                 ctx.scale(scale,scale);
                 ctx.textBaseline='alphabetic';
                 ctx.fillStyle=color;
                 const paragraphs=ink.text.replaceAll('\r','').split('\n');
-                if(ink.runs?.length) {
+                if (glyph) {
+                  // The source rectangle measures the glyph itself, including very flat marks like 一.
+                  const face=String(ink.fontKey??'').replace(/[^\p{L}\p{N} _-]/gu,'');
+                  const fallback=/楷|板书/.test(face)?'"Kaiti SC", KaiTi, STKaiti, serif':/宋/.test(face)?'"Songti SC", SimSun, serif':'"PingFang SC", sans-serif';
+                  ctx.font=(ink.italic?'italic ':'')+(ink.bold?'bold ':'')+'128px '+(face?'"'+face+'", ':'')+fallback;
+                  const metrics=ctx.measureText(ink.text);
+                  const gw=metrics.actualBoundingBoxLeft+metrics.actualBoundingBoxRight;
+                  const gh=metrics.actualBoundingBoxAscent+metrics.actualBoundingBoxDescent;
+                  if (!(gw>0 && gh>0)) throw Error('无法测量手写识别文字');
+                  ctx.setTransform((canvas.width-1)/gw,0,0,(canvas.height-1)/gh,.5,.5);
+                  ctx.fillText(ink.text,metrics.actualBoundingBoxLeft,metrics.actualBoundingBoxAscent);
+                } else if(ink.runs?.length) {
                   drawRichText(ctx,ink,textWidth,textHeight);
                 } else {
                   function wrap(fontSize) {
