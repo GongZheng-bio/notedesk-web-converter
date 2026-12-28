@@ -2,8 +2,8 @@ import {concat,crc32,jsonBytes,zipCompact,zipStore} from './archive.js';
 import {field,uuid} from './wire.js';
 import {dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sheet} from './model.js';
 import {imageSize} from './image-size.js';
-import {foldPdfAnnotationAppearances,makePdf,pageSize,pdfLinkTargetPages,readPdf,samePdfPage} from './pdf.js';
-import {PDFArray,PDFName,PDFRawStream,decodePDFRawStream} from './vendor/pdf-lib.mjs';
+import {foldPdfAnnotationAppearances,isBlankPdfContent,makePdf,pageSize,pdfLinkTargetPages,readPdf,samePdfPage} from './pdf.js';
+import {PDFName} from './vendor/pdf-lib.mjs';
 
 const units=254/72;
 const json=(key,value)=>field(key,jsonBytes(value));
@@ -429,16 +429,7 @@ function isBlankLinkTargetPaper(paper) {
   const page=paper.pdf.getPage(paper.index), media=page.getMediaBox(), crop=page.getCropBox();
   if (page.node.Annots()?.size() || page.getRotation().angle!==0 || media.x!==0 || media.y!==0 ||
       Object.keys(media).some(key=>media[key]!==crop[key])) return false;
-  const content=page.node.Contents();
-  const streams=content instanceof PDFArray ? content.asArray() : content ? [content] : [];
-  return streams.every(ref=>{
-    const stream=paper.pdf.context.lookup(ref);
-    if (!(stream instanceof PDFRawStream)) return false;
-    try {
-      const tokens=new TextDecoder().decode(decodePDFRawStream(stream).decode()).trim().split(/\s+/);
-      return tokens.every(token=>token==='' || token==='q' || token==='Q' || token==='cm' || /^[-+]?\d*\.?\d+$/.test(token));
-    } catch { return false; }
-  });
+  return isBlankPdfContent(page);
 }
 
 async function goodNotesTapeAppearance(model, appearancePdf) {
@@ -471,12 +462,12 @@ async function goodNotesTapeAppearance(model, appearancePdf) {
       currentPage=index+1;
       if (page.paper && await samePdfPage(page.paper,pdf,index)) throw Error('提供的 PDF 对应页与原底图相同');
       const reference=pdf.getPage(index);
-      const content=reference.node.Contents();
+      const blankContent=isBlankPdfContent(reference);
       // The supplied PDF was loaded for this conversion. Keep its page references
       // intact so the background writer can resolve destinations across pages.
       const foldedAnnotationCount=reference.node.Annots()?.size()
         ? foldPdfAnnotationAppearances(reference,undefined,{preserveLinks:true}) : 0;
-      if (!(content && (content.size?.()??1)>0) && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
+      if (blankContent && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
       pages[physical-1]={...sheet(page.size,{pdf,index}),links:page.links};
       appearancePages.push({page:currentPage,objects,foldedAnnotationCount,flattenedObjects:page.annotations.length});
     }

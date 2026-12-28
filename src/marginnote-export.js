@@ -1,5 +1,5 @@
 import md5 from './vendor/md5.js';
-import {makePdf} from './pdf.js';
+import {makePdfWithLinkReport} from './pdf.js';
 import {zipCompact} from './archive.js';
 
 const now = () => Date.now() / 1000 - 978307200;
@@ -46,7 +46,7 @@ function insert(db, table, columns, values) {
 }
 
 export async function exportMarginNote(model, {title = model.name} = {}) {
-  const pdf = await makePdf(model);
+  const {bytes:pdf,omittedLinks,omittedPageLinks,warnings}=await makePdfWithLinkReport(model);
   const bytes = new Uint8Array(pdf);
   const short = md5hex(bytes);
   const long = short;
@@ -84,5 +84,5 @@ export async function exportMarginNote(model, {title = model.name} = {}) {
   const pdfName = `${folder}/${title}.pdf`;
   const dbName = `${folder}/${title}.marginnotes`;
   const archive = await zipCompact([[pdfName,bytes],[dbName,database]]);
-  return {bytes:archive,nativeCards,flattenedObjects,warnings:['MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
+  return {bytes:archive,nativeCards,flattenedObjects,omittedLinks,omittedPageLinks,warnings:[...warnings,'MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
 }

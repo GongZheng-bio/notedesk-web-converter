@@ -6,16 +6,63 @@ const starIndex = path => path.endsWith('/note/pb/note_info');
 const starPayload = path => /^[^/]+\.note$/i.test(path);
 const sessionPath = path => !path.startsWith('__MACOSX/') && /(^|\/)session\.plist$/i.test(path);
 
-export function readStarPageIndex(bytes) {
-  const info = new Wire(bytes).sub(1);
-  const ids = JSON.parse(info.text(20)).pageNameList;
-  const sizes = JSON.parse(info.text(12)).pageInfoMap;
-  if (!Array.isArray(ids) || !ids.length || ids.length > 3000 || new Set(ids).size !== ids.length ||
-      !sizes || !ids.every(id => typeof id === 'string' && id && Object.hasOwn(sizes, id) &&
-        [sizes[id]?.width, sizes[id]?.height].every(n => Number.isFinite(n) && n > 0))) {
-    throw Error('StarNote 页序或页面尺寸无效');
+// Resolve the latest virtual page revision before looking up its resource.
+function virtualPageIndex(files,root) {
+  const index=new Map();
+  const prefix=root+'virtual/page/pb/';
+  for (const [path,bytes] of files) {
+    if (!path.startsWith(prefix) || path.slice(prefix.length).includes('/')) continue;
+    for (const raw of new Wire(bytes).all(1)) {
+      const row=new Wire(raw);
+      const id=row.text(1);
+      if (id && (!index.has(id) || row.num(3)>=index.get(id).num(3))) index.set(id,row);
+    }
   }
-  return {ids, sizes};
+  return index;
+}
+
+function dimension(value) {
+  const n = typeof value === 'string' ? Number(value) : value;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function virtualSize(row) {
+  if (!row || row.num(5)) return;
+  for (const key of [6,7,8]) {
+    const rect = JSON.parse(row.text(key) || 'null');
+    if (!rect) continue;
+    const {left=0,top=0,right,bottom} = rect;
+    if (![left,top,right,bottom].every(Number.isFinite)) continue;
+    const width = dimension(right-left), height = dimension(bottom-top);
+    if (width && height) return {width,height};
+  }
+}
+
+export function readStarPageIndex(bytes, virtualPages = new Map()) {
+  const info = new Wire(bytes).sub(1);
+  let ids = JSON.parse(info.text(20) || '{}')?.pageNameList;
+  const metadata = JSON.parse(info.text(12) || '{}')?.pageInfoMap ?? {};
+  // Never infer order from ZIP or map iteration, or reintroduce deleted pages.
+  if (ids == null || (Array.isArray(ids) && !ids.length)) {
+    const active = [...virtualPages.values()].filter(row => !row.num(5));
+    const ranks = active.map(row => row.num(4,NaN));
+    if (!ranks.every(Number.isFinite) || new Set(ranks).size !== active.length) throw Error('StarNote 无法确定页序');
+    ids = active.sort((a,b) => a.num(4)-b.num(4)).map(row => row.text(1));
+  }
+  if (!Array.isArray(ids) || !ids.length || ids.length > 3000 || new Set(ids).size !== ids.length ||
+      !ids.every(id => typeof id === 'string' && id)) throw Error('StarNote 页序无效');
+  const sizes = Object.create(null);
+  for (const [i,id] of ids.entries()) {
+    const width = dimension(metadata[id]?.width), height = dimension(metadata[id]?.height);
+    sizes[id] = width && height ? {width,height} : virtualSize(virtualPages.get(id));
+    if (!sizes[id]) throw Error('StarNote 第 '+(i+1)+' 页尺寸无效');
+  }
+  return {ids,sizes};
+}
+
+export function starPages(files, root) {
+  const virtualPages = virtualPageIndex(files,root);
+  return {...readStarPageIndex(files.get(root+'note/pb/note_info'),virtualPages),virtualPages};
 }
 
 export function readNotabilitySession(bytes) {
@@ -59,8 +106,9 @@ export async function identifyNoteArchive(file) {
       if (nestedIndexes.length !== 1) throw Error('StarNote 文档索引无效');
       [path] = nestedIndexes;
     }
-    const files = await unzip(archive, {select: name => name === path});
-    readStarPageIndex(files.get(path));
+    const root = path.slice(0,-'note/pb/note_info'.length);
+    const files = await unzip(archive, {select: name => name === path || name.startsWith(root+'virtual/page/pb/')});
+    starPages(files,root);
     return 'starnote';
   }
   throw Error('无法识别的 .note 文件');

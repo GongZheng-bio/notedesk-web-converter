@@ -1,6 +1,6 @@
 import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
 import {drawRichText} from './text-render.js';
-import {PDFDocument, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFNumber, PDFNull, PDFOperator, PDFRawStream, PDFRef, rgb, LineCapStyle, degrees, StandardFonts, drawImage, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject} from './vendor/pdf-lib.mjs';
+import {PDFDocument, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFNumber, PDFNull, PDFOperator, PDFRawStream, PDFRef, rgb, LineCapStyle, degrees, StandardFonts, drawImage, decodePDFRawStream, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject} from './vendor/pdf-lib.mjs';
 
 export function sameBytes(a,b) {
   return a.length===b.length && a.every((byte,i)=>byte===b[i]);
@@ -34,6 +34,22 @@ export async function samePdfPage(left, right, rightIndex) {
   };
   const pages = await Promise.all([isolate(left.pdf,left.index),isolate(right,rightIndex)]);
   return samePdfApartFromInfo(...pages);
+}
+
+const nonPaintingOperators = new Set(['q','Q','cm','w','J','j','M','m','l','c','v','y','h','re','W','W*','n','g','G','rg','RG','k','K']);
+
+// Only report blank when all streams can be decoded and contain no paint operators.
+export function isBlankPdfContent(page) {
+  const content=page.node.Contents();
+  const streams=content instanceof PDFArray ? content.asArray() : content ? [content] : [];
+  return streams.every(ref=>{
+    const stream=page.doc.context.lookup(ref);
+    if (!(stream instanceof PDFRawStream)) return false;
+    try {
+      const tokens=new TextDecoder().decode(decodePDFRawStream(stream).decode()).trim().split(/\s+/);
+      return tokens.every(token=>token==='' || nonPaintingOperators.has(token) || /^[-+]?\d*\.?\d+$/.test(token));
+    } catch { return false; }
+  });
 }
 
 export function foldPdfAnnotationAppearances(page, message='PDF 包含无法合入页面的独立批注外观', {preserveLinks=false}={}) {
@@ -191,6 +207,38 @@ function scalePage(page, sx, sy) {
   }
   page.scaleContent(sx,sy);
   page.scaleAnnotations(sx,sy);
+  // pdf-lib scales the link rectangle but leaves its border in old units.
+  const context=page.doc.context;
+  const widthScale=Math.min(sx,sy);
+  for (const ref of page.node.Annots()?.asArray()??[]) {
+    const annotation=context.lookup(ref);
+    if (!(annotation instanceof PDFDict) || annotation.get(PDFName.of('Subtype'))!==PDFName.of('Link')) continue;
+    const scaleNumber=(value,scale)=>{
+      const number=context.lookup(value);
+      return number instanceof PDFNumber ? PDFNumber.of(number.asNumber()*scale) : value;
+    };
+    const scaleDash=value=>{
+      const array=context.lookup(value);
+      return array instanceof PDFArray ? context.obj(array.asArray().map(n=>scaleNumber(n,widthScale))) : value;
+    };
+    const border=annotation.lookupMaybe(PDFName.of('Border'),PDFArray);
+    if (border?.size()>=3) {
+      const values=border.asArray();
+      const scales=[sx,sy,widthScale];
+      annotation.set(PDFName.of('Border'),context.obj(values.map((value,index)=>
+        index<3 ? scaleNumber(value,scales[index]) : index===3 ? scaleDash(value) : value)));
+    }
+    const style=annotation.lookupMaybe(PDFName.of('BS'),PDFDict);
+    if (style) {
+      const copy=style.clone();
+      const width=PDFName.of('W'), dash=PDFName.of('D');
+      copy.set(width,scaleNumber(style.get(width)??PDFNumber.of(1),widthScale));
+      if (style.has(dash)) copy.set(dash,scaleDash(style.get(dash)));
+      annotation.set(PDFName.of('BS'),copy);
+    } else if (!border) {
+      annotation.set(PDFName.of('Border'),context.obj([0,0,widthScale]));
+    }
+  }
   page.resetPosition();
 }
 
@@ -237,6 +285,28 @@ function namedDestinations(pdf) {
   return destinations;
 }
 
+const destinationAxes = new Map([
+  ['XYZ',[0,1,null]], ['Fit',[]], ['FitH',[1]], ['FitV',[0]],
+  ['FitR',[0,1,0,1]], ['FitB',[]], ['FitBH',[1]], ['FitBV',[0]],
+]);
+
+function readLinkDestination(pdf, slot, resolveName) {
+  let destination=pdf.context.lookup(slot[0].get(slot[1]));
+  if (destination instanceof PDFName || destination instanceof PDFString || destination instanceof PDFHexString) {
+    destination=resolveName(destination.decodeText());
+    if (destination instanceof PDFDict) destination=pdf.context.lookup(destination.get(PDFName.of('D')));
+  }
+  if (!(destination instanceof PDFArray)) return;
+  const [ref,...values]=destination.asArray();
+  const [mode,...parameters]=values.map(value=>pdf.context.lookup(value));
+  const modeName=mode instanceof PDFName ? mode.decodeText() : undefined;
+  const axes=destinationAxes.get(modeName);
+  if (!(ref instanceof PDFRef) || !axes || parameters.length!==axes.length || parameters.some(value=>
+    !(value instanceof PDFNumber && Number.isFinite(value.asNumber())) && (value!==PDFNull || modeName==='FitR')
+  )) return;
+  return {ref,mode,parameters,axes};
+}
+
 export function pdfLinkTargetPages(pdf, pageIndices) {
   const pages=pdf.getPages(), byRef=new Map(pages.map((page,index)=>[page.ref,index]));
   const targets=new Set();
@@ -245,14 +315,8 @@ export function pdfLinkTargetPages(pdf, pageIndices) {
     for (const ref of pages[index].node.Annots()?.asArray()??[]) {
       const slot=internalLinkDestinationSlot(pdf.context,pdf.context.lookup(ref));
       if (!slot) continue;
-      let destination=pdf.context.lookup(slot[0].get(slot[1]));
-      if (destination instanceof PDFName || destination instanceof PDFString || destination instanceof PDFHexString) {
-        names??=namedDestinations(pdf);
-        destination=names.get(destination.decodeText());
-        if (destination instanceof PDFDict) destination=pdf.context.lookup(destination.get(PDFName.of('D')));
-      }
-      if (!(destination instanceof PDFArray)) continue;
-      const target=byRef.get(destination.get(0));
+      const destination=readLinkDestination(pdf,slot,key=>(names??=namedDestinations(pdf)).get(key));
+      const target=byRef.get(destination?.ref);
       if (target!==undefined) targets.add(target);
     }
   }
@@ -274,14 +338,9 @@ function relinkCopiedPages(copiesByDocument, linkTargetsByDocument, outputContex
       for (let i = 0; from && to && i < from.size(); i++) {
         const sourceSlot = internalLinkDestinationSlot(source.context,source.context.lookup(from.get(i)));
         if (!sourceSlot) continue;
-        let sourceDest = source.context.lookup(sourceSlot[0].get(sourceSlot[1]));
-        const named = sourceDest instanceof PDFName || sourceDest instanceof PDFString || sourceDest instanceof PDFHexString;
-        if (named) {
-          names ??= namedDestinations(source);
-          sourceDest = names.get(sourceDest.decodeText());
-          if (sourceDest instanceof PDFDict) sourceDest = source.context.lookup(sourceDest.get(PDFName.of('D')));
-        }
-        const target = sourceDest instanceof PDFArray ? destinations.get(sourceDest.get(0)) : undefined;
+        const sourceDest=readLinkDestination(source,sourceSlot,key=>(names??=namedDestinations(source)).get(key));
+        // A same-page destination belongs to this copy when the page is repeated.
+        const target=sourceDest?.ref===original.ref ? {original,output} : destinations.get(sourceDest?.ref);
         const annotation = outputContext.lookup(to.get(i));
         const outputSlot = internalLinkDestinationSlot(outputContext,annotation);
         if (!outputSlot) continue;
@@ -295,22 +354,32 @@ function relinkCopiedPages(copiesByDocument, linkTargetsByDocument, outputContex
           annotation.delete(dict===annotation ? key : PDFName.of('A'));
           continue;
         }
-        const [mode,...parameters] = sourceDest.asArray().slice(1).map(value=>source.context.lookup(value));
-        if (!(mode instanceof PDFName) || parameters.some(value=>!(value instanceof PDFNumber) && value!==PDFNull)) continue;
+        const {mode,parameters,axes}=sourceDest;
         const originalBox = target.original.getMediaBox(), outputBox = target.output.getMediaBox();
-        const sx = outputBox.width/originalBox.width, sy = outputBox.height/originalBox.height;
-        const axes = {XYZ:[sx,sy],FitH:[sy],FitBH:[sy],FitV:[sx],FitBV:[sx],FitR:[sx,sy,sx,sy]}[mode.decodeText()] ?? [];
+        const scaleByAxis=[outputBox.width/originalBox.width,outputBox.height/originalBox.height];
+        const originByAxis=[originalBox.x,originalBox.y];
+        const outputOriginByAxis=[outputBox.x,outputBox.y];
         const destination = PDFArray.withContext(outputContext);
         destination.push(target.output.ref);
         destination.push(mode);
         for (const [index,value] of parameters.entries()) {
-          const scale = axes[index];
-          destination.push(scale && value instanceof PDFNumber ? PDFNumber.of(value.asNumber()*scale) : value);
+          const axis=axes[index];
+          destination.push(axis!==null && value instanceof PDFNumber
+            ? PDFNumber.of(outputOriginByAxis[axis]+(value.asNumber()-originByAxis[axis])*scaleByAxis[axis])
+            : value);
         }
         dict.set(key,destination);
       }
     }
   }
+}
+
+export async function makePdfWithLinkReport(model, pages = model.pageOrder) {
+  const stats={omitted:0,byPage:pages.map(()=>0)};
+  const bytes=await makePdf(model,pages,1,stats);
+  const omittedPageLinks=stats.byPage.flatMap((count,index)=>count ? [{page:index+1,count}] : []);
+  const warnings=stats.omitted ? [stats.omitted+' 条页面跳转链接未随笔记导出'] : [];
+  return {bytes,omittedLinks:stats.omitted,omittedPageLinks,warnings};
 }
 
 export async function makePdf(model, pages = model.pageOrder, outputScale = 1, linkStats) {
@@ -346,8 +415,9 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
         scalePage(output,sx,sy);
       }
     }
-    if (page.paper?.linkSource) {
-      const {pdf:source,index}=page.paper.linkSource;
+    const linkSource=page.linkSource ?? page.paper?.linkSource;
+    if (linkSource) {
+      const {pdf:source,index}=linkSource;
       if (!linkTargetsByDocument.has(source)) linkTargetsByDocument.set(source,[]);
       linkTargetsByDocument.get(source).push({original:source.getPage(index),output});
     }
@@ -613,9 +683,10 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
   }
   relinkCopiedPages(copiesByDocument,linkTargetsByDocument,pdf.context,linkStats);
   const outputs=pdf.getPages();
-  const indices=new Map(pages.map((n,i)=>[n-1,i]));
+  const indices=new Map();
+  for (const [i,no] of pages.entries()) if (!indices.has(no-1)) indices.set(no-1,i);
   for(const [i,no] of pages.entries()) for(const link of model.pages[no-1].links??[]) {
-    const dest=outputs[indices.get(link.target)];
+    const dest=outputs[link.target===no-1 ? i : indices.get(link.target)];
     if(!dest) {
       if (linkStats) {
         linkStats.omitted++;

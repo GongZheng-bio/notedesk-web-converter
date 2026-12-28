@@ -32,6 +32,7 @@ for (const withOriginalPaper of [false,true]) test('Goodnotes to StarNote retain
   const second=pdf.addPage([200,300]);
   second.setRotation(degrees(90));
   second.setCropBox(5,10,190,280);
+  second.node.addContentStream(pdf.context.register(pdf.context.flateStream('q 1 0 0 1 0 0 cm 0 0 10 10 re W n Q')));
   await assert.rejects(convert(file,'starnote',{appearancePdf:new Blob([await pdf.save()])}),error=>{
     assert.deepEqual(error.report.failureObjects.map(issue=>issue.page),[2,2]);
     assert.match(error.report.error,/没有绘制内容/);
@@ -49,6 +50,7 @@ for (const withOriginalPaper of [false,true]) test('Goodnotes to StarNote retain
   second.node.set(PDFName.of('Annots'),pdf.context.obj([external,internal]));
   const result=await convert(file,'starnote',{appearancePdf:new Blob([await pdf.save()])});
   assert.equal(result.report.pdfLayerObjects,1);
+  assert.equal(result.report.pdfBackgroundObjects,1);
   assert.equal(result.report.nativeObjects.stroke,1);
   assert.equal(result.report.appearancePages[0].page,2);
   assert.equal(result.report.appearancePages[0].objects[0].type,'Goodnotes 胶带');
@@ -77,8 +79,9 @@ for (const withOriginalPaper of [false,true]) test('Goodnotes to StarNote retain
   if (withOriginalPaper) assert.match(targetContent,/33 0 l/);
   else assert.equal(targetContent,'');
   assert.doesNotMatch(targetContent,/100 255 l/);
-  const stream=backgroundPage.node.Contents().get(0);
-  assert.match(Buffer.from(decodePDFRawStream(background.context.lookup(stream)).decode()).toString(),/80 0 l/);
+  const tapeContent=backgroundPage.node.Contents().asArray().map(ref=>
+    Buffer.from(decodePDFRawStream(background.context.lookup(ref)).decode()).toString()).join('\n');
+  assert.match(tapeContent,/80 0 l/);
   const [pen]=restored.pages[0].annotations;
   assert.equal(pen.kind,'stroke');
   assert.equal(pen.color,ink.color);
@@ -154,7 +157,8 @@ test('PDF background links target pages in the reordered output',async()=>{
   source.catalog.set(PDFName.of('Dests'),source.context.obj({chapter:destination}));
   const leaf=source.context.register(source.context.obj({Names:[named,{D:[second.ref,'FitH',250]}]}));
   source.catalog.set(PDFName.of('Names'),source.context.obj({Dests:{Kids:[leaf]}}));
-  const links=[{Dest:destination},{A:{S:'GoTo',D:destination}},{Dest:PDFName.of('chapter')},
+  const links=[{Dest:destination,Border:[1,2,3,[4,5]],QuadPoints:[10,40,30,40,10,20,30,20]},
+    {A:{S:'GoTo',D:destination},BS:{S:'D',W:3,D:[4,5]}},{Dest:PDFName.of('chapter')},
     {A:{S:'GoTo',D:named}},{A:{S:'URI',URI:PDFString.of('https://example.com/')}}];
   for (const link of links) {
     first.node.addAnnot(source.context.register(source.context.obj({
@@ -198,11 +202,66 @@ test('PDF background links target pages in the reordered output',async()=>{
   assert.equal(retained[4].lookup(PDFName.of('A')).lookup(PDFName.of('URI')).decodeText(),'https://example.com/');
 
   const [resizedTarget,linkPage]=resized.getPages();
+  const [direct,action,legacy]=linkPage.node.Annots().asArray().map(ref=>resized.context.lookup(ref));
+  const numbers=array=>array.asArray().map(value=>value.asNumber());
+  assert.deepEqual(numbers(direct.lookup(PDFName.of('Rect'))),[20,40,60,80]);
+  assert.deepEqual(numbers(direct.lookup(PDFName.of('QuadPoints'))),[20,80,60,80,20,40,60,40]);
+  const border=direct.lookup(PDFName.of('Border'));
+  assert.deepEqual(border.asArray().slice(0,3).map(value=>value.asNumber()),[2,4,6]);
+  assert.deepEqual(numbers(border.lookup(3)),[8,10]);
+  const style=action.lookup(PDFName.of('BS'));
+  assert.equal(style.lookup(PDFName.of('W')).asNumber(),6);
+  assert.deepEqual(numbers(style.lookup(PDFName.of('D'))),[8,10]);
+  assert.deepEqual(numbers(legacy.lookup(PDFName.of('Border'))),[0,0,2]);
   const namedLink=resized.context.lookup(linkPage.node.Annots().get(3));
   const [scaledRef,scaledMode,scaledTop]=namedLink.lookup(PDFName.of('A')).lookup(PDFName.of('D')).asArray();
   assert.equal(scaledRef,resizedTarget.ref);
   assert.equal(scaledMode.toString(),'/FitH');
   assert.equal(scaledTop.asNumber(),500);
+});
+
+test('PDF links to the current page follow each copy when a page is repeated',async()=>{
+  const source=await PDFDocument.create();
+  const first=source.addPage([200,300]);
+  const second=source.addPage([320,200]);
+  first.node.addAnnot(source.context.register(source.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[10,20,30,40],Dest:[first.ref,'XYZ',20,250,1],
+  })));
+  const model=documentModel('Repeated page links',[
+    sheet(pageSize(first),{pdf:source,index:0}),sheet(pageSize(second),{pdf:source,index:1}),
+  ]);
+  model.pages[0].links=[{rect:[20,30,60,90],target:0,area:[50,60,100,120]}];
+  model.pages[1].links=[{rect:[20,30,60,90],target:0,area:[50,60,100,120]}];
+  const pdf=await readPdf(await makePdf(model,[1,2,1],2));
+  const [firstCopy,otherPage,secondCopy]=pdf.getPages();
+  const destinations=page=>page.node.Annots().asArray().map(ref=>
+    pdf.context.lookup(ref).lookup(PDFName.of('Dest')));
+  for (const copy of [firstCopy,secondCopy]) {
+    const [copied,generated]=destinations(copy);
+    assert.equal(copied.get(0),copy.ref);
+    assert.equal(generated.get(0),copy.ref);
+    assert.deepEqual(copied.asArray().slice(2).map(n=>n.asNumber()),[40,500,1]);
+  }
+  assert.equal(destinations(otherPage)[0].get(0),firstCopy.ref);
+});
+
+test('PDF links preserve position when a companion target has a different page origin',async()=>{
+  const source=await PDFDocument.create();
+  const first=source.addPage([200,300]);
+  const second=source.addPage([200,300]);
+  second.setMediaBox(30,40,200,300);
+  first.node.addAnnot(source.context.register(source.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[10,20,30,40],Dest:[second.ref,'XYZ',50,290,1],
+  })));
+  const replacement={...sheet([200,300]),linkSource:{pdf:source,index:1}};
+  const model=documentModel('Companion page origin',[sheet([200,300],{pdf:source,index:0}),replacement]);
+  const pdf=await readPdf(await makePdf(model,[2,1],2));
+  const [target,linkPage]=pdf.getPages();
+  const annotation=pdf.context.lookup(linkPage.node.Annots().get(0));
+  const [ref,mode,...parameters]=annotation.lookup(PDFName.of('Dest')).asArray();
+  assert.equal(ref,target.ref);
+  assert.equal(mode.toString(),'/XYZ');
+  assert.deepEqual(parameters.map(value=>value.asNumber()),[40,500,1]);
 });
 
 function backgroundText(pdf,index) {
@@ -560,6 +619,16 @@ test('Notability to FreeNotes reports the display floor for wholly thin standard
   assert.deepEqual(widths(thinOutput),[2.1,2.1,2.1]);
   assert.deepEqual(widths(wideOutput),[.4,3,.4]);
   assert.deepEqual(output.report.widthChanges.map(change=>change.object),[1]);
+  assert.equal(output.report.widthChanges[0].sourcePage,1);
+  assert.ok(output.report.widthChanges[0].sourceObjectId);
+  assert.equal(output.report.widthChanges[0].targetObjectId,thinOutput.targetObjectId);
+  assert.equal(output.report.widthChanges[0].minimumAppliedPoints,3);
+  assert.equal(output.report.widthChanges[0].rendererCompensation,false);
+  assert.equal(output.report.minimumWidthStrokeObjects,1);
+  assert.equal(output.report.rendererCompensatedStrokeObjects,0);
+  assert.match(output.note,/1 个笔迹对象有点被调至最小线宽/);
+  assert.doesNotMatch(output.note,/线宽渲染补偿/);
+  assert.deepEqual(output.report.widthChanges[0].after.map(n=>+n.toFixed(5)),widths(thinOutput));
   assert.deepEqual(output.report.widthChanges[0].before.map(n=>+n.toFixed(5)),[.4,.5,.4]);
   assert.deepEqual(output.report.widthChanges[0].calibration,{
     sourceFormat:'note',targetFormat:'freenotes',targetBrush:'standard-ink',
@@ -716,7 +785,7 @@ test('Notability checks calibrated thin ink against later PDF objects before lif
   assert.ok(Math.abs(page.annotations[0].width-0.5)<1e-5);
 });
 
-test('FreeNotes stops when a recorded stroke has no readable path', async()=>{
+test('FreeNotes reports unreadable ink and can retain its page from a companion PDF', async()=>{
   const ink=stroke([[10,10],[40,20]],[2,2],'#000000',1);
   const archive=await exportFreeNotes(documentModel('Invalid ink',[sheet([321,456],null,[ink])]));
   const files=await unzip(archive.bytes);
@@ -731,6 +800,26 @@ test('FreeNotes stops when a recorded stroke has no readable path', async()=>{
     }]);
     return true;
   });
+  const pdf=await PDFDocument.create();
+  const page=pdf.addPage([321,456]);
+  const appearance=async()=>({appearancePdf:new Blob([await pdf.save()])});
+  await assert.rejects(convert(file,'goodnotes',await appearance()),error=>{
+    assert.equal(error.report.failureObjects[0].sourceObjectId,'stroke-without-path');
+    assert.match(error.report.error,/没有绘制内容/);
+    return true;
+  });
+  page.drawRectangle({x:15,y:30,width:37,height:9});
+  const result=await convert(file,'goodnotes',await appearance());
+  assert.equal(result.report.pdfLayerObjects,2);
+  assert.equal(result.report.appearancePages[0].objects[0].sourceObjectId,'stroke-without-path');
+  assert.ok(result.report.warnings.some(warning=>warning.includes('有无法解析的对象')));
+  assert.ok(result.report.warnings.every(warning=>!warning.includes('因局部擦除蒙版')));
+  const restored=await importGoodNotes(await unzip(result.bytes),'Invalid ink');
+  assert.equal(restored.pages[0].annotations.length,0);
+  const {pdf:background,index}=restored.pages[0].paper;
+  const commands=background.getPage(index).node.Contents().asArray().map(ref=>
+    new TextDecoder().decode(decodePDFRawStream(background.context.lookup(ref)).decode())).join('');
+  assert.match(commands,/37 0 l/);
 });
 
 test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
@@ -844,6 +933,7 @@ test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
   }
   const blank=await PDFDocument.create();
   const annotated=blank.addPage([321,456]);
+  annotated.node.addContentStream(blank.context.register(blank.context.flateStream('q 0 0 1 RG 2 w Q')));
   blank.addPage([321,456]);
   await assert.rejects(convert(source,'note',{appearancePdf:new Blob([await blank.save()])}),/对应页没有绘制内容/);
   const form=blank.context.register(blank.context.flateStream('1 0 0 RG 2 w 0 0 m 20 10 l S',{
@@ -861,6 +951,85 @@ test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
   const {pdf:paper,index:paperIndex}=restored.pages[0].paper;
   assert.ok(contents(paper.getPage(paperIndex)).some(stream=>stream.includes('/Annotation-') && stream.includes(' Do')));
   assert.equal(paper.getPage(paperIndex).node.Annots()?.size()??0,0);
+  const link=blank.context.register(blank.context.obj({Type:'Annot',Subtype:'Link',Rect:[10,410,30,420],
+    Border:[0,0,0],A:{S:'URI',URI:PDFString.of('https://example.org/')}}));
+  annotated.node.Annots().push(link);
+  const linked=await convert(source,'note',{appearancePdf:new Blob([await blank.save()])});
+  const linkedNote=await importNotability(await unzip(linked.bytes),'Link and ink readback');
+  const linkedPaper=linkedNote.pages[0].paper;
+  const [linkRef]=linkedPaper.pdf.getPage(linkedPaper.index).node.Annots().asArray();
+  assert.equal(linkedPaper.pdf.context.lookup(linkRef).lookup(PDFName.of('A')).lookup(PDFName.of('URI')).decodeText(),
+    'https://example.org/');
+  assert.equal(linked.report.appearancePages[0].foldedAnnotationCount,1);
+  assert.equal(linkedNote.pages[1].annotations.length,1);
+  annotated.node.Annots().push(blank.context.register(blank.context.obj({Type:'Annot',Subtype:'Link',
+    Rect:[40,410,60,420],Border:[0,0,0],Dest:[blank.getPage(1).ref,'Fit']})));
+  annotated.node.Annots().push(blank.context.register(blank.context.obj({Type:'Annot',Subtype:'Link',
+    Rect:[70,410,90,420],Border:[0,0,0],Dest:PDFName.of('MissingDestination')})));
+  annotated.node.Annots().push(blank.context.register(blank.context.obj({Type:'Annot',Subtype:'Link',
+    Rect:[100,410,120,420],Border:[0,0,1],A:{S:'GoTo',D:[blank.getPage(1).ref,'XYZ',25]}})));
+  const companionOnly='0 1 0 RG 20 w 10 446 m 30 442 l S';
+  blank.getPage(1).node.addContentStream(blank.context.register(blank.context.flateStream(companionOnly)));
+  const exportedPdf=await convert(source,'pdf',{appearancePdf:new Blob([await blank.save()])});
+  assert.equal(exportedPdf.report.omittedLinks,2);
+  assert.deepEqual(exportedPdf.report.omittedPageLinks,[{page:1,count:2}]);
+  assert.ok(exportedPdf.report.warnings.some(warning=>warning.includes('页面跳转链接未随笔记导出')));
+  const readback=await readPdf(exportedPdf.bytes);
+  assert.equal(readback.getPageCount(),2);
+  const [uri,jump,unresolved,malformed]=readback.getPage(0).node.Annots().asArray().map(ref=>readback.context.lookup(ref));
+  assert.equal(uri.lookup(PDFName.of('A')).lookup(PDFName.of('URI')).decodeText(),'https://example.org/');
+  assert.equal(jump.lookup(PDFName.of('Dest')).get(0),readback.getPage(1).ref);
+  assert.equal(unresolved.has(PDFName.of('Dest')),false);
+  assert.equal(malformed.has(PDFName.of('A')),false);
+  assert.equal(String(malformed.get(PDFName.of('Border'))),'[ 0 0 1 ]');
+  assert.ok(!contents(readback.getPage(1)).includes(companionOnly));
+  const exportedNote=await convert(source,'note',{appearancePdf:new Blob([await blank.save()])});
+  assert.equal(exportedNote.report.omittedLinks,2);
+  assert.deepEqual(exportedNote.report.omittedPageLinks,[{page:1,count:2}]);
+  assert.ok(exportedNote.report.warnings.some(warning=>warning.includes('页面跳转链接未随笔记导出')));
+  const reopenedNote=await importNotability(await unzip(exportedNote.bytes),'Companion link readback');
+  const [firstPage,secondPage]=reopenedNote.pages;
+  const notePdf=firstPage.paper.pdf;
+  assert.equal(notePdf,secondPage.paper.pdf);
+  const noteAnnots=notePdf.getPage(firstPage.paper.index).node.Annots();
+  const remapped=notePdf.context.lookup(noteAnnots.get(1)).lookup(PDFName.of('Dest'));
+  assert.equal(remapped.get(0),notePdf.getPage(secondPage.paper.index).ref);
+  assert.ok(!contents(notePdf.getPage(secondPage.paper.index)).includes(companionOnly));
+  assert.equal(secondPage.annotations.length,1);
+  // Read the FreeNotes export through its normal import path as well.
+  const exportedFreeNotes=await exportFreeNotes(linkedNote);
+  assert.equal(exportedFreeNotes.omittedLinks,0);
+  const sourceWithLinks=await importNotability(await unzip(exportedNote.bytes),'Companion link readback');
+  const sourcePaper=sourceWithLinks.pages[0].paper;
+  const sourcePdf=sourcePaper.pdf;
+  sourcePdf.getPage(sourcePaper.index).node.addAnnot(sourcePdf.context.register(sourcePdf.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[70,410,90,420],Dest:PDFName.of('MissingDestination'),
+  })));
+  const output=await exportFreeNotes(sourceWithLinks);
+  assert.deepEqual(output.omittedPageLinks,[{page:1,count:1}]);
+  const reopenedFreeNotes=await importFreeNotes(await unzip(output.bytes),'Linked PDF readback');
+  const [freeFirst,freeSecond]=reopenedFreeNotes.pages;
+  const freePdf=freeFirst.paper.pdf;
+  assert.equal(freePdf,freeSecond.paper.pdf);
+  const freeAnnots=freePdf.getPage(freeFirst.paper.index).node.Annots();
+  assert.equal(freePdf.context.lookup(freeAnnots.get(1)).lookup(PDFName.of('Dest')).get(0),
+    freePdf.getPage(freeSecond.paper.index).ref);
+  assert.equal(freePdf.context.lookup(freeAnnots.get(freeAnnots.size()-1)).has(PDFName.of('Dest')),false);
+  for (const target of ['hinote','marginpkg']) {
+    const output=await convert(source,target,{appearancePdf:new Blob([await blank.save()])});
+    assert.equal(output.report.omittedLinks,2,target);
+    assert.deepEqual(output.report.omittedPageLinks,[{page:1,count:2}],target);
+    assert.ok(output.report.warnings.some(warning=>warning.includes('页面跳转链接未随笔记导出')),target);
+    const {pages}=await readers[target](await unzip(output.bytes),'Companion link readback');
+    const [first,second]=pages.map(page=>page.paper);
+    const pdf=first.pdf;
+    assert.equal(pdf,second.pdf,target);
+    const annots=pdf.getPage(first.index).node.Annots().asArray().map(ref=>pdf.context.lookup(ref));
+    assert.equal(annots[1].lookup(PDFName.of('Dest')).get(0),pdf.getPage(second.index).ref,target);
+    assert.equal(annots[2].has(PDFName.of('Dest')),false,target);
+    assert.equal(annots[3].has(PDFName.of('A')),false,target);
+    assert.ok(!contents(pdf.getPage(second.index)).includes(companionOnly),target);
+  }
   reference.removePage(1);
   await assert.rejects(convert(source,'note',{appearancePdf:new Blob([await reference.save()])}),/PDF 页数与原笔记不一致/);
 });
@@ -1350,6 +1519,15 @@ test('Notability lifts thin Goodnotes samples without widening broad strokes or 
     const model=await importNotability(await unzip(out.bytes),'笔宽');
     const widths=model.pages[0].annotations.flatMap(a=>a.widthFactors.map(f=>+(a.width*f).toFixed(3)));
     assert.deepEqual(widths,sourceFormat==='goodnotes'?[0,.5,.7,.8,2]:[0,.2,.6,.8,2]);
+    if (sourceFormat==='goodnotes') {
+      const [change]=out.widthChanges;
+      const restored=model.pages[0].annotations.find(item=>item.targetObjectId===change.targetObjectId);
+      assert.equal(change.sourcePage,1);
+      assert.ok(restored);
+      assert.deepEqual(change.before,[0,.2,.6]);
+      assert.equal(restored.widthFactors.length,change.after.length);
+      assert.ok(change.after.every((width,index)=>Math.abs(width-restored.width*restored.widthFactors[index])<1e-6));
+    } else assert.deepEqual(out.widthChanges,[]);
   }
 });
 
@@ -1530,7 +1708,7 @@ test('FreeNotes embeds pressure-shaped dash outlines with interpolated cap width
 
 test('FreeNotes native grid round trip retains dash phase, pressure and zero-length marks',async()=>{
   const pressure={...stroke([[20,90],[40,90],[60,90]],[2,6,10],'#202020',1),
-    line:'dashed',dashPattern:[10,10],dashPhase:4};
+    line:'dashed',dashPattern:[10,10],dashPhase:4,sourceId:'pressure-dash'};
   const dots={...stroke([[20,120],[39,120]],[2,2],'#123456',1),line:'dotted',dashPattern:[0,9]};
   const page={...sheet([612,803.25],null,[pressure,dots]),paperTemplate:'notability-legacy-grid'};
   const out=await exportFreeNotes(documentModel('Dash QA',[page]));
@@ -1539,6 +1717,14 @@ test('FreeNotes native grid round trip retains dash phase, pressure and zero-len
   assert.equal(out.flattenedObjects,0);
   const runs=ink.filter(item=>item.color===pressure.color);
   assert.deepEqual(runs.map(({points})=>[points[0][0],points.at(-1)[0]]),[[20,26],[36,46],[56,60]]);
+  const changes=out.widthChanges.filter(change=>change.sourceObjectId==='pressure-dash');
+  assert.deepEqual(changes.map(change=>change.targetObjectId),runs.map(run=>run.targetObjectId));
+  assert.deepEqual(changes.map(change=>change.before.map(width=>+width.toFixed(4))),
+    [[2,3.2],[5.2,6,7.2],[9.2,10]]);
+  for (const [i,run] of runs.entries()) {
+    assert.equal(changes[i].after.length,run.widthFactors.length);
+    assert.ok(changes[i].after.every((width,j)=>Math.abs(width-run.width*run.widthFactors[j])<1e-6));
+  }
   // The native grid width compensation doubles the source width plus a two-unit offset for broad strokes.
   assert.ok(Math.abs(runs[1].widthFactors[0]*runs[1].width-4.6)<1e-6);
   assert.deepEqual(ink.filter(item=>item.color===dots.color).map(({points})=>points[0][0]),[20,29,38]);

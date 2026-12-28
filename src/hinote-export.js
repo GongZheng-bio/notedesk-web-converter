@@ -2,7 +2,7 @@ import {nativePaths} from './freenotes.js';
 // Experimental hinote_1.0.5 writer. Use one PDF for backgrounds, then
 // native page elements and finally a PENCILENGINE layer in drawing order.
 import {jsonBytes,zipCompact} from './archive.js';
-import {makePdf} from './pdf.js';
+import {makePdfWithLinkReport} from './pdf.js';
 import {displayPaths,mayOverlap,paintBounds} from './model.js';
 import {imageSize} from './image-size.js';
 import {hiNotePenWidths} from './hinote.js';
@@ -127,7 +127,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
   // rebuilt page list for edited documents or notes with separate paper assets.
   const originalPdf=model.pageOrder.every((n,i)=>n===i+1) && model.pageOrder.length===model.pages.length &&
     model.pages.every(page=>!page.annotations.length && !page.edits.length) ? model.originalPdf : null;
-  const pdf=await makePdf({...model,originalPdf,pages:pages.map(p=>p.background),pageOrder:pages.map((_,i)=>i+1)});
+  const {bytes:pdf,omittedLinks,omittedPageLinks,warnings}=await makePdfWithLinkReport({...model,originalPdf,pages:pages.map(p=>p.background),pageOrder:pages.map((_,i)=>i+1)});
   const now=Date.now(), notesId=id(), files=[], customMdContents=[];
   const base={createTime:now,modifiedTime:now,cloudSyncState:1,isDelete:0,playbackProgress:0};
   async function asset(list,folder,name,bytes) {
@@ -225,9 +225,9 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
   files.push(['custom_md.jhinote',await gzip({customMdContents})]);
   const airbrushCount=pages.reduce((count,page)=>count+page.background.annotations.filter(item=>item.airbrush).length,0);
   const orderCount=pages.reduce((count,page)=>count+(page.flattenedForOrder??0),0);
-  return {bytes:await zipCompact(files),nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,
+  return {bytes:await zipCompact(files),nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,
     fontSubstitutions,approximateObjects:nativeText,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
-    warnings:[...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
+    warnings:[...warnings,...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
       ...(airbrushCount?[airbrushCount+' 条喷枪笔迹以 PDF 底图保留渐变外观']:[]),
       ...(orderCount?[orderCount+' 个可写入原生层的对象合入 PDF 底图以保留遮挡顺序']:[]),
       ...(!thumbnails?['未生成华为页面缩略图']:[]),'实验格式，尚未在华为设备验证。特殊笔刷、文字与层次可能变化，请保留原件']};

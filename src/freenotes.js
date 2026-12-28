@@ -8,8 +8,7 @@ import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipStore} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
 import {dashRuns,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
-import {foldPdfAnnotationAppearances, makePdf, readPdf, pageSize, sameBytes, samePdfApartFromInfo, samePdfPage} from './pdf.js';
-import {PDFDocument, PDFName} from './vendor/pdf-lib.mjs';
+import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, sameBytes, samePdfApartFromInfo, samePdfPage} from './pdf.js';
 
 function templateBytes() {
   const raw=atob(freeNotesTextTemplate), bytes=new Uint8Array(raw.length);
@@ -802,6 +801,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   const checkedAppearanceAssets = new Map();
   const appearanceIssues = [];
   const appearancePages = [];
+  let foldedAppearancePdf;
   let tapeCount = 0;
   async function readPage(raw) {
     const entry = new Wire(raw), row = layout.get(entry.text(1)), link = entry.sub(4);
@@ -937,7 +937,8 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         } catch (error) {
           const failure = objectFailure(pageNumber,'FreeNotes 笔迹',error.message);
           if (sourceObjectId) failure.objectIssue.sourceObjectId = sourceObjectId;
-          throw failure;
+          if (!appearancePdf) throw failure;
+          appearanceIssues.push(failure.objectIssue);
         }
       }
       for (const raw of objects.all(6)) {
@@ -982,29 +983,23 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 对应页与原底图相同，请选择包含该页对象外观的导出 PDF');
           }
         }
-        let fallback={pdf:appearancePdf,index};
         let foldedAnnotationCount=0;
         try {
           const reference=appearancePdf.getPage(index);
-          const content=reference.node.Contents();
-          const hasContent=Boolean(content && (content.size?.() ?? 1)>0);
+          const blankContent=isBlankPdfContent(reference);
           if (reference.node.Annots()?.size()) {
-            // Import a private copy so the source PDF and its other pages stay intact.
-            const pdf=await PDFDocument.create();
-            const [copy]=await pdf.copyPages(appearancePdf,[index]);
-            pdf.addPage(copy);
-            foldedAnnotationCount=foldPdfAnnotationAppearances(copy);
-            copy.node.delete(PDFName.of('Annots'));
-            fallback={pdf,index:0};
+            // Keep all destination references intact while folding on a private copy.
+            foldedAppearancePdf ??= await readPdf(appearanceBytes ?? await appearancePdf.save());
+            foldedAnnotationCount=foldPdfAnnotationAppearances(foldedAppearancePdf.getPage(index),undefined,{preserveLinks:true});
           }
-          if (!hasContent && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
+          if (blankContent && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
         } catch (error) {
           throw objectFailure(pageNumber,'FreeNotes 手写 PDF',error.message);
         }
         const objects=appearanceIssues.splice(firstIssue);
         appearancePages.push({page:pageNumber,objects,foldedAnnotations:foldedAnnotationCount>0,
           foldedAnnotationCount,flattenedObjects:annotations.length+objects.length});
-        pages.push(sheet(size,fallback));
+        pages.push(sheet(size,{pdf:appearancePdf,index}));
         return;
       }
     }
@@ -1046,6 +1041,13 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     failure.pageCount = entries.length;
     throw failure;
   }
+  if (appearancePages.length) {
+    const pdf=foldedAppearancePdf ?? appearancePdf;
+    pages.forEach((page,index)=>{
+      if (page.paper?.pdf === appearancePdf) page.paper.pdf=pdf;
+      else page.linkSource={pdf,index};
+    });
+  }
   const model=documentModel(name,pages);
   const audio = new Map([...files].filter(([path, bytes]) =>
     path.startsWith(root+'Records/') && bytes.length && /[.](m4a|wav|caf|mp3|aac)$/i.test(path)));
@@ -1069,8 +1071,9 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   model.warnings = [];
   if (appearancePages.length) {
     model.appearancePages=appearancePages;
-    const maskedPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 笔迹'));
-    const unresolvedPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type!=='FreeNotes 笔迹'));
+    const isMask=issue=>issue.type==='FreeNotes 笔迹' && issue.reason.startsWith('无法保留局部擦除蒙版');
+    const maskedPages=appearancePages.filter(page=>page.objects.some(isMask));
+    const unresolvedPages=appearancePages.filter(page=>page.objects.some(issue=>!isMask(issue)));
     if (maskedPages.length) model.warnings.push('第 '+maskedPages.map(item=>item.page).join('、')+' 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹');
     if (unresolvedPages.length) model.warnings.push('第 '+unresolvedPages.map(item=>item.page).join('、')+' 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象');
   }
@@ -1182,16 +1185,27 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       if(snap && sourceItem.kind==='stroke') nativeShapes++;
       const previousWidthChanges=widthChanges.length;
       recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,encoded,minimum/scale);
-      if (entirelyThinStandardInk && minimum===2.1 && widthChanges.length>previousWidthChanges) {
-        widthChanges.at(-1).calibration={
-          sourceFormat:model.sourceFormat,targetFormat:'freenotes',targetBrush:'standard-ink',
-          canvasUnitsPerPoint:scale,minimumCanvasWidth:minimum,
-          evidence:model.sourceFormat==='note'?'macos-sample-visible-and-whole-stroke-erase':'extrapolated-from-notability-sample',
-        };
-      }
       // Report width changes at source points before inserting interpolated corner samples.
       if(ink.goodnotesStraight || (!snap && model.sourceFormat==='starnote' && ink.sourceType===40)) ink=preserveStarCorners(ink,scale);
       addNative(snap?'shape':ink.freeTape?'tape':'stroke', key=>freeStrokeObject(ink,scale,id,now,entries.length,minimum,snap,key));
+      if (widthChanges.length>previousWidthChanges) {
+        const change=widthChanges.at(-1);
+        change.minimumAppliedPoints=change.after.reduce((count,width,index)=>count+Number(
+          change.before[index]<change.minimum-1e-8 && Math.abs(width-change.minimum)<1e-8
+        ),0);
+        change.rendererCompensation=gridAdjusted || penAdjusted || Boolean(ink.freeTape) ||
+          candidate.width!==original.width || candidate.widthFactors!==original.widthFactors;
+        change.sourcePage=physical;
+        if (sourceItem.sourceId) change.sourceObjectId=sourceItem.sourceId;
+        change.targetObjectId=trace.targetObjects.at(-1).targetObjectId;
+        if (entirelyThinStandardInk && minimum===2.1) {
+          change.calibration={
+            sourceFormat:model.sourceFormat,targetFormat:'freenotes',targetBrush:'standard-ink',
+            canvasUnitsPerPoint:scale,minimumCanvasWidth:minimum,
+            evidence:model.sourceFormat==='note'?'macos-sample-visible-and-whole-stroke-erase':'extrapolated-from-notability-sample',
+          };
+        }
+      }
       strokeCount++;
     }
     function strokeCandidates(item) {
@@ -1347,8 +1361,9 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     offset+=height;
   }
   const state=join([f(1,asset),...ids,...(customGrid ? [f(3,join([f(1,0),f(2,join(ids))]))] : mapping)]);
-  const paperPdf = customGrid ? await makePdf({...model,originalPdf:null,pages:background},[1]) :
-    await makePdf({...model,pages:background});
+  const {bytes:paperPdf,omittedLinks,omittedPageLinks,warnings}=customGrid
+    ? await makePdfWithLinkReport({...model,originalPdf:null,pages:background},[1])
+    : await makePdfWithLinkReport({...model,pages:background});
   include('PDFs/'+asset+'.pdf',paperPdf);
   include('document.dat',join([f(1,2),f(2,doc),f(4,join([...pages,f(2,state),f(5,customGrid ? 1 : 4)])),f(6,now),f(7,2)]));
   include('metadata.dat',join([f(1,doc),f(3,model.name),f(4,model.name),f(6,now),f(8,now),f(11,6)]));
@@ -1363,7 +1378,6 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   }
   include('AssetState/imageObjectState.dat',join(imageState));
   for (const name of ['Records/record.dat','WebVideos/webVideo.dat','AssetState/imageState.dat','AssetState/assetState.dat','Objects/Images/','Images/','FNPages/','FNPagesObject/']) include(name,empty);
-  const warnings = [];
   if (calibratedMarginStrokes) warnings.push(calibratedMarginStrokes + ' 条笔迹按自由笔记的显示效果调整了笔宽，极细线可能偏粗');
   if(nativeTapes) warnings.push('自由笔记原生胶带沿用原色，显示为自由笔记的默认斜纹');
   if (adjustedStrokes) warnings.push(adjustedStrokes + ' 个笔迹对象按自由笔记 4.1 的显示效果校准了笔宽');
@@ -1373,5 +1387,5 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (splitStrokes) warnings.push(splitStrokes + ' 条虚线或点线已拆成笔迹段');
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
-  return {bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
+  return {bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
 }

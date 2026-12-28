@@ -2,7 +2,7 @@ import {exportHiNote} from './hinote-export.js';
 import {importHiNote} from './hinote.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
-import {makePdf, readPdf, pageSize} from './pdf.js';
+import {makePdfWithLinkReport, readPdf, pageSize} from './pdf.js';
 import {sheet, documentModel, objectFailure} from './model.js';
 import {importFreeNotes, exportFreeNotes} from './freenotes.js';
 
@@ -73,7 +73,7 @@ async function runConversion(file,target,options,state) {
       throw error;
     }
   }
-  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'marginpkg' ? {title:name} : target === 'hinote' || target === 'starnote' ? options : target === 'goodnotes' || (target === 'freenotes' && ['goodnotes','starnote'].includes(source)) ? options : target==='note' ? {editablePdf:source==='pdf'&&!!options?.editablePdf,editableText:source==='pdf'?!!options?.editablePdf:(source==='marginpkg'||(source==='starnote'?options?.editableText!==false:options?.editableText===true)),nativeTape:source==='starnote' && options?.nativeTape===true,includeRecordings:['freenotes','hinote','starnote'].includes(source) && options?.includeRecordings===true} : undefined);
+  const output = target === 'pdf' ? await makePdfWithLinkReport(model) : await adapters[target][1](model, target === 'marginpkg' ? {title:name} : target === 'hinote' || target === 'starnote' ? options : target === 'goodnotes' || (target === 'freenotes' && ['goodnotes','starnote'].includes(source)) ? options : target==='note' ? {editablePdf:source==='pdf'&&!!options?.editablePdf,editableText:source==='pdf'?!!options?.editablePdf:(source==='marginpkg'||(source==='starnote'?options?.editableText!==false:options?.editableText===true)),nativeTape:source==='starnote' && options?.nativeTape===true,includeRecordings:['freenotes','hinote','starnote'].includes(source) && options?.includeRecordings===true} : undefined);
   const modelObjects={stroke:0,text:0,image:0,shape:0};
   let total=0;
   for (const page of model.pages) for (const item of page.annotations) {
@@ -87,8 +87,6 @@ async function runConversion(file,target,options,state) {
   const nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
   const appearancePages=output.appearancePages??model.appearancePages;
   const appearanceObjects=appearancePages?.reduce((n,page)=>n+page.flattenedObjects,0)??0;
-  const flattened=target==='pdf'?total+appearanceObjects:
-    output.flattenedObjects==null?null:output.flattenedObjects+appearanceObjects;
   const parsedRecordings=model.recordings?.length??0;
   const exportedRecordings=output.nativeRecordings??0;
   const omittedSourceRecordings=model.omittedRecordings ??
@@ -100,6 +98,7 @@ async function runConversion(file,target,options,state) {
   if (omittedRecordings) warnings.push(omittedRecordings+' 段录音未随笔记导出');
   if (model.omittedAttachments?.length) warnings.push(model.omittedAttachments.length+' 项附件未随笔记导出');
   const widthChanges=output.widthChanges??[];
+  const countWidthObjects=changes=>new Set(changes.map(({page,object})=>page+'/'+object)).size;
   const widthQuantization=output.widthQuantization??[];
   const brushChanges=output.brushChanges??[];
   const backgroundTrace=(page,sourcePage)=>model.pages[sourcePage-1].annotations.map((item,object)=>({
@@ -113,16 +112,24 @@ async function runConversion(file,target,options,state) {
     objectEncoding=[...objectEncoding,...replaced].sort((a,b)=>a.page-b.page || a.modelObject-b.modelObject);
   }
   const encodedObjects=objectEncoding?.reduce((n,item)=>n+item.targetObjects.length,0)??null;
+  const tracedPdfObjects=objectEncoding?.filter(item=>item.method==='pdf-background'||item.method==='pdf-layer').length;
+  const flattened=tracedPdfObjects==null
+    ? (target==='pdf'?total+appearanceObjects:output.flattenedObjects==null?null:output.flattenedObjects+appearanceObjects)
+    : tracedPdfObjects+(output.appearancePages?.length?0:appearanceObjects);
   const report={version:1,status:'exported',...state,
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
     ...(output.nativeCards===undefined?{}:{nativeCards:output.nativeCards}),
-    objectEncoding,encodedObjects,
+    objectEncoding,encodedObjects,pdfBackgroundObjects:flattened,
     ...(appearancePages ? {appearancePages} : {}),
     ...(output.pdfLinkTargetPagesAdded?.length ? {pdfLinkTargetPagesAdded:output.pdfLinkTargetPagesAdded} : {}),
     ...(model.pdfInkFallbacks?.length ? {pdfInkFallbacks:model.pdfInkFallbacks} : {}),
     pdfLayerObjects:flattened,approximateObjects:output.approximateObjects??null,
     unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:[],widthUnit:'page-pt',widthChanges,widthQuantization,
-    adjustedStrokeObjects:new Set(widthChanges.map(({page,object})=>page+'/'+object)).size,
+    adjustedStrokeObjects:countWidthObjects(widthChanges),
+    ...(target==='freenotes'?{
+      minimumWidthStrokeObjects:countWidthObjects(widthChanges.filter(change=>change.minimumAppliedPoints>0)),
+      rendererCompensatedStrokeObjects:countWidthObjects(widthChanges.filter(change=>change.rendererCompensation)),
+    }:{}),
     quantizedStrokeObjects:new Set(widthQuantization.map(({page,object})=>page+'/'+object)).size,
     brushChanges,brushMappingObjects:output.brushChanges?new Set(brushChanges.map(({page,object})=>page+'/'+object)).size:null,
     fontSubstitutions:output.fontSubstitutions??null,omittedRecordings,
@@ -160,6 +167,8 @@ async function runConversion(file,target,options,state) {
   if (report.brushMappingObjects) details.push(report.brushMappingObjects+' 个对象的笔刷发生映射，详见报告');
   if (report.fontSubstitutions) details.push(report.fontSubstitutions+' 个对象的字体发生替换，详见报告');
   if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的编码线宽有变化，详见报告');
+  if (report.minimumWidthStrokeObjects) details.push(report.minimumWidthStrokeObjects+' 个笔迹对象有点被调至最小线宽');
+  if (report.rendererCompensatedStrokeObjects) details.push(report.rendererCompensatedStrokeObjects+' 个笔迹对象使用了线宽渲染补偿');
   if (report.quantizedStrokeObjects) details.push(report.quantizedStrokeObjects+' 个笔迹对象有编码精度差异，详见报告');
   return {bytes:output.bytes??output,pages:state.pages,note:[...details,...warnings].join(' · '),report};
 }

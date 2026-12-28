@@ -274,6 +274,31 @@ test('seal cover keeps paths, opacity and band shadow without a raster canvas',a
   assert.equal(paths[2][1].borderWidth,0.3);
 });
 
+test('real StarNote seal cover SVG keeps its native path widths and alpha',async()=>{
+  let bytes;
+  try {
+    const outer=await unzip(new Uint8Array(await readFile(new URL('../../参考笔记/starnote原生文件导出.note',import.meta.url))));
+    const note=[...outer].find(([path])=>path.endsWith('.note'));
+    if(!note) return;
+    const files=await unzip(note[1]);
+    const cover=[...files].find(([path])=>path.endsWith('/cover_simple_seal.svg'));
+    if(!cover) return;
+    bytes=cover[1];
+  } catch(error) {
+    if(error.code==='ENOENT') return;
+    throw error;
+  }
+  const {sealCover}=await import('../src/starnote-art.js');
+  const boxes=[],paths=[];
+  const page={getHeight:()=>840,getWidth:()=>594,drawRectangle:value=>boxes.push(value),drawSvgPath:(path,style)=>paths.push({path,style})};
+  assert.equal(sealCover(page,bytes),true);
+  assert.equal(boxes.length,18);
+  assert.equal(paths.length,3);
+  assert.equal(paths[0].style.opacity,0.38);
+  assert.deepEqual(paths.slice(1).map(item=>item.style.borderWidth),[0.5,0.5]);
+  assert.deepEqual(paths.slice(1).map(item=>item.style.borderOpacity),[0.38,0.38]);
+});
+
 test('StarNote reduced solids keep the hidden-edge pitch across nested surfaces',()=>{
   const lineStyle={editable:false,type:1,dashLineIntervals:[15,15],phase:0};
   const edge={geometry:{type:'LineString',coordinates:[[0,0],[200,0]]},properties:{strokeAttr:{enableColor:true,width:5},lineStyle}};
@@ -310,6 +335,57 @@ test('StarNote refuses to export when a page background resource is missing', as
       return true;
     });
   }
+});
+
+test('StarNote SVG round-trip preserves sliced viewBox geometry and stroke caps', {
+  skip: typeof OffscreenCanvas==='undefined' || typeof Path2D==='undefined',
+}, async () => {
+  const pageInfoMap={page:{width:1000,height:500}};
+  const index=field(1,concat([field(12,jsonBytes({pageInfoMap})),field(20,jsonBytes({pageNameList:['page']}))]));
+  const template=jsonBytes({properties:{fillAttr:{color:-1},imageAttr:{relativePath:'note/templateRes/paper.svg'}}});
+  const svg=new TextEncoder().encode('<svg width="200" height="100" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid slice"><path d="M5 50 C5 10 45 10 50 50 S95 90 95 50" fill="none" stroke="#00a000" stroke-width="4" stroke-linecap="round" stroke-linejoin="bevel" stroke-dasharray="8 4" stroke-dashoffset="-2"/><path d="M15 15 Q50 45 85 15 T155 15" fill="none" stroke="#0000ff" stroke-width="3"/><path d="M105 25 A20 20 0 1 1 145 25Z" fill="#ff0000"/></svg>');
+  const bytes=zipStore([['doc/note/pb/note_info',index],['doc/template/json/page.template_json',template],['doc/note/templateRes/paper.svg',svg]]);
+  const output=await convert(new File([bytes],'curves.note'),'pdf');
+  const {PDFDocument,PDFName,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
+  const pdf=await PDFDocument.load(output.bytes);
+  const page=pdf.getPage(0);
+  const {width,height}=page.getSize();
+  assert.ok(Math.abs(width-1000*72/254)<1e-8);
+  assert.ok(Math.abs(height-500*72/254)<1e-8);
+  const [[,imageRef]]=page.node.Resources().lookup(PDFName.of('XObject')).entries();
+  const image=pdf.context.lookup(imageRef);
+  const pixels=decodePDFRawStream(image).decode();
+  const mask=decodePDFRawStream(image.dict.lookup(PDFName.of('SMask'))).decode();
+  assert.equal(mask.length,600*300);
+  assert.equal(pixels.length,mask.length*3);
+  let green=0,blue=0,red=0;
+  for (let i=0;i<mask.length;i++) {
+    if (mask[i]<128) continue;
+    const r=pixels[3*i],g=pixels[3*i+1],b=pixels[3*i+2];
+    if (g>100 && r<40 && b<40) green++;
+    if (b>200 && r<40 && g<40) blue++;
+    if (r>200 && g<40 && b<40) red++;
+  }
+  assert.ok(green>1000, 'dashed cubic curve is visible');
+  assert.ok(blue>1000, 'quadratic curve is visible');
+  assert.equal(red,0,'arc outside the sliced viewport is clipped');
+  assert.equal(output.report.modelObjects.total,0);
+  assert.equal(output.report.nativeObjects.total,0);
+  assert.equal(output.report.pdfBackgroundObjects,0);
+  assert.equal(output.report.visualPreservation,'not-compared');
+  assert.equal(output.report.appVerification,'not-tested');
+});
+
+test('StarNote reports SVG backgrounds with unsupported drawing instructions', async () => {
+  const pageInfoMap={page:{width:2100,height:2970}};
+  const index=field(1,concat([field(12,jsonBytes({pageInfoMap})),field(20,jsonBytes({pageNameList:['page']}))]));
+  const template=jsonBytes({properties:{fillAttr:{color:-1},imageAttr:{relativePath:'note/templateRes/paper.svg'}}});
+  const svg=new TextEncoder().encode('<svg width="100" height="100"><path d="M0 0 L50 50" stroke="black"/><circle cx="25" cy="25" r="10" transform="scale(2)"/></svg>');
+  const bytes=zipStore([['doc/note/pb/note_info',index],['doc/template/json/page.template_json',template],['doc/note/templateRes/paper.svg',svg]]);
+  await assert.rejects(convert(new File([bytes],'paper.note'),'pdf'),error=>{
+    assert.deepEqual(error.report.failureObjects,[{page:1,type:'StarNote 纸张底图',reason:'StarNote SVG 含有无法保留的绘图指令或属性'}]);
+    return true;
+  });
 });
 
 test('StarNote preserves a referenced shared template and fails on a missing template', async () => {
@@ -906,8 +982,17 @@ test('StarNote preserves plain default-font text when there is no native text en
   const node=pdf.getPage(index).node;
   const operators=node.Contents().asArray().map(ref=>new TextDecoder().decode(
     decodePDFRawStream(pdf.context.lookup(ref)).decode())).join('');
-  assert.ok(node.Resources().lookup(PDFName.of('Font')));
-  assert.match(operators,/<44656661756C742074657874> Tj/i);
+  if (typeof OffscreenCanvas!=='undefined') {
+    const [[,ref]]=node.Resources().lookup(PDFName.of('XObject')).entries();
+    const image=pdf.context.lookup(ref);
+    assert.equal(image.dict.get(PDFName.of('Subtype')).toString(),'/Image');
+    const alpha=image.dict.lookup(PDFName.of('SMask'));
+    assert.ok(decodePDFRawStream(alpha).decode().some(value=>value>0));
+    assert.match(operators,/\/Image-\d+ Do/);
+  } else {
+    assert.ok(node.Resources().lookup(PDFName.of('Font')));
+    assert.match(operators,/<44656661756C742074657874> Tj/i);
+  }
 });
 
 test('StarNote places under-content highlighting on PDF paper below overlapping native ink',async()=>{
@@ -1187,4 +1272,39 @@ test('StarNote to Notability traces same-named recordings and explains rejected 
   const xml=new TextDecoder().decode(library);
   assert.equal((xml.match(/<key>duration<\/key>\s*<real>4\.5<\/real>/g)??[]).length,2);
   assert.equal((xml.match(/<string>A &amp; B<\/string>/g)??[]).length,2);
+});
+
+test('StarNote recovers unique active page order and dimensions without guessing ambiguous ranks',async()=>{
+  const row=(id,rank,deleted=0)=>field(1,concat([field(1,id),field(4,rank,5),field(5,deleted),
+    field(6,jsonBytes({left:0,top:0,right:508,bottom:254}))]));
+  const archive=rank=>zipStore([
+    ['doc/note/pb/note_info',field(1,concat([field(12,jsonBytes({pageInfoMap:{a:{width:'254',height:'508'}}})),
+      field(20,jsonBytes({pageNameList:[]}))]))],
+    ['doc/virtual/page/pb/v',concat([row('b',rank),row('deleted',1,1),row('a',1)])]
+  ]);
+  const bytes=archive(2);
+  assert.equal(await identifyNoteArchive(bytes),'starnote');
+  const model=await importStarNote(await unzip(bytes),'order');
+  assert.deepEqual(model.pages.map(p=>p.size.map(Math.round)),[[72,144],[144,72]]);
+  await assert.rejects(identifyNoteArchive(archive(1)),/页序/);
+});
+
+test('StarNote to HiNote recovers missing size and keeps native ink on unknown paper',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {importHiNote}=await import('../src/hinote.js');
+  const {stroke}=await import('../src/model.js');
+  const ink=stroke([[10,20],[50,60]],[2,2],'#000000',1);
+  const {bytes}=await exportStarNote(documentModel('ink',[sheet([320,460],null,[ink])]));
+  const files=await unzip(bytes);
+  const path=[...files.keys()].find(p=>p.endsWith('/note/pb/note_info'));
+  const info=new Wire(files.get(path)).sub(1);
+  files.set(path,field(1,concat([field(12,jsonBytes({pageInfoMap:{}})),field(20,info.data(20))])));
+  const template=[...files.keys()].find(p=>p.endsWith('.template_json'));
+  files.set(template,jsonBytes({properties:{resourceAttr:{resName:'unknown'},fillAttr:{color:-1}}}));
+  const result=await convert(new File([zipStore([...files])],'ink.note'),'hinote',{editableHiNote:true});
+  assert.match(result.report.warnings.join(' '),/第 1 页.*白纸/);
+  const saved=await importHiNote(await unzip(result.bytes),'ink');
+  assert.equal(saved.pages[0].annotations[0].kind,'stroke');
+  files.delete([...files.keys()].find(p=>p.includes('/virtual/page/pb/')));
+  await assert.rejects(identifyNoteArchive(zipStore([...files])),/第 1 页尺寸无效/);
 });

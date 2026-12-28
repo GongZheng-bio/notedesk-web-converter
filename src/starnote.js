@@ -1,5 +1,6 @@
 import {nibFactors,flatMarker} from './starnote-ink.js';
 import {backplate,ruledPaper,sealCover} from './starnote-art.js';
+import {vectorImage} from './starnote-svg.js';
 import {unzip,jsonValue} from './archive.js';
 import {Wire} from './wire.js';
 import {documentModel,sheet,stroke,hexColor,objectFailure} from './model.js';
@@ -7,7 +8,7 @@ import {drawFeatures} from './starnote-geometry.js';
 import {PDFDocument,rgb} from './vendor/pdf-lib.mjs';
 import {imageSize} from './image-size.js';
 import {pageSize,readPdf} from './pdf.js';
-import {identifyNoteArchive,readStarPageIndex} from './note-kind.js';
+import {identifyNoteArchive,starPages} from './note-kind.js';
 
 const scale=72/254;
 const decode=new TextDecoder();
@@ -31,48 +32,6 @@ function pointIndex(bytes) {
   return index;
 }
 
-// Interpret only local drawing primitives. Never load a document's SVG as
-// markup or resolve external images, styles, links or attachment paths.
-async function vectorImage(bytes,background) {
-  if (typeof OffscreenCanvas==='undefined'||typeof Path2D==='undefined'||bytes.length>2000000) return;
-  const text=decode.decode(bytes);
-  const attr=(s,key)=>new RegExp('\\s'+key+'="([^"]*)"').exec(s)?.[1];
-  const header=text.match(/<svg\b[^>]*>/)?.[0]||'';
-  const w=Number(attr(header,'width')),h=Number(attr(header,'height'));
-  if (!(w>0&&h>0&&w<=4096&&h<=4096)) return;
-  const factor=Math.min(3,2400/Math.max(w,h));
-  const canvas=new OffscreenCanvas(Math.ceil(w*factor),Math.ceil(h*factor)), ctx=canvas.getContext('2d');
-  ctx.scale(factor,factor);
-  if (background) {ctx.fillStyle=background;ctx.fillRect(0,0,w,h);}
-  for (const [tag] of text.replace(/<defs\b[^>]*>[\s\S]*?<\/defs>/g,'').matchAll(/<(?:path|rect)\b[^>]*>/g)) {
-    const path=new Path2D(attr(tag,'d')||'');
-    if (tag.startsWith('<rect')) path.rect(+attr(tag,'x')||0,+attr(tag,'y')||0,+attr(tag,'width'),+attr(tag,'height'));
-    for (const key of ['fill','stroke']) {
-      const value=attr(tag,key);
-      if (!/^(#[0-9a-f]{3,8}|black|white)$/i.test(value||'')) continue;
-      ctx.globalAlpha=Number(attr(tag,key+'-opacity')??1);
-      ctx[key+'Style']=value;
-      ctx.lineWidth=Number(attr(tag,'stroke-width')??1);
-      ctx[key](path);
-    }
-  }
-  return new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer());
-}
-
-// Resolve the latest virtual page revision before looking up its resource.
-function virtualPageIndex(files,root) {
-  const index=new Map();
-  const prefix=root+'virtual/page/pb/';
-  for (const [path,bytes] of files) {
-    if (!path.startsWith(prefix) || path.slice(prefix.length).includes('/')) continue;
-    for (const row of rows(bytes)) {
-      const id=row.text(1);
-      if (id && (!index.has(id) || row.num(3)>=index.get(id).num(3))) index.set(id,row);
-    }
-  }
-  return index;
-}
-
 async function pdfPaper(row,files,root,cache) {
   const prefix='/document/'+root+'resource/content/';
   const path=row.text(10);
@@ -86,7 +45,7 @@ async function pdfPaper(row,files,root,cache) {
   return {pdf,index,originalBytes};
 }
 
-async function paper(page,files,root,id,contentPath) {
+async function paper(page,files,root,id,contentPath,warnings,pageNumber) {
   const directory=root+'template/json/';
   const fallback=directory+id+'.template_json';
   let key=fallback;
@@ -106,7 +65,9 @@ async function paper(page,files,root,id,contentPath) {
   const props=jsonValue(template).properties;
   const color=props.fillAttr?.color??-1, path=props.imageAttr?.relativePath;
   if (!path && color===-1) {
-    if (props.resourceAttr?.resName!=='template_empty') throw Error('未识别的 StarNote 纸张模板');
+    if (props.resourceAttr?.resName!=='template_empty') {
+      warnings.add('第 '+pageNumber+' 页未识别的 StarNote 纸张模板已改用白纸，未保留纸张图案');
+    }
     return;
   }
   const pdf=await PDFDocument.create(), p=pdf.addPage(page.size);
@@ -308,8 +269,8 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
   const docs=[...files.keys()].filter(p=>p.endsWith('/note/pb/note_info'));
   if (docs.length!==1) throw Error('StarNote 文档索引无效');
   const root=docs[0].slice(0,-'note/pb/note_info'.length);
-  const {ids,sizes}=readStarPageIndex(files.get(docs[0]));
-  const virtualPages=virtualPageIndex(files,root), pdfs=new Map();
+  const {ids,sizes,virtualPages}=starPages(files,root);
+  const pdfs=new Map();
   const info=new Wire(files.get(docs[0])).sub(1);
   const pdfScene=json(info,7).activeScene===3;
   const pages=new Map(), warnings=new Set(), recordings=[], sourceObjects=[];
@@ -322,7 +283,7 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
       if (contentType==='import_pdf' || contentType==='pdf') page.paper=await pdfPaper(virtual,files,root,pdfs);
       else if (contentType && contentType!=='geo_layout') throw Error('无法解析页面内容类型 '+contentType);
       else if (!contentType && pdfScene) throw Error('缺少 PDF 页面引用');
-      else await paper(page,files,root,id,virtual?.text(10));
+      else await paper(page,files,root,id,virtual?.text(10),warnings,pages.size+1);
     } catch (error) {
       throw objectFailure(pages.size+1,'StarNote 纸张底图',error.message);
     }

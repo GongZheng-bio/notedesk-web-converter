@@ -5,7 +5,7 @@ import {concat, zipStore} from './archive.js';
 import {PlistObjectTable, readPlist, writePlist, PlistReal, UID} from './plist.js';
 import {objectFailure,recordInkChange,displayPaths,documentModel,sheet,stroke,hexColor,paintBounds,mayOverlap} from './model.js';
 import {readNotabilitySession} from './note-kind.js';
-import {makePdf, readPdf, pageSize} from './pdf.js';
+import {makePdfWithLinkReport, readPdf, pageSize} from './pdf.js';
 import {uuid, empty} from './wire.js';
 import {tapePaths,reviewTape} from './starnote-ink.js';
 
@@ -698,9 +698,18 @@ export async function exportNotability(model, {editableText = false, includeReco
         const diameter=path.width/scale;
         const adjust=d=>notabilityDiameter(d,lift);
         const peak=adjust(diameter);
-        if (lift) recordInkChange(widthChanges,pageIndex+1,objectIndex+1,path,{
-          ...path,width:peak*scale,widthFactors:path.widthFactors?.map(factor=>adjust(diameter*factor)/peak),
-        });
+        if (lift) {
+          const before=widthChanges.length;
+          recordInkChange(widthChanges,pageIndex+1,objectIndex+1,path,{
+            ...path,width:peak*scale,widthFactors:path.widthFactors?.map(factor=>adjust(diameter*factor)/peak),
+          });
+          if (widthChanges.length>before) {
+            const change=widthChanges.at(-1);
+            change.sourcePage=n;
+            if (ink.sourceId) change.sourceObjectId=ink.sourceId;
+            change.targetObjectId=trace.targetObjects.at(-1).targetObjectId;
+          }
+        }
         widths.push(reuseCurve ? nativeCurve.width/scale : peak);
         const color=path.color??ink.color, alpha=Math.round((path.opacity??ink.opacity)*255);
         colors.push(...color.slice(1).match(/../g).map(hex=>parseInt(hex,16)),alpha);
@@ -858,17 +867,19 @@ export async function exportNotability(model, {editableText = false, includeReco
     const dates=add({$class:type('NSMutableDictionary','NSDictionary'),'NS.keys':[1,2,16,8,4].map(add),'NS.objects':Array(5).fill(date)});
     return {$class:type('SessionInfo'),noteTags:add(''),associatedProductsKey:list,galleryPublishHistoryKey:list,noteLastChangeDatePerTypeKey:dates,noteName:title,noteSubject:add('unsortedNotesKey'),notePackagePath:add(folder),uuidKey:add(uuid()),noteHasRecordingKey:recordings.length>0,noteCreationDateKey:date,noteModifiedDateKey:date};
   },'root');
-  const files=[[root+'PDFs/',empty],[root+'Images/',empty],[root+'metadata.plist',metadata],[root+'Session.plist',session],[root+'PDFs/'+pdfName,await makePdf(base)]];
+  const {bytes:backgroundPdf,omittedLinks,omittedPageLinks,warnings:linkWarnings}=await makePdfWithLinkReport(base);
+  const files=[[root+'PDFs/',empty],[root+'Images/',empty],[root+'metadata.plist',metadata],[root+'Session.plist',session],[root+'PDFs/'+pdfName,backgroundPdf]];
   for(const {ink,path} of pictures) files.push([root+path,ink.bytes]);
   files.push([root+'Recordings/',empty]);
   files.push([root+'Recordings/library.plist',new TextEncoder().encode(await recordingLibrary(recordings))]);
   for (const recording of recordings) files.push([root+'Recordings/'+recording.filepath,recording.bytes]);
   files.push([root+'Assets/',empty],[root,empty]);
   const warnings = recordings.length ? [recordings.length+' 段原始录音写入归档，未迁移页面关联、笔迹同步和转写'] : [];
+  warnings.push(...linkWarnings);
   if(flattenedForOrder) warnings.push(flattenedForOrder+' 个对象为保留遮挡顺序写入 PDF，无法单独编辑');
   if(Object.keys(reviewPattern).length) warnings.push('原生胶带使用 Notability 的纹理和端点');
   if(nativeText) warnings.push('原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框');
   warnings.push('在 Notability 中长按“新建”，选择“批量导入”并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件');
-  return {bytes:zipStore(files,{unix:true}), nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding, objectEncoding, flattenedObjects:base.pages.reduce((n,p)=>n+p.annotations.length,0), widthChanges,brushChanges,warnings};
+  return {bytes:zipStore(files,{unix:true}), nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding, objectEncoding, flattenedObjects:base.pages.reduce((n,p)=>n+p.annotations.length,0), widthChanges,brushChanges,omittedLinks,omittedPageLinks,warnings};
 }
 
