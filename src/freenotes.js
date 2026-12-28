@@ -1277,7 +1277,12 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     const annotations = [...page.annotations.filter(underlay), ...page.annotations.filter(item => !underlay(item))];
     const planned = annotations.map(item => {
       const dimensions = item.kind === 'image' ? imageSize(item.bytes) : null;
-      const forcePdf = vectorShapes && !customGrid && item.kind === 'shape';
+      // Native FreeNotes highlighter can paint over content regardless of archive order.
+      const underlayInk = model.sourceFormat==='starnote' && item.kind==='stroke' && item.behindContent;
+      const translucentStarInk = model.sourceFormat==='starnote' && item.kind==='stroke' &&
+        item.opacity<.99 && !item.highlighter && !item.blend && !item.brush && !item.tapePattern;
+      const forcePdf = underlayInk || translucentStarInk ||
+        (vectorShapes && !customGrid && item.kind === 'shape');
       let partial = null;
       if (!forcePdf && item.kind === 'shape') {
         const thinNotabilityLine = model.sourceFormat==='note' && !customGrid &&
@@ -1289,7 +1294,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       }
       const canLift = !forcePdf && (partial?.length || dimensions ||
         (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && item.line === 'solid'));
-      return {item,dimensions,partial,canLift};
+      return {item,dimensions,partial,canLift,underlayInk,translucentStarInk};
     });
     // Keep editable objects unless moving them above a later PDF object
     // could change what is visible. Use the planned native width and keep
@@ -1312,7 +1317,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     const columns=model.sourceFormat==='goodnotes' ? planned.filter(({item,pdf})=>
       !pdf && item.kind==='text' && !item.positionedLine && !item.rotation).map(({item})=>item.rect) : [];
     let previousRow;
-    for (const {item,dimensions,partial,canLift,pdf} of planned) {
+    for (const {item,dimensions,partial,canLift,pdf,underlayInk,translucentStarInk} of planned) {
       sourceItem=item;
       const order = entries.length;
       trace={page:i+1,modelObject:objectIndex.get(item),sourceObjectId:item.sourceId,
@@ -1322,7 +1327,11 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         background[physical-1].annotations.push(item);
         flattenedObjects++;
         if (item.kind === 'shape') flattenedShapes++;
-        if (canLift) {
+        if (underlayInk) {
+          trace.reason='底层笔迹合入 PDF 底图，保留混合模式以及与正文的遮挡顺序';
+        } else if (translucentStarInk) {
+          trace.reason='半透明普通笔迹合入 PDF 底图，避免使用会改变线宽的荧光笔';
+        } else if (canLift) {
           trace.reason='保留与后续 PDF 对象的遮挡顺序';
           flattenedForOrder++;
         }

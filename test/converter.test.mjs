@@ -2418,3 +2418,25 @@ test('Automatic leading leaves room for mixed Helvetica and CJK punctuation',asy
   assert.equal(box.rect[1],315);
   assert.ok(box.rect[3]-315>=40 && box.rect[3]-315<48);
 });
+
+test('FreeNotes preserves StarNote underlays and translucent pen without substituting highlighter',async()=>{
+  const line=(y,opacity,blend=false)=>stroke([[20,y],[70,y]],[3,3],'#cc7700',opacity,blend);
+  const pen=line(20,1);
+  const underlay={...line(20,.5,true),highlighter:true,behindContent:true};
+  const transparentPen=line(45,.5);
+  const topHighlight={...line(80,.5,true),highlighter:true};
+  const model=documentModel('StarNote layers',[sheet([791,900],null,[pen,underlay,transparentPen,topHighlight])]);
+  model.sourceFormat='starnote';
+  const output=await exportFreeNotes(model);
+  const methods=new Map(output.objectEncoding.map(row=>[row.modelObject,row.method]));
+  assert.deepEqual([1,2,3,4].map(i=>methods.get(i)),['native-layer','pdf-background','pdf-background','native-layer']);
+  const reopened=await importFreeNotes(await unzip(output.bytes),model.name);
+  const [page]=reopened.pages;
+  assert.equal(page.annotations.length,2);
+  assert.deepEqual(page.annotations[0].points,pen.points);
+  assert.equal(page.annotations[1].blend,true);
+  const {pdf,index}=page.paper;
+  const gs=pdf.getPage(index).node.Resources().lookup(PDFName.of('ExtGState'));
+  const modes=gs.entries().map(([,state])=>String(pdf.context.lookup(state).get(PDFName.of('BM'))));
+  assert.deepEqual(modes,['/Multiply','undefined']);
+});
