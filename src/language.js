@@ -49,6 +49,7 @@ const phrases = new Map(Object.entries({
 const counts = new Map(Object.entries({
   '个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中':'text objects also saved as MarginNote cards. Page text remains in the PDF background.',
   '项附件未随笔记导出':'attachments omitted',
+  '页带有导出的 PDF 底图':'pages with exported PDF backgrounds',
   '页复用原始 PDF 字节':'pages reference the original PDF bytes',
   '页使用重建的 PDF 底图':'pages use rebuilt PDF backgrounds',
   '条写入原生笔迹层':'native strokes', '条合入 PDF 底图':'strokes merged into PDF background',
@@ -86,6 +87,12 @@ function detail(value) {
   }
   const unknown = value.match(/^未识别对象 (\d+) 个。视觉效果及选择、擦除和编辑能力未完成实际软件验证$/);
   if (unknown) return unknown[1] + ' unrecognized objects. Appearance, selection, erasing and editing have not been verified in the target app.';
+  const appearance = value.match(/^第 (\d+(?:、\d+)*) 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹$/);
+  if (appearance) return 'The supplied PDF replaces the following pages because of partial erasure masks: ' + appearance[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check that the PDF shows the ink as it appeared after erasing.';
+  const unresolved = value.match(/^第 (\d+(?:、\d+)*) 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象$/);
+  if (unresolved) return 'The supplied PDF replaces the following pages because some objects could not be read: ' + unresolved[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check that the PDF includes those objects.';
+  const tape = value.match(/^第 (\d+(?:、\d+)*) 页因胶带外观改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 中的胶带遮盖状态$/);
+  if (tape) return 'The supplied PDF replaces the following pages to preserve tape appearance: ' + tape[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check the tape coverage in the PDF.';
   const n = value.match(/^(\d+) (.+)$/);
   if (n && counts.has(n[2])) return n[1] + ' ' + counts.get(n[2]);
   return phrases.get(value) ?? value;

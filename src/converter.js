@@ -22,8 +22,9 @@ export async function convert(file, target, options) {
   try { return await runConversion(file,target,options,state); }
   catch (error) {
     error.report={version:1,status:'failed',...state,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
-      editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested'},
-      failureObjects:error.objectIssues??(error.objectIssue?[error.objectIssue]:[]),error:error.message, appVerification:'not-tested'};
+      editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'},
+      failureObjects:error.objectIssues??(error.objectIssue?[error.objectIssue]:[]),error:error.message,
+      readbackVerification:'not-run',appVerification:'not-tested'};
     throw error;
   }
 }
@@ -72,7 +73,7 @@ async function runConversion(file,target,options,state) {
       throw error;
     }
   }
-  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'marginpkg' ? {title:name} : target === 'hinote' ? options : target === 'goodnotes' || (target === 'freenotes' && ['goodnotes','starnote'].includes(source)) ? options : target==='note' ? {editablePdf:source==='pdf'&&!!options?.editablePdf,editableText:source==='pdf'?!!options?.editablePdf:(source==='marginpkg'||(source==='starnote'?options?.editableText!==false:options?.editableText===true)),nativeTape:source==='starnote' && options?.nativeTape===true,includeRecordings:['freenotes','hinote','starnote'].includes(source) && options?.includeRecordings===true} : undefined);
+  const output = target === 'pdf' ? await makePdf(model) : await adapters[target][1](model, target === 'marginpkg' ? {title:name} : target === 'hinote' || target === 'starnote' ? options : target === 'goodnotes' || (target === 'freenotes' && ['goodnotes','starnote'].includes(source)) ? options : target==='note' ? {editablePdf:source==='pdf'&&!!options?.editablePdf,editableText:source==='pdf'?!!options?.editablePdf:(source==='marginpkg'||(source==='starnote'?options?.editableText!==false:options?.editableText===true)),nativeTape:source==='starnote' && options?.nativeTape===true,includeRecordings:['freenotes','hinote','starnote'].includes(source) && options?.includeRecordings===true} : undefined);
   const modelObjects={stroke:0,text:0,image:0,shape:0};
   let total=0;
   for (const page of model.pages) for (const item of page.annotations) {
@@ -84,7 +85,8 @@ async function runConversion(file,target,options,state) {
     ...(output.nativeTags ? {tag:output.nativeTags} : {}),
     ...(target==='starnote' && output.nativeTapes ? {tape:output.nativeTapes} : {})};
   const nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
-  const appearanceObjects=model.appearancePages?.reduce((n,page)=>n+page.flattenedObjects,0)??0;
+  const appearancePages=output.appearancePages??model.appearancePages;
+  const appearanceObjects=appearancePages?.reduce((n,page)=>n+page.flattenedObjects,0)??0;
   const flattened=target==='pdf'?total+appearanceObjects:
     output.flattenedObjects==null?null:output.flattenedObjects+appearanceObjects;
   const parsedRecordings=model.recordings?.length??0;
@@ -93,22 +95,31 @@ async function runConversion(file,target,options,state) {
     (model.sourceObjects??[]).filter(item=>item.kind==='recording' && item.status==='omitted');
   const omittedRecordings=parsedRecordings-exportedRecordings+omittedSourceRecordings.length;
   const warnings=[...(model.warnings??[]),...(output.warnings??[])];
+  if (output.appearancePages?.length) warnings.push('第 '+output.appearancePages.map(item=>item.page).join('、')+' 页因胶带外观改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 中的胶带遮盖状态');
+  for (const entry of model.pdfInkFallbacks??[]) warnings.push('第 '+entry.page+' 页 · '+entry.paths+' 条：'+entry.reason);
   if (omittedRecordings) warnings.push(omittedRecordings+' 段录音未随笔记导出');
   if (model.omittedAttachments?.length) warnings.push(model.omittedAttachments.length+' 项附件未随笔记导出');
   const widthChanges=output.widthChanges??[];
   const widthQuantization=output.widthQuantization??[];
   const brushChanges=output.brushChanges??[];
-  const objectEncoding=target==='pdf' ? model.pageOrder.flatMap((sourcePage,index)=>
-    model.pages[sourcePage-1].annotations.map((item,object)=>({
-      page:index+1,sourcePage,modelObject:object+1,sourceObjectId:item.sourceId,
-      modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested',
-    }))) : output.objectEncoding??null;
+  const backgroundTrace=(page,sourcePage)=>model.pages[sourcePage-1].annotations.map((item,object)=>({
+    page,sourcePage,modelObject:object+1,sourceObjectId:item.sourceId,
+    modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested',
+  }));
+  let objectEncoding=target==='pdf' ? model.pageOrder.flatMap((sourcePage,index)=>backgroundTrace(index+1,sourcePage))
+    : output.objectEncoding??null;
+  if (output.appearancePages?.length && objectEncoding) {
+    const replaced=output.appearancePages.flatMap(({page})=>backgroundTrace(page,model.pageOrder[page-1]));
+    objectEncoding=[...objectEncoding,...replaced].sort((a,b)=>a.page-b.page || a.modelObject-b.modelObject);
+  }
   const encodedObjects=objectEncoding?.reduce((n,item)=>n+item.targetObjects.length,0)??null;
   const report={version:1,status:'exported',...state,
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
     ...(output.nativeCards===undefined?{}:{nativeCards:output.nativeCards}),
     objectEncoding,encodedObjects,
-    ...(model.appearancePages ? {appearancePages:model.appearancePages} : {}),
+    ...(appearancePages ? {appearancePages} : {}),
+    ...(output.pdfLinkTargetPagesAdded?.length ? {pdfLinkTargetPagesAdded:output.pdfLinkTargetPagesAdded} : {}),
+    ...(model.pdfInkFallbacks?.length ? {pdfInkFallbacks:model.pdfInkFallbacks} : {}),
     pdfLayerObjects:flattened,approximateObjects:output.approximateObjects??null,
     unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:[],widthUnit:'page-pt',widthChanges,widthQuantization,
     adjustedStrokeObjects:new Set(widthChanges.map(({page,object})=>page+'/'+object)).size,
@@ -129,14 +140,15 @@ async function runConversion(file,target,options,state) {
           insertedSpace:page.marginNoteGaps}] : [])}}:{}),
     ...(output.pdfBackgroundPages===undefined?{}:{exportedPdfBackgroundPages:output.pdfBackgroundPages}),
     ...(output.pdfBackgrounds ? {pdfBackgrounds:output.pdfBackgrounds} : {}),
-    visualPreservation:'not-compared',appVerification:'not-tested',
-    editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested'}, warnings};
+    visualPreservation:'not-compared',readbackVerification:'not-run',appVerification:'not-tested',
+    editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'}, warnings};
   const details=[
     '转换模型对象 '+total+' 个（笔迹 '+modelObjects.stroke+'、文本 '+modelObjects.text+'、图片 '+modelObjects.image+'、图形 '+modelObjects.shape+'）',
-    (encodedObjects===null?'原生对象 '+nativeTotal+' 个':'原生对象写入 '+encodedObjects+' 条记录（含拆分）')+(flattened===null?'':'，合入 PDF 底图 '+flattened+' 个'),
+    (encodedObjects===null?'原生对象 '+nativeTotal+' 个':'原生对象写入 '+encodedObjects+' 条记录（含拆分）')+(flattened>0?'，合入 PDF 底图 '+flattened+' 个':''),
     (state.unidentifiedObjects===undefined?'未识别对象未全面统计':'未识别对象 '+state.unidentifiedObjects+' 个')+'。视觉效果及选择、擦除和编辑能力未完成实际软件验证',
   ];
   if (output.nativeCards) details.push(output.nativeCards+' 个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中');
+  if (output.pdfBackgroundPages>0) details.push(output.pdfBackgroundPages+' 页带有导出的 PDF 底图');
   if (output.pdfBackgrounds?.length) {
     const original=output.pdfBackgrounds.filter(page=>page.method==='original-bytes').length;
     const rebuilt=output.pdfBackgrounds.length-original;
@@ -144,6 +156,9 @@ async function runConversion(file,target,options,state) {
     if (rebuilt) details.push(rebuilt+' 页使用重建的 PDF 底图');
   }
   if (output.flattenedShapes) details.push(output.flattenedShapes+' 个图形合入页面');
+  if (report.approximateObjects) details.push(report.approximateObjects+' 个对象采用近似转换');
+  if (report.brushMappingObjects) details.push(report.brushMappingObjects+' 个对象的笔刷发生映射，详见报告');
+  if (report.fontSubstitutions) details.push(report.fontSubstitutions+' 个对象的字体发生替换，详见报告');
   if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的编码线宽有变化，详见报告');
   if (report.quantizedStrokeObjects) details.push(report.quantizedStrokeObjects+' 个笔迹对象有编码精度差异，详见报告');
   return {bytes:output.bytes??output,pages:state.pages,note:[...details,...warnings].join(' · '),report};

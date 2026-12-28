@@ -86,6 +86,11 @@ function asset(files, path) {
   return bytes;
 }
 
+function exportedTextPadding(data) {
+  try { return JSON.parse(data)?.notedeskTextPadding; }
+  catch { return undefined; }
+}
+
 function addElement(item,page,files,warnings) {
   const [w,h]=page.size, scale=item.scale??1;
   const x=(item.positionX+item.width/2)*w, y=(item.positionY+item.height/2)*h;
@@ -100,10 +105,18 @@ function addElement(item,page,files,warnings) {
     if (!content.text) return;
     const pad=Math.min(.03*w*scale,dx/2,dy/2);
     const fontSize=Math.min(content.fontSize,dy*2-pad);
-    // Keep the origin but allow for wider destination fonts and text insets.
-    const extra=!rotation && !content.text.includes('\n') ? Math.min(fontSize*.42,Math.max(0,w-x-dx)) : 0;
-    page.annotations.push({...content,kind:'text',rotation,fontSize,
-      rect:[x-dx+pad,y-dy+pad,x+dx+extra,y+dy+Math.min(pad,Math.max(0,h-y-dy))]});
+    const normalizedPadding=exportedTextPadding(item.data1);
+    const inset=Number.isFinite(normalizedPadding) ? normalizedPadding*w*scale : -1;
+    let rect;
+    if (inset>=0 && inset<Math.min(dx,dy)) {
+      // Our writer adds the same inset on all four sides of the model frame.
+      rect=[x-dx+inset,y-dy+inset,x+dx-inset,y+dy-inset];
+    } else {
+      // Keep room for wider destination fonts when the original inset is unknown.
+      const extra=!rotation && !content.text.includes('\n') ? Math.min(fontSize*.42,Math.max(0,w-x-dx)) : 0;
+      rect=[x-dx+pad,y-dy+pad,x+dx+extra,y+dy+Math.min(pad,Math.max(0,h-y-dy))];
+    }
+    page.annotations.push({...content,kind:'text',rotation,fontSize,rect});
     warnings.add('华为文字的字体和换行可能变化');
   } else throw Error('未识别的华为页面对象');
 }

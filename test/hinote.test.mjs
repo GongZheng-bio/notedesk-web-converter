@@ -349,6 +349,24 @@ test('Huawei reports font substitution and keeps unsupported text alignment off 
   }
 });
 
+test('Huawei text round trips remove export padding from all four frame edges',async()=>{
+  const {sheet,documentModel}=await import('../src/model.js');
+  const multiline={kind:'text',rect:[114,793,510,880],fontSize:24,text:'First line\nSecond line\nThird line'};
+  const single={...multiline,rect:[80,540,548,584],fontSize:36,text:'Single line'};
+  const labels=[multiline,single];
+  const model=documentModel('Text frame QA',[sheet([834.24,1078.825],null,labels)]);
+  const result=await exportHiNote(model);
+  assert.equal(result.nativeText,labels.length);
+  const {pages}=await importHiNote(await unzip(result.bytes),'Text frame QA');
+  for (const [i,label] of labels.entries()) {
+    const reopened=pages[0].annotations[i];
+    assert.equal(reopened.text,label.text);
+    assert.ok(Math.abs(reopened.fontSize-label.fontSize)<1e-7);
+    assert.ok(reopened.rect.every((value,j)=>Math.abs(value-label.rect[j])<1e-7),
+      `Expected ${label.rect}, got ${reopened.rect}`);
+  }
+});
+
 test('Huawei fine ink retains sub-point widths after repeated exports',async()=>{
   const {stroke,sheet,documentModel}=await import('../src/model.js');
   const widths=[0,.02,.21,.8];

@@ -18,6 +18,74 @@ import {importStarNote} from '../src/starnote.js';
 import {exportStarNote} from '../src/starnote-export.js';
 const readers={marginpkg:importMarginNote,hinote:importHiNote,freenotes:importFreeNotes,goodnotes:importGoodNotes,note:importNotability,starnote:importStarNote};
 
+for (const withOriginalPaper of [false,true]) test('Goodnotes to StarNote retains the tape PDF and linked '+(withOriginalPaper?'original paper':'blank paper'), async()=>{
+  const ink=stroke([[20,30],[100,45]],[2,3],'#2357ab',1);
+  const tape={...stroke([[20,60],[100,60]],[18,18],'#ff9f49',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const original=await PDFDocument.create();
+  original.addPage([200,300]).drawRectangle({x:120,y:20,width:33,height:10});
+  const source=await exportGoodNotes(documentModel('Tape QA',[
+    sheet([200,300],withOriginalPaper?{pdf:original,index:0}:null,[ink]),sheet([300,200],null,[tape]),
+  ]),{nativeTape:true});
+  const file=new File([source.bytes],'Tape QA.goodnotes');
+  const pdf=await PDFDocument.create();
+  pdf.addPage([200,300]).drawLine({start:{x:20,y:270},end:{x:100,y:255}});
+  const second=pdf.addPage([200,300]);
+  second.setRotation(degrees(90));
+  second.setCropBox(5,10,190,280);
+  await assert.rejects(convert(file,'starnote',{appearancePdf:new Blob([await pdf.save()])}),error=>{
+    assert.deepEqual(error.report.failureObjects.map(issue=>issue.page),[2,2]);
+    assert.match(error.report.error,/没有绘制内容/);
+    return true;
+  });
+  second.drawRectangle({x:20,y:131,width:80,height:18});
+  const external=pdf.context.register(pdf.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[20,131,100,149],Border:[0,0,0],
+    A:{S:'URI',URI:PDFString.of('https://example.org/')},
+  }));
+  const internal=pdf.context.register(pdf.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[20,150,100,170],Border:[0,0,0],
+    Dest:[pdf.getPage(0).ref,'Fit'],
+  }));
+  second.node.set(PDFName.of('Annots'),pdf.context.obj([external,internal]));
+  const result=await convert(file,'starnote',{appearancePdf:new Blob([await pdf.save()])});
+  assert.equal(result.report.pdfLayerObjects,1);
+  assert.equal(result.report.nativeObjects.stroke,1);
+  assert.equal(result.report.appearancePages[0].page,2);
+  assert.equal(result.report.appearancePages[0].objects[0].type,'Goodnotes 胶带');
+  assert.deepEqual(result.report.objectEncoding.map(({page,method})=>[page,method]),
+    [[1,'native-layer'],[2,'pdf-background']]);
+  assert.equal(result.report.objectEncoding[1].sourceObjectId,result.report.appearancePages[0].objects[0].sourceObjectId);
+  assert.equal(result.report.visualPreservation,'not-compared');
+  assert.deepEqual(result.report.omittedPageLinks,[]);
+  assert.deepEqual(result.report.pdfLinkTargetPagesAdded,[1]);
+  const restored=await importStarNote(await unzip(result.bytes),'Tape QA');
+  assert.deepEqual(restored.pages.map(({size})=>size.map(Math.round)),[[200,300],[300,200]]);
+  assert.equal(restored.pages[1].annotations.length,0);
+  assert.ok(restored.pages[1].paper);
+  const {pdf:background,index}=restored.pages[1].paper;
+  const backgroundPage=background.getPage(index);
+  assert.equal(backgroundPage.getRotation().angle,90);
+  assert.deepEqual(backgroundPage.getCropBox(),second.getCropBox());
+  const [uriLink,pageLink]=backgroundPage.node.Annots().asArray().map(ref=>background.context.lookup(ref));
+  assert.equal(uriLink.lookup(PDFName.of('A')).lookup(PDFName.of('URI')).decodeText(),'https://example.org/');
+  const target=restored.pages[0].paper;
+  assert.equal(target.pdf,background);
+  const targetPage=background.getPage(target.index);
+  assert.equal(pageLink.lookup(PDFName.of('Dest')).get(0),targetPage.ref);
+  const targetContent=targetPage.node.Contents().asArray().map(ref=>
+    Buffer.from(decodePDFRawStream(background.context.lookup(ref)).decode()).toString()).join('');
+  if (withOriginalPaper) assert.match(targetContent,/33 0 l/);
+  else assert.equal(targetContent,'');
+  assert.doesNotMatch(targetContent,/100 255 l/);
+  const stream=backgroundPage.node.Contents().get(0);
+  assert.match(Buffer.from(decodePDFRawStream(background.context.lookup(stream)).decode()).toString(),/80 0 l/);
+  const [pen]=restored.pages[0].annotations;
+  assert.equal(pen.kind,'stroke');
+  assert.equal(pen.color,ink.color);
+  assert.ok(Math.abs(pen.width-ink.width)<0.001);
+  assert.deepEqual(pen.points.map(point=>point.map(Math.round)),ink.points);
+});
+
 test('PDF conversion reports which output pages retain the source ink',async()=>{
   const ink=stroke([[10,20],[30,40]],[2,2],'#a02020',1);
   const model=documentModel('PDF trace',[sheet([200,300]),sheet([300,200],null,[ink])]);
@@ -279,6 +347,15 @@ test('PDF → Huawei Notes embeds the original PDF bytes',async()=>{
   assert.deepEqual(papers[0][1],source);
 });
 
+test('PDF → StarNote reports embedded pages separately from flattened objects',async()=>{
+  const source=await matrixPdf;
+  const out=await convert(new File([source],'background.pdf'),'starnote');
+  assert.equal(out.report.exportedPdfBackgroundPages,2);
+  assert.equal(out.report.pdfLayerObjects,0);
+  assert.match(out.note,/2 页带有导出的 PDF 底图 · 2 页复用原始 PDF 字节/);
+  assert.doesNotMatch(out.note,/合入 PDF 底图 0 个/);
+});
+
 test('resized PDF paper is rebuilt for PDF and Huawei Notes export',async()=>{
   const source=await matrixPdf;
   const pdf=await readPdf(source);
@@ -323,6 +400,7 @@ test('conversion summary reports source and fallback object counts', async () =>
   assert.match(result.note,/原生对象/);
   assert.equal(result.report.unidentifiedObjects,null);
   assert.equal(result.report.appVerification,'not-tested');
+  assert.equal(result.report.editing.reopenAfterEdit,'not-tested');
   assert.equal(result.report.adjustedStrokeObjects,1);
   const [change]=result.report.widthChanges;
   assert.equal(change.page,1);
@@ -619,6 +697,25 @@ test('Notability keeps overlapping predecessors in the PDF and independent ink e
   assert.ok(output.warnings.some(warning=>warning.startsWith('2 个对象为保留遮挡顺序')));
 });
 
+test('Notability checks calibrated thin ink against later PDF objects before lifting it', async()=>{
+  const ink=y=>stroke([[10,y],[40,y]],[0.2,0.2],'#1647a0',1);
+  const cover={kind:'shape',points:[[15,30.42],[35,30.42],[35,45],[15,45]],closed:true,
+    width:0.01,color:'#000000',opacity:1,fill:'#ffffff',fillOpacity:1};
+  const model=documentModel('Thin ink near a shape',[sheet([610,900],null,[ink(30),cover,ink(80)])]);
+  model.sourceFormat='goodnotes';
+  const output=await exportNotability(model);
+  assert.deepEqual(output.objectEncoding.map(({method})=>method),['pdf-background','pdf-background','native-layer']);
+  assert.equal(output.flattenedObjects,2);
+  assert.deepEqual(output.widthChanges.map(({object,before,after})=>({object,before,after})),
+    [{object:3,before:[0.2,0.2],after:[0.5,0.5]}]);
+  const reopened=await importNotability(await unzip(output.bytes),model.name);
+  const [page]=reopened.pages;
+  assert.ok(page.paper);
+  assert.equal(page.annotations.length,1);
+  assert.ok(Math.abs(page.annotations[0].points[0][1]-80)<1e-5);
+  assert.ok(Math.abs(page.annotations[0].width-0.5)<1e-5);
+});
+
 test('FreeNotes stops when a recorded stroke has no readable path', async()=>{
   const ink=stroke([[10,10],[40,20]],[2,2],'#000000',1);
   const archive=await exportFreeNotes(documentModel('Invalid ink',[sheet([321,456],null,[ink])]));
@@ -660,6 +757,7 @@ test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
     assert.equal(error.report.visualPreservation,'failed');
     assert.equal(error.report.pages,2);
     assert.equal(error.report.editing.erase,'not-tested');
+    assert.equal(error.report.editing.reopenAfterEdit,'not-tested');
     assert.match(error.report.error,/导出为包含手写的 PDF/);
     const issues=error.report.failureObjects;
     assert.deepEqual(issues.map(issue=>issue.page),[1,2]);
@@ -691,8 +789,33 @@ test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
     assert.match(error.report.error,/与原笔记的底图文件完全相同/);
     return true;
   });
+  const resavedBackground=await readPdf(referenceBytes);
+  resavedBackground.setTitle('Changed document metadata');
+  const resavedBytes=await resavedBackground.save({useObjectStreams:false});
+  assert.notDeepEqual(resavedBytes,referenceBytes);
+  await assert.rejects(convert(wrongSource,'note',{appearancePdf:new Blob([resavedBytes])}),error=>{
+    assert.equal(error.report.visualPreservation,'failed');
+    assert.equal(error.report.failureObjects[0].sourceObjectId,'masked-stroke-1');
+    assert.equal(error.report.failureObjects.at(-1).page,1);
+    assert.match(error.report.error,/与原笔记的底图内容完全相同/);
+    return true;
+  });
+  resavedBackground.getPage(1).drawLine({start:{x:15,y:45},end:{x:30,y:55}});
+  const otherPageChanged=await resavedBackground.save();
+  await assert.rejects(convert(wrongSource,'note',{appearancePdf:new Blob([otherPageChanged])}),error=>{
+    assert.equal(error.report.failureObjects[0].sourceObjectId,'masked-stroke-1');
+    assert.equal(error.report.failureObjects.at(-1).page,1);
+    assert.match(error.report.error,/对应页与原底图相同/);
+    return true;
+  });
   const contents=page=>page.node.Contents().asArray().map(ref=>
     Buffer.from(decodePDFRawStream(page.doc.context.lookup(ref)).decode()).toString());
+  const changedInk='0 0 1 RG 2 w 10 446 m 30 442 l S';
+  const contentRef=resavedBackground.getPage(0).node.Contents().get(0);
+  resavedBackground.context.assign(contentRef,resavedBackground.context.flateStream(changedInk));
+  const changedBytes=await resavedBackground.save({useObjectStreams:false});
+  const changedResult=await convert(wrongSource,'pdf',{appearancePdf:new Blob([changedBytes])});
+  assert.ok(contents((await readPdf(changedResult.bytes)).getPage(0)).includes(changedInk));
   const expectedPaper=contents((await readPdf(referenceBytes)).getPage(0));
   for (const target of targets('freenotes')) {
     const result=await convert(source,target,{appearancePdf});
@@ -742,7 +865,7 @@ test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
   await assert.rejects(convert(source,'note',{appearancePdf:new Blob([await reference.save()])}),/PDF 页数与原笔记不一致/);
 });
 
-test('FreeNotes reports the page of a missing image over a PDF background', async()=>{
+test('FreeNotes reports a missing image and can retain its page from a companion PDF', async()=>{
   const pdf=await readPdf(await matrixPdf);
   const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
   const image={kind:'image',bytes,rect:[25,25,75,75]};
@@ -763,6 +886,21 @@ test('FreeNotes reports the page of a missing image over a PDF background', asyn
     }]);
     return true;
   });
+  const companion=await readPdf(await matrixPdf);
+  const imageRef=await companion.embedPng(bytes);
+  companion.getPage(1).drawImage(imageRef,{x:25,y:25,width:50,height:50});
+  const result=await convert(file,'goodnotes',{appearancePdf:new Blob([await companion.save()])});
+  const [fallback]=result.report.appearancePages;
+  assert.equal(fallback.page,2);
+  assert.equal(fallback.flattenedObjects,1);
+  assert.equal(fallback.objects[0].type,'FreeNotes 图片');
+  assert.ok(fallback.objects[0].sourceObjectId);
+  assert.equal(result.report.visualPreservation,'not-compared');
+  const reopened=await importGoodNotes(await unzip(result.bytes),model.name);
+  assert.equal(reopened.pages[1].annotations.length,0);
+  const {pdf:appearance,index}=reopened.pages[1].paper;
+  const contents=appearance.getPage(index).node.Contents().asArray();
+  assert.ok(contents.some(ref=>Buffer.from(decodePDFRawStream(appearance.context.lookup(ref)).decode()).toString().includes(' Do')));
 });
 
 test('Notability preserves both image and ink stacking orders and image opacity', async()=>{
@@ -1643,18 +1781,46 @@ test('Explicit Apple emoji runs do not add a fallback descent for every row',asy
   assert.ok(box.rect[3]-box.rect[1]>=138 && box.rect[3]-box.rect[1]<150);
 });
 
+test('Uniform multiline captions preserve measured pitch without extending into the next row',async()=>{
+  const list={kind:'text',text:'• Study 学习\n• Plan 计划\n• Life 生活',fontKey:'Helvetica Neue',fontSize:24,
+    rect:[100,0,285,87],goodnotesFloatingText:true,wrappingWidth:600,minFreeNotesHeight:112};
+  const next={...list,text:'正文',rect:[100,106,148,135],minFreeNotesHeight:29};
+  const model=documentModel('rows',[sheet([791,960],null,[list,next])]);
+  model.sourceFormat='goodnotes';
+  const [a,b]=(await importFreeNotes(await unzip((await exportFreeNotes(model)).bytes),'rows')).pages[0].annotations;
+  assert.equal(a.lineHeight,29);
+  assert.equal(a.fontSize,24);
+  assert.equal(a.text,list.text);
+  assert.ok(a.rect[3]-a.rect[1]>=87 && a.rect[3]<=b.rect[1]);
+});
+
 test('An oversized Goodnotes multiline title stays above the next caption',async()=>{
   const title={kind:'text',text:'Notebook\n笔记',fontKey:'Georgia',fontSize:56,
-    rect:[100,0,410,126],wrappingWidth:1400,minFreeNotesHeight:172};
-  const next={kind:'text',text:'正文',rect:[100,165,150,194],fontSize:24};
+    rect:[100,0,410,126],wrappingWidth:1400,minFreeNotesHeight:172,goodnotesFloatingText:true};
+  const next={kind:'text',text:'正文',rect:[100,165,150,194],fontSize:24,goodnotesFloatingText:true,wrappingWidth:600};
   const model=documentModel('title',[sheet([791,960],null,[title,next])]);
   model.sourceFormat='goodnotes';
   const [a,b]=(await importFreeNotes(await unzip((await exportFreeNotes(model)).bytes),'title')).pages[0].annotations;
   assert.equal(a.text,title.text);
   assert.equal(a.fontSize,56);
-  assert.equal(a.rect[1],0);
+  assert.equal(a.lineHeight,63);
+  assert.equal(a.rect[1],8);
   assert.ok(a.rect[2]>=410 && a.rect[2]<600);
-  assert.ok(a.rect[3]>=159 && a.rect[3]<=b.rect[1]);
+  assert.ok(a.rect[3]-a.rect[1]>=159 && a.rect[3]<=b.rect[1]);
+});
+
+test('Georgia bold Latin heading above Han text keeps first baseline and original size',async()=>{
+  const title={kind:'text',text:'Notebook\n笔记',fontKey:'Georgia',fontSize:56,bold:true,
+    rect:[100,0,410,126],wrappingWidth:1400,minFreeNotesHeight:172,goodnotesFloatingText:true};
+  const model=documentModel('mixed title',[sheet([791,960],null,[title,{...title,lineHeight:63,rect:[100,200,410,326]}])]);
+  model.sourceFormat='goodnotes';
+  const [a,b]=(await importFreeNotes(await unzip((await exportFreeNotes(model)).bytes),'mixed title')).pages[0].annotations;
+  assert.equal(a.lineHeight,70);
+  assert.equal(a.fontSize,56);
+  assert.equal(a.text,title.text);
+  assert.ok(a.rect[1]>=0 && a.rect[1]<4);
+  assert.equal(b.lineHeight,63);
+  assert.equal(b.rect[1],208);
 });
 
 test('A wrapped paragraph retains fractional space after the final full-width glyph',async()=>{
@@ -1715,6 +1881,26 @@ test('Goodnotes family and weight resolve to native Georgia and Futura faces',as
   assert.equal(label.fontSize,64);
   assert.equal(label.align,'center');
   assert.equal(label.rect[0]+label.rect[2],791);
+});
+
+test('Goodnotes measured custom face reserves both insets against the right edge',async()=>{
+  const item={kind:'text',text:'末字需要留白',fontKey:'CustomFace',fontSize:32,
+    goodnotesFloatingText:true,wrappingWidth:800,rect:[876,297,1084,340]};
+  const model=documentModel('custom-edge',[sheet([1091,1543],null,[item])]);
+  model.sourceFormat='goodnotes';
+  const [box]=(await importFreeNotes(await unzip((await exportFreeNotes(model)).bytes),'custom-edge')).pages[0].annotations;
+  assert.equal(box.text,item.text);
+  assert.ok(Math.abs(box.fontSize-32)<1e-6);
+  assert.ok(Math.abs(box.rect[2]-1091)<1e-4);
+  assert.ok(Math.abs(box.rect[2]-box.rect[0]-208-8*1091/791)<1e-4);
+  // Float32 noise in a page-top label must not disable right-edge padding.
+  item.rotation=-0.000003;
+  item.rect=[876,0,1084,43];
+  const [top]=(await importFreeNotes(await unzip((await exportFreeNotes(model)).bytes),'custom-edge')).pages[0].annotations;
+  assert.ok(Math.abs(top.rotation-item.rotation)<1e-8);
+  assert.ok(top.rect[1]>=-1e-5 && top.rect[2]<=1091+1e-5);
+  assert.ok(Math.abs(top.rect[2]-top.rect[0]-208-8*1091/791)<1e-4);
+  assert.ok(Math.abs(top.fontSize-32)<1e-6);
 });
 
 test('Goodnotes measured weekday labels ignore the large wrapping limit and keep their anchors',async()=>{

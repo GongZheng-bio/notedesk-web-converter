@@ -8,7 +8,7 @@ import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipStore} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
 import {dashRuns,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
-import {foldPdfAnnotationAppearances, makePdf, readPdf, pageSize} from './pdf.js';
+import {foldPdfAnnotationAppearances, makePdf, readPdf, pageSize, sameBytes, samePdfApartFromInfo, samePdfPage} from './pdf.js';
 import {PDFDocument, PDFName} from './vendor/pdf-lib.mjs';
 
 function templateBytes() {
@@ -126,14 +126,15 @@ const pingFangAdvances=[
   59,59,37,51,36,57,49,76,52,50,49,32,20,32,50
 ];
 const fallbackGlyph=/[\u2460-\u24ff\u25a0-\u25ff\u2776-\u2793\p{Extended_Pictographic}]/u;
-function goodnotesTextLayout(item,scale,width,pageWidth,columns) {
-  const base=(item.fontSize??16)*scale, fixed=(item.lineHeight??0)*scale;
+function goodnotesTextLayout(item,scale,width,pageWidth,columns,inferredPitch) {
+  const base=(item.fontSize??16)*scale, fixed=(item.lineHeight??inferredPitch??0)*scale;
   const runs=item.runs??[];
   let offset=0,index=0,x=0,largest=0,height=0,longest=0,hardWidth=0,maxSize=0;
   const start=item.rect[0]*scale;
   // Float32 transforms on axis-aligned Goodnotes labels can contain a few
   // millionths of a degree. Keep the transform, but allow inset compensation.
-  const room=Math.abs(item.rotation??0)>1e-4 ? 0 : item.align==='right' ? start : item.align==='center' ?
+  const horizontal=Math.abs(item.rotation??0)<=1e-4;
+  const room=!horizontal ? 0 : item.align==='right' ? start : item.align==='center' ?
     2*Math.min(start,pageWidth-start-width) : pageWidth-start-width;
   const allowance=Math.max(0,Math.min(room,base+8));
   let widestRow=0,descent=0,fallbackRow=false,rows=0;
@@ -149,7 +150,7 @@ function goodnotesTextLayout(item,scale,width,pageWidth,columns) {
     // as circled numbers. Ordinary rows only need descent at the end.
     // Automatic leading can expand for CJK fallback in Latin text.
     height+=Math.max(fixed,size*(mixed ? 1.7 : 1.4));
-    descent=fixed ? size*.36 : 0;
+    descent=fixed && !inferredPitch ? size*.36 : 0;
     if(fallbackRow){height+=descent;descent=0;}
     fallbackRow=false;
     x=largest=0;
@@ -191,7 +192,11 @@ function goodnotesTextLayout(item,scale,width,pageWidth,columns) {
   // belongs to the source line. Restore both TextKit insets in full.
   const paragraph=wrapped && explicitLines>1 && width>=base*4 && !item.wrappingWidth;
   const target=paragraph ? width : wrapped ? Math.min(width,widestRow) : longest;
-  const needed=Math.max(0,target+inset-width);
+  // A custom face available inside FreeNotes can be wider than the system
+  // fallback. Protect the measured single-line advance before adding insets.
+  const measuredAdvance=item.goodnotesFloatingText && explicitLines===1 && !wrapped ?
+    (item.rect[2]-item.rect[0])*scale : 0;
+  const needed=Math.max(0,Math.max(target,measuredAdvance)+inset-width);
   let grow=Math.min(allowance,needed);
   // Avoid a second line of empty selection area when the last glyph fits.
   if(grow && explicitLines===1 && longest+8<=width+grow){
@@ -225,7 +230,7 @@ function goodnotesTextLayout(item,scale,width,pageWidth,columns) {
   let shift=0;
   // At the page edge borrow only the missing inset from the opposite
   // side. Keep the page-facing edge fixed and avoid adjacent captions.
-  if(!wrapped && !item.rotation && !item.positionedLine && explicitLines===1 &&
+  if(!wrapped && horizontal && !item.positionedLine && explicitLines===1 &&
       needed>grow && needed<=8 && start>=0 && start+width<=pageWidth+1e-6){
     const leftGap=start, rightGap=Math.max(0,pageWidth-start-width);
     const anchor=item.align==='right' ? 1 : item.align==='center' ? .5 : 0;
@@ -276,6 +281,25 @@ function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key
   // Modern Goodnotes stores a wrapping limit even for one-character labels.
   // The measured frame already accounts for the font and its alignment.
   const lines=text.split('\n').length;
+  // A measured floating caption with uniform type and explicit breaks
+  // records the combined height of its rows. Automatic FreeNotes leading
+  // expands mixed-script rows. Exclude sticky notes, wraps and rich runs.
+  let inferredPitch,baselineOffset=0;
+  if(pageWidth && item.goodnotesFloatingText && lines>1 && !item.lineHeight &&
+      !item.runs?.length && !item.backgroundColor && !text.endsWith('\n')){
+    const pitch=(bottom-top)/lines;
+    if(pitch>=item.fontSize*1.1 && pitch<=item.fontSize*1.35)
+      inferredPitch=pitch;
+    // Georgia uses a different face for a Han-only second line. In the
+    // native apps, 1.25 em matches the gap after the Latin title. Fixed
+    // leading also lowers the first baseline, so reclaim part of the inset.
+    if(inferredPitch && lines===2 && !item.rotation && item.bold &&
+        /^Georgia(?:-Bold)?$/.test(item.fontKey) && /^[A-Za-z][^\n\p{Script=Han}]*\n\p{Script=Han}+$/u.test(text)){
+      const extra=Math.max(0,item.fontSize*1.25-pitch);
+      inferredPitch+=extra;
+      baselineOffset=Math.min(8,extra*2/3);
+    }
+  }
   // Preserve multiline wrap limits that fit the page. An oversized limit
   // on a short title otherwise makes the entire page a selection target.
   const measured=pageWidth && !item.backgroundColor && item.wrappingWidth>right-left &&
@@ -285,7 +309,7 @@ function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key
     2*Math.min(left,pageWidth/scale-right) : pageWidth/scale-right;
   const originalWidth = measured ? right-left+Math.max(0,Math.min(item.wrappingWidth-(right-left),slack/scale,room)) :
     Math.max(right-left, item.wrappingWidth ?? 0);
-  const layout=pageWidth && !item.backgroundColor ? goodnotesTextLayout(item,scale,originalWidth*scale,pageWidth,columns) : null;
+  const layout=pageWidth && !item.backgroundColor ? goodnotesTextLayout(item,scale,originalWidth*scale,pageWidth,columns,inferredPitch) : null;
   const contentWidth=originalWidth+(layout?.grow??0)/scale;
   const width = contentWidth*scale+(item.backgroundColor ? 0 : 10);
   // Reserve the full final line and rounding space without shrinking the glyphs.
@@ -297,7 +321,7 @@ function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key
   // Keep the source height and calculated line metrics when that estimate
   // alone would extend the selection into the next caption.
   let minimum=(item.minFreeNotesHeight ?? 0)*scale;
-  if(measured && lines>1 && !item.rotation && columns){
+  if((measured || inferredPitch) && lines>1 && !item.rotation && columns){
     for(const [x,y,end] of columns){
       if(y>=bottom && x<right && end>left) minimum=Math.min(minimum,(y-top)*scale);
     }
@@ -327,7 +351,7 @@ function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key
     if(item.goodnotesFloatingText && !item.backgroundColor){
       const roomX=Math.max(0,pageWidth-originX-width+5);
       if(!anchor) originX+=Math.min(roomX,Math.max(0,10*scale-3));
-      originY+=8*scale;
+      originY+=(8-baselineOffset)*scale;
     }
     if(!item.backgroundColor && originY+height>pageHeight)
       originY=Math.max(0,pageHeight-height);
@@ -346,7 +370,10 @@ function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key
   // in a taller frame. Use the available single row without resizing glyphs.
   const heading=pageWidth && item.positionedLine && lines===1 && fixedHeight>0 && fixedHeight<size;
   const rowHeight=Math.min(bottom-top,size*1.2/scale);
-  writeTextStyles(objects,heading && rowHeight>item.lineHeight ? {...item,lineHeight:rowHeight} : item,scale);
+  // The measured caption already reserves natural line height and padding.
+  // Adding fixed-line descent again would cover the next caption.
+  const lineHeight=heading && rowHeight>item.lineHeight ? rowHeight : inferredPitch;
+  writeTextStyles(objects,lineHeight ? {...item,lineHeight} : item,scale);
   const data=writePlist(archive);
   const digest=attachmentDigest(data);
   const background = item.backgroundColor
@@ -773,10 +800,10 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   }));
   const papers = new Map(), pages = [];
   const checkedAppearanceAssets = new Map();
-  const erasureIssues = [];
+  const appearanceIssues = [];
   const appearancePages = [];
   let tapeCount = 0;
-  for (const raw of entries) {
+  async function readPage(raw) {
     const entry = new Wire(raw), row = layout.get(entry.text(1)), link = entry.sub(4);
     const template = entry.sub(5).sub(5);
     const attachedPdf = link.text(2), asset = attachedPdf || template.text(5);
@@ -802,8 +829,8 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     }
     const annotations = [];
     const pageNumber = pages.length + 1;
-    const firstIssue = erasureIssues.length;
-    const addObject = (raw, fullPage = false) => {
+    const firstIssue = appearanceIssues.length;
+    const readObject = (raw, fullPage) => {
       const record=new Wire(raw), obj=record.sub(2).sub(1), box=obj.sub(4), pos=box.sub(1), dims=box.sub(2), matrix=obj.sub(5);
       const x=pos.num(1)/scale,y=pos.num(2)/scale,w=dims.num(1)/scale,h=dims.num(2)/scale;
       const rotation=Math.atan2(matrix.num(2),matrix.num(1,1))*180/Math.PI;
@@ -835,6 +862,15 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       if (sourceId) Object.assign(item,{sourceId,targetObjectId:sourceId});
       annotations.push({item,stamp,fullPage});
     };
+    const addObject = (raw, fullPage = false) => {
+      try { readObject(raw, fullPage); }
+      catch (error) {
+        if (!appearancePdf || !error.objectIssue) throw error;
+        const record = new Wire(raw);
+        const sourceObjectId = record.sub(2).sub(1).text(1) || record.text(1);
+        appearanceIssues.push({...error.objectIssue,...(sourceObjectId ? {sourceObjectId} : {})});
+      }
+    };
     if (entry.data(9).length) {
       const full=new Wire(read('FNPagesFullScreenText/'+entry.text(9)+'.dat'));
       if ([...full.fields.keys()].some(k=>k>3)) throw Error('此自由笔记全文编辑区的版本暂未支持');
@@ -853,7 +889,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             const reason = paper
               ? '无法保留局部擦除蒙版，原 PDF 底图无法证明包含擦除后的笔迹'
               : '无法保留局部擦除蒙版，此页没有可用的 PDF 底图';
-            erasureIssues.push({page:pageNumber,type:'FreeNotes 笔迹',reason,
+            appearanceIssues.push({page:pageNumber,type:'FreeNotes 笔迹',reason,
               ...(sourceObjectId ? {sourceObjectId} : {})});
             continue;
           }
@@ -901,10 +937,6 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         } catch (error) {
           const failure = objectFailure(pageNumber,'FreeNotes 笔迹',error.message);
           if (sourceObjectId) failure.objectIssue.sourceObjectId = sourceObjectId;
-          if (erasureIssues.length) {
-            failure.objectIssues = [...erasureIssues,failure.objectIssue];
-            failure.pageCount = entries.length;
-          }
           throw failure;
         }
       }
@@ -932,23 +964,22 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       const index=pageNumber-1;
       const pdfSize=pageSize(appearancePdf.getPage(index));
       if (!size.every((value,axis)=>Math.abs(value-pdfSize[axis])<=0.5)) {
-        const failure=objectFailure(pageNumber,'FreeNotes 手写 PDF','页面尺寸或方向与原笔记不一致');
-        failure.objectIssues=[...erasureIssues,failure.objectIssue];
-        failure.pageCount=entries.length;
-        throw failure;
+        throw objectFailure(pageNumber,'FreeNotes 手写 PDF','页面尺寸或方向与原笔记不一致');
       }
-      if (erasureIssues.length>firstIssue) {
-        if (asset && appearanceBytes) {
+      if (appearanceIssues.length>firstIssue) {
+        if (paper) {
           if (!checkedAppearanceAssets.has(asset)) {
             const original=read('PDFs/' + asset + '.pdf');
-            checkedAppearanceAssets.set(asset,original.length===appearanceBytes.length &&
-              original.every((byte,i)=>byte===appearanceBytes[i]));
+            const sameFile=appearanceBytes && sameBytes(original,appearanceBytes);
+            const match=sameFile ? '底图文件' : samePdfApartFromInfo(paper.pdf,appearancePdf) ? '底图内容' : null;
+            checkedAppearanceAssets.set(asset,match);
           }
-          if (checkedAppearanceAssets.get(asset)) {
-            const failure=objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 与原笔记的底图文件完全相同，请选择包含手写内容的导出 PDF');
-            failure.objectIssues=[...erasureIssues,failure.objectIssue];
-            failure.pageCount=entries.length;
-            throw failure;
+          const match=checkedAppearanceAssets.get(asset);
+          if (match) {
+            throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 与原笔记的'+match+'完全相同，请选择包含手写内容的导出 PDF');
+          }
+          if (await samePdfPage(paper,appearancePdf,index)) {
+            throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 对应页与原底图相同，请选择包含该页对象外观的导出 PDF');
           }
         }
         let fallback={pdf:appearancePdf,index};
@@ -968,16 +999,13 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           }
           if (!hasContent && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
         } catch (error) {
-          const failure=objectFailure(pageNumber,'FreeNotes 手写 PDF',error.message);
-          failure.objectIssues=[...erasureIssues,failure.objectIssue];
-          failure.pageCount=entries.length;
-          throw failure;
+          throw objectFailure(pageNumber,'FreeNotes 手写 PDF',error.message);
         }
-        const objects=erasureIssues.splice(firstIssue);
+        const objects=appearanceIssues.splice(firstIssue);
         appearancePages.push({page:pageNumber,objects,foldedAnnotations:foldedAnnotationCount>0,
           foldedAnnotationCount,flattenedObjects:annotations.length+objects.length});
         pages.push(sheet(size,fallback));
-        continue;
+        return;
       }
     }
     const page = sheet(size, paper, annotations.map(({item})=>item));
@@ -1002,11 +1030,19 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     }
     pages.push(page);
   }
-  if (erasureIssues.length) {
-    const {page,type,reason} = erasureIssues[0];
+  try {
+    for (const raw of entries) await readPage(raw);
+  } catch (error) {
+    const masks = [...appearancePages.flatMap(page => page.objects), ...appearanceIssues];
+    if (masks.length) error.objectIssues = error.objectIssue ? [...masks, error.objectIssue] : masks;
+    if (masks.length || error.objectIssue?.type === 'FreeNotes 手写 PDF') error.pageCount = entries.length;
+    throw error;
+  }
+  if (appearanceIssues.length) {
+    const {page,type,reason} = appearanceIssues[0];
     const failure = objectFailure(page,type,reason);
     failure.message += '。如需保留页面外观，请在自由笔记中将当前笔记导出为包含手写的 PDF，再上传该 PDF 进行转换。';
-    failure.objectIssues = erasureIssues;
+    failure.objectIssues = appearanceIssues;
     failure.pageCount = entries.length;
     throw failure;
   }
@@ -1033,7 +1069,10 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   model.warnings = [];
   if (appearancePages.length) {
     model.appearancePages=appearancePages;
-    model.warnings.push('第 '+appearancePages.map(item=>item.page).join('、')+' 页使用提供的手写 PDF 整页保留外观，页内对象不可单独编辑');
+    const maskedPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 笔迹'));
+    const unresolvedPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type!=='FreeNotes 笔迹'));
+    if (maskedPages.length) model.warnings.push('第 '+maskedPages.map(item=>item.page).join('、')+' 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹');
+    if (unresolvedPages.length) model.warnings.push('第 '+unresolvedPages.map(item=>item.page).join('、')+' 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象');
   }
   if (tapeCount) model.warnings.push(tapeCount+' 条自由笔记胶带无法点击揭开，未提供印花的胶带按纯色显示');
   return model;

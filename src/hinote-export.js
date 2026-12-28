@@ -195,7 +195,8 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
       const obj={...base,id:crypto.randomUUID(),notePageId,elementType:text?0:1,scale:1,
         positionX:(x-pad)/w,positionY:(y-pad)/h,positionZ:page.pageElement.length,
         width:(r-x+2*pad)/w,height:(b-y+2*pad)/h,angle:(e.rotation??0)*Math.PI/180,
-        data1:JSON.stringify({sourceDpi:text?'400':'0',type:'0',stretchSplits:'null'})};
+        data1:JSON.stringify({sourceDpi:text?'400':'0',type:'0',stretchSplits:'null',
+          notedeskTextPadding:text?pad/w:undefined})};
       if(text) {
         obj.contentText=e.text;
         const value=e.text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\n','<br/>');

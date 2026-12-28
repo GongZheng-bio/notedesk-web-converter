@@ -533,7 +533,11 @@ function starShape(ink,scale,top,pageWidth) {
   return {kind,shape:{...geometry,rect:[pair(low),pair(size)],appearance,options:0,uuid:id}};
 }
 
-function notabilityPaintBounds(ink,scale) {
+function notabilityDiameter(diameter, lift) {
+  return lift && diameter>0 && diameter<0.8 ? 0.4+diameter/2 : diameter;
+}
+
+function notabilityPaintBounds(ink,scale,lift) {
   if(ink.shadow) return [null];
   if(ink.notabilityShape) return [paintBounds(ink),ink.notabilityShape.bounds];
   if(ink.kind==='text') {
@@ -557,7 +561,8 @@ function notabilityPaintBounds(ink,scale) {
   }
   return displayPaths(ink).map(path=>{
     const factor=path.widthFactors?.reduce((max,value)=>Math.max(max,value),1)??1;
-    return paintBounds({...path,width:(path.width??0)*factor});
+    const diameter=(path.width??0)*factor/scale;
+    return paintBounds({...path,width:notabilityDiameter(diameter,lift)*scale});
   });
 }
 
@@ -611,7 +616,8 @@ export async function exportNotability(model, {editableText = false, includeReco
       const shapeRecord=model.sourceFormat==='note' && original?.width===width &&
         original.scale===scale && original.signature===shapeAppearance(ink) ? relocateShape(original,top) : null;
       const nativeShape=shapeRecord ? {kind:original.kind,record:shapeRecord} : null;
-      return {ink,text,pixels,nativeInk,nativeShape,canLift:text||pixels||nativeInk||!!nativeShape};
+      const lift=nativeInk && model.sourceFormat==='goodnotes' && !ink.tapePattern && ink.opacity===1;
+      return {ink,text,pixels,nativeInk,nativeShape,lift,canLift:text||pixels||nativeInk||!!nativeShape};
     });
     // The PDF sits below all native objects. Keep earlier overlapping objects
     // with later PDF objects, including overlaps through intermediate objects.
@@ -622,16 +628,16 @@ export async function exportNotability(model, {editableText = false, includeReco
       bounds.some(box=>later.some(other=>mayOverlap(box,other))));
     for(let i=planned.length-1;i>=0;i--) {
       const entry=planned[i], {ink}=entry;
-      const bounds=notabilityPaintBounds(ink,scale);
+      const bounds=notabilityPaintBounds(ink,scale,entry.lift);
       // Notability displays native ink above canvas media.
       entry.pdf=!entry.canLift || overlaps(bounds,pdfBounds) ||
         ((entry.nativeInk||entry.nativeShape) && overlaps(bounds,mediaBounds));
       if(entry.pdf) {
-        pdfBounds.push(bounds);
+        pdfBounds.push(entry.lift ? notabilityPaintBounds(ink,scale,false) : bounds);
         if(entry.canLift) flattenedForOrder++;
       } else if(entry.text || entry.pixels) mediaBounds.push(bounds);
     }
-    for(const [objectIndex,{ink,text,pixels,pdf,canLift,nativeShape:originalShape}] of planned.entries()) {
+    for(const [objectIndex,{ink,text,pixels,pdf,canLift,lift,nativeShape:originalShape}] of planned.entries()) {
       const trace={page:pageIndex+1,sourcePage:n,modelObject:objectIndex+1,sourceObjectId:ink.sourceId,
         modelKind:ink.kind,method:pdf?'pdf-background':'native-layer',targetObjects:[],appVerification:'not-tested'};
       objectEncoding.push(trace);
@@ -690,8 +696,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         }
         // Lift thin Goodnotes samples in document units, preserving taper and zero tips.
         const diameter=path.width/scale;
-        const lift=model.sourceFormat==='goodnotes' && !ink.tapePattern && ink.opacity===1;
-        const adjust=d=>lift && d>0 && d<0.8 ? 0.4+d/2 : d;
+        const adjust=d=>notabilityDiameter(d,lift);
         const peak=adjust(diameter);
         if (lift) recordInkChange(widthChanges,pageIndex+1,objectIndex+1,path,{
           ...path,width:peak*scale,widthFactors:path.widthFactors?.map(factor=>adjust(diameter*factor)/peak),

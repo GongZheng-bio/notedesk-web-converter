@@ -230,7 +230,7 @@ export async function importMarginNote(files,name,{editable=false,linkedPdf=fals
   const pdfs=[...files].filter(([path])=>path.toLowerCase().endsWith('.pdf')).sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}));
   const type='MarginNote PDF 底图';
   if(!pdfs.length) throw objectFailure(null,type,'备份中缺少 PDF 文档');
-  const pages=[], warnings=[], documents=[];
+  const pages=[], warnings=[], documents=[], pdfInkFallbacks=[];
   for(const [path,bytes] of pdfs) {
     const filename=path.split('/').pop();
     let pdf;
@@ -244,7 +244,11 @@ export async function importMarginNote(files,name,{editable=false,linkedPdf=fals
       try { return sheet(pageSize(p),{pdf,index,...(!editable && {originalBytes:bytes})}); }
       catch (error) { throw objectFailure(pages.length+index+1,type,filename+' · '+error.message); }
     });
-    if(editable) await liftPdfObjects({pages:local},pdf,{trimFonts:true});
+    if(editable) {
+      const extracted={pages:local};
+      await liftPdfObjects(extracted,pdf,{trimFonts:true});
+      pdfInkFallbacks.push(...extracted.pdfInkFallbacks.map(entry=>({...entry,page:entry.page+pages.length})));
+    }
     for(const p of local) p.originalHeight=p.size[1];
     documents.push({name:path.split('/').pop().slice(0,-4),bytes,pages:local,start:pages.length,number:documents.length+1});
     pages.push(...local);
@@ -264,5 +268,5 @@ export async function importMarginNote(files,name,{editable=false,linkedPdf=fals
   if(cardsAlreadyInPdf) warnings.push(cardsAlreadyInPdf+' 张未修改的卡片已保留在原 PDF 页，未重复生成附页');
   const originalPdf=!editable && documents.length===1 &&
     pages.every(page=>page.paper?.originalBytes===documents[0].bytes) ? documents[0].bytes : null;
-  return {...documentModel(name,pages,originalPdf),sourceFormat:'marginpkg',sourcePages,cardsAlreadyInPdf,warnings};
+  return {...documentModel(name,pages,originalPdf),sourceFormat:'marginpkg',sourcePages,cardsAlreadyInPdf,warnings,pdfInkFallbacks};
 }

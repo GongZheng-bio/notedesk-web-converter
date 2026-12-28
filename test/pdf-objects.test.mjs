@@ -6,7 +6,8 @@ import {makePdf,readPdf} from '../src/pdf.js';
 import {documentModel,sheet} from '../src/model.js';
 import {liftPdfObjects} from '../src/pdf-objects.js';
 import {pageSize} from '../src/pdf.js';
-import {unzip} from '../src/archive.js';
+import {unzip,zipStore} from '../src/archive.js';
+import {importHiNote} from '../src/hinote.js';
 import {importGoodNotes} from '../src/goodnotes.js';
 import {importNotability} from '../src/notability.js';
 import {importFreeNotes} from '../src/freenotes.js';
@@ -241,4 +242,51 @@ test('Notability editable PDF text is not duplicated over its original vector te
  const out=await convert(file,'note',{editablePdf:true});const files=await unzip(out.bytes),{pages}=await importNotability(files,'text');assert.ok(pages[0].annotations.some(x=>x.kind==='text'));
  const paper=pages[0].paper, ref=paper.pdf.getPage(0).node.Contents();let all='';for(const r of ref.asArray?.()??[ref])all+=streamText({pdf:paper.pdf,index:paper.index});assert.doesNotMatch(all,/font sample/);
  assert.equal([...files.keys()].filter(k=>k.endsWith('.pdf')).length,1);
+});
+
+test('coincident ink remains in the PDF while independent annotations remain editable',async()=>{
+  const pdf=await PDFDocument.create(), context=pdf.context;
+  for(const variant of ['plain','clipped','appearance','control']) {
+    const page=pdf.addPage([200,200]);
+    const red='1 0 0 RG 2 w 20 80 m 60 80 l S';
+    const original='0 0 1 rg 10 10 20 20 re f';
+    const commands=variant==='clipped'?original+' q 0 0 100 100 re W n '+red+' Q':
+      variant==='control'?original:original+' '+red;
+    page.node.set(PDFName.of('Contents'),context.register(context.flateStream(commands)));
+    const ink={Type:'Annot',Subtype:'Ink',Rect:[18,78,62,82],C:[1,0,0],BS:{W:2},F:4,InkList:[[60,80,20,80]]};
+    if(variant==='appearance') ink.AP={N:context.register(context.flateStream(red,{
+      Type:'XObject',Subtype:'Form',BBox:[18,78,62,82],Resources:{},
+    }))};
+    page.node.addAnnot(context.register(context.obj(ink)));
+    page.node.addAnnot(context.register(context.obj({...ink,AP:undefined,C:[0,1,0],
+      Rect:[18,118,62,122],InkList:[[20,120,60,120]],
+    })));
+  }
+  const bytes=await pdf.save();
+  const source=new File([bytes],'coincident-ink.pdf');
+  const earlier=await PDFDocument.create();
+  earlier.addPage([200,200]);
+  const margin=new File([zipStore([['01.pdf',await earlier.save()],['02.pdf',bytes]])],'coincident-ink.marginpkg');
+  for(const [input,target,read,offset] of [
+    [source,'goodnotes',importGoodNotes,0], [source,'note',importNotability,0],
+    [source,'freenotes',importFreeNotes,0], [source,'hinote',importHiNote,0],
+    [margin,'note',importNotability,1],
+  ]) {
+    const out=await convert(input,target,{editablePdf:true});
+    assert.deepEqual(out.report.pdfInkFallbacks.map(({page,type,paths})=>[page,type,paths]),
+      [1,2,3].map(page=>[page+offset,'Ink',1]));
+    const {pages:allPages}=await read(await unzip(out.bytes),'coincident-ink');
+    assert.equal(allPages.length,4+offset);
+    const pages=allPages.slice(offset);
+    assert.deepEqual(pages.map(p=>p.annotations.map(a=>a.color)),
+      [['#00ff00'],['#00ff00'],['#00ff00'],['#ff0000','#00ff00']]);
+    for(const [index,page] of pages.entries()) {
+      const {pdf,index:paperIndex}=page.paper;
+      const annotations=pdf.getPage(paperIndex).node.Annots();
+      assert.equal(annotations?.size()??0,index===3?0:1);
+      assert.match(streamText(page.paper),/10 10 20 20 re f/);
+      if(index<3) assert.match(streamText(page.paper),/20 80 m 60 80 l S/);
+      if(index===2) assert.ok(annotations.lookup(0).has(PDFName.of('AP')));
+    }
+  }
 });

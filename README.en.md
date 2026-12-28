@@ -1,23 +1,30 @@
-# NoteDesk — MarginNote, Goodnotes, Notability, FreeNotes, Huawei Notes & PDF Converter
+# NoteDesk — MarginNote, Goodnotes, Notability, FreeNotes, StarNote, Huawei Notes & PDF Converter
 
 **English** · [简体中文](./README.md)
 
 [**Open the free note converter**](https://gongzheng-bio.github.io/notedesk-web-converter/?lang=en)
 
-Move MarginNote, Huawei Notes, Goodnotes, Notability or FreeNotes notebooks between formats, or export them to PDF. NoteDesk converts multiple files in your browser. Your notes stay on your device.
+Move MarginNote, Huawei Notes, Goodnotes, Notability, FreeNotes or StarNote notebooks between formats, or export them to PDF. NoteDesk converts multiple files in your browser. Your notes stay on your device.
 
 ## Supported formats
 
-Each of these six formats can be used as input or output. Huawei Notes and MarginNote export are experimental. For large files, convert one at a time on a computer and download each result promptly. File capacity depends on available memory and content. Unpacking notebooks and creating ZIP archives are still subject to a 256 MB limit.
+Each of these seven formats can be used as input or output. StarNote, Huawei Notes and MarginNote export are experimental. For large files, convert one at a time on a computer and download each result promptly. File capacity depends on available memory and content. Unpacking notebooks and creating ZIP archives are still subject to a 256 MB limit.
 
 | Format | File extension |
 | --- | --- |
 | Goodnotes | `.goodnotes` |
 | Notability | `.note` |
+| <img src="./src/icons/starnote.png" width="20" alt=""> StarNote (experimental export) | `.note` |
 | FreeNotes (自由笔记) | `.freenotes` |
 | <img src="./src/icons/hinote.png" width="20" alt=""> Huawei Notes (华为笔记) | `.hinote` |
 | PDF | `.pdf` |
 | MarginNote (experimental) | `.marginpkg` |
+
+## StarNote (.note)
+
+Choose **StarNote (experimental)** to download a file ending in `-StarNote.note`. NoteDesk checks the archive structure to distinguish StarNote from Notability when either uses the `.note` extension. PDF backgrounds and basic objects have been checked by reading the exported archive. Import, display and editing in the StarNote client still require verification.
+
+For notebooks with tape, choose StarNote and attach a PDF exported from the same Goodnotes notebook with all pages in order and the intended tape coverage. Only pages that need the tape appearance use the supplied PDF as their background. Objects on those pages cannot be edited individually.
 
 ## Huawei Notes (.hinote)
 

@@ -10,21 +10,9 @@ function numbers(array) {
   check(array.size()<=8192);
   return array.asArray().map((_,i)=>array.lookup(i).asNumber());
 }
-function annotationPaths(d,box,rotation) {
+function annotationPaths(d,box,rotation,geometryOnly=false) {
   const type=String(get(d,'Subtype'));
   check(['/Ink','/Line','/Square','/Circle','/PolyLine','/Polygon'].includes(type));
-  // Preserve custom appearances, comments, hidden marks and decorated borders.
-  check(!['AP','OC','LE','IC','BE','RD','Popup','Contents','IRT','A','AA','Cap','LL','Measure'].some(k=>get(d,k)));
-  check(!((get(d,'F')?.asNumber()??0)&~4));
-  const bs=get(d,'BS'),border=get(d,'Border');
-  check(!get(bs,'D') && (!get(bs,'S') || String(get(bs,'S'))==='/S'));
-  const legacy=border?numbers(border):[0,0,1];
-  check(legacy.length===3 && !legacy[0] && !legacy[1]);
-  const width=get(bs,'W')?.asNumber()??legacy[2], opacity=get(d,'CA')?.asNumber()??1;
-  check(width>0 && width<=100 && opacity>0 && opacity<=1);
-  const c=get(d,'C')?numbers(get(d,'C')):[0];
-  check([1,3].includes(c.length)&&c.every(n=>n>=0&&n<=1));
-  const color=hex(c.length===1?[c[0],c[0],c[0]]:c);
   const {width:w,height:h}=box;
   function point(x,y) {
     check(x>=0&&x<=w&&y>=0&&y<=h);
@@ -38,7 +26,7 @@ function annotationPaths(d,box,rotation) {
     check(n.length>=4 && n.length%2===0);
     return Array.from({length:n.length/2},(_,i)=>point(n[2*i],n[2*i+1]));
   }
-  if(type==='/Ink') {
+  function inkPaths() {
     const list=get(d,'InkList');
     check(list.size()>0&&list.size()<=1500);
     let total=0;
@@ -46,8 +34,22 @@ function annotationPaths(d,box,rotation) {
       const row=list.lookup(i);
       check((total+=row.size())<=200000);
       return path(row);
-    }).map(ink);
+    });
   }
+  if(geometryOnly) return type==='/Ink'?inkPaths():[];
+  // Preserve custom appearances, comments, hidden marks and decorated borders.
+  check(!['AP','OC','LE','IC','BE','RD','Popup','Contents','IRT','A','AA','Cap','LL','Measure'].some(k=>get(d,k)));
+  check(!((get(d,'F')?.asNumber()??0)&~4));
+  const bs=get(d,'BS'),border=get(d,'Border');
+  check(!get(bs,'D') && (!get(bs,'S') || String(get(bs,'S'))==='/S'));
+  const legacy=border?numbers(border):[0,0,1];
+  check(legacy.length===3 && !legacy[0] && !legacy[1]);
+  const width=get(bs,'W')?.asNumber()??legacy[2], opacity=get(d,'CA')?.asNumber()??1;
+  check(width>0 && width<=100 && opacity>0 && opacity<=1);
+  const c=get(d,'C')?numbers(get(d,'C')):[0];
+  check([1,3].includes(c.length)&&c.every(n=>n>=0&&n<=1));
+  const color=hex(c.length===1?[c[0],c[0],c[0]]:c);
+  if(type==='/Ink') return inkPaths().map(ink);
   function ink(points) { return stroke(points,points.map(()=>width),color,opacity); }
   if(type==='/Line') {
     const points=path(get(d,'L'));
@@ -71,19 +73,37 @@ function annotationPaths(d,box,rotation) {
   return [ink([...points,points[0]])];
 }
 
+function pathKey(points) {
+  const vertices=points.map(([x,y])=>[Math.round(x*1e5),Math.round(y*1e5)].join(','));
+  const forward=vertices.join(' '),reverse=vertices.reverse().join(' ');
+  return forward<reverse?forward:reverse;
+}
+
 // Parse annotations separately. A failed content stream must never consume
 // annotations or use byte offset zero as a placeholder for their paint commands.
-function liftAnnotations(pdf,page,capacity) {
+function liftAnnotations(pdf,page,capacity,contentInk,coincident) {
   const list=page.node.Annots();
   if(!list?.size()||list.size()>5000) return [];
   const box=page.getMediaBox(),crop=page.getCropBox(),rotation=(page.getRotation().angle%360+360)%360;
   check([0,90,180,270].includes(rotation)&&!get(page.node,'UserUnit')&&!box.x&&!box.y&&!crop.x&&!crop.y&&crop.width===box.width&&crop.height===box.height);
   const items=[],remaining=[];
-  let budget=100000;
+  let budget=100000, geometryBudget=200000;
   for(const ref of list.asArray()) {
     try {
+      const dict=pdf.context.lookup(ref);
+      if(contentInk.size && String(get(dict,'Subtype'))==='/Ink') {
+        const paths=annotationPaths(dict,box,rotation,true);
+        geometryBudget-=paths.reduce((sum,path)=>sum+path.length,0);
+        if(geometryBudget<0) return null;
+        const matches=paths.map(pathKey).filter(key=>contentInk.has(key));
+        if(matches.length) {
+          for(const key of matches) coincident.add(key);
+          remaining.push(ref);
+          continue;
+        }
+      }
       check(budget>0&&items.length<capacity);
-      const paths=annotationPaths(pdf.context.lookup(ref),box,rotation);
+      const paths=annotationPaths(dict,box,rotation);
       budget-=paths.reduce((sum,p)=>sum+p.points.length,0);
       check(budget>=0&&items.length+paths.length<=capacity);
       items.push(...paths);
@@ -251,7 +271,7 @@ async function cidMetrics(font) {
   return {chars,widths,charFonts,cidFonts,fontKey,fontFor,ranges,fallback:get(descendant,'DW')?.asNumber()??1000};
 }
 
-async function lift(pdf,page,cache) {
+async function lift(pdf,page,cache,contentInk) {
   const box=page.getMediaBox(),crop=page.getCropBox();
   const rotation=(page.getRotation().angle%360+360)%360;
   check([0,90,180,270].includes(rotation) && !box.x && !box.y && !crop.x && !crop.y && crop.width===box.width && crop.height===box.height);
@@ -266,7 +286,11 @@ async function lift(pdf,page,cache) {
   const bytes=concat(parts),resources=page.node.Resources();
   // A clipping path changes visibility and object bounds. Keep such pages as
   // a faithful background until clipping-aware reconstruction is available.
-  if(/(?:^|\s)W(?:\s|$)/.test(new TextDecoder('latin1').decode(bytes))) return [];
+  const commands=new TextDecoder('latin1').decode(bytes);
+  const preserveContent=/(?:^|\s)W(?:\s|$)/.test(commands);
+  const annotationCount=page.node.Annots()?.size()??0;
+  const scanInk=annotationCount>0&&annotationCount<=5000;
+  if(preserveContent&&!scanInk) return null;
   const resource=(type,key)=>get(get(resources,type),key.slice(1));
   const stack=[],items=[],shows=[],fontOps=[];
 
@@ -283,7 +307,7 @@ async function lift(pdf,page,cache) {
     return [x,y];
   };
   const add=(item,from,to)=>{
-    if(blocked || (cache.preservePdfText && item.kind==='text')) return;
+    if(preserveContent || blocked || (cache.preservePdfText && item.kind==='text')) return;
     check(items.length<20000);
     if(rotation && item.rect) {
       const [l,t,r,b]=item.rect, w=(r-l)/2,h=(b-t)/2;
@@ -299,7 +323,7 @@ async function lift(pdf,page,cache) {
     }
     items.push({item,from,to});
   };
-  for(const {value:op,start:at,end} of tokens(new TextDecoder('latin1').decode(bytes))) {
+  for(const {value:op,start:at,end} of tokens(commands)) {
     if(typeof op!=='string'||op.startsWith('/')||op.startsWith('[')) {
       if(!args.length) start=at;
       check(args.length<6); args.push(op); continue;
@@ -352,7 +376,11 @@ async function lift(pdf,page,cache) {
         if(op==='s') path.push(path[0]);
         // Preserve filled paths including compound glyphs and holes.
         if((op==='S'||op==='s')&&simple&&path.length>=2&&path.length<=4096&&path.every(inside)&&uniform&&g.alpha>0&&g.alpha<=1&&width>0&&width<=100) {
-          add(stroke(path,path.map(()=>width),g.ink,g.alpha),at,end);
+          if(scanInk) {
+            check(contentInk.size<20000);
+            contentInk.add(pathKey(path.map(display)));
+          }
+          if(!preserveContent) add(stroke(path,path.map(()=>width),g.ink,g.alpha),at,end);
         }
         path=[];simple=true;break;
       }
@@ -427,6 +455,13 @@ async function lift(pdf,page,cache) {
     }
   }
   check(!stack.length && !args.length && textStart===null);
+  return {items,bytes,resources,shows,fontOps,annotationCount};
+}
+
+function applyContentLift(pdf,page,cache,plan,coincident) {
+  if(!plan) return [];
+  const {bytes,resources,shows,fontOps,annotationCount,items:planned}=plan;
+  const items=coincident.size?planned.filter(({item})=>item.kind!=='stroke'||!coincident.has(pathKey(item.points))):planned;
   if(!items.length) return [];
   // Replace stroke paint with end-path, leaving the rest of the graphics state intact.
   for(const {from,to,item} of items) {
@@ -434,7 +469,7 @@ async function lift(pdf,page,cache) {
     if(item.kind==='stroke') bytes[from]=110;
   }
   // Localize inherited resources before pruning unused font subsets.
-  if(cache.trimFonts && !page.node.Annots()?.size() && !get(resources,'XObject')?.keys().length && !get(resources,'Pattern')?.keys().length) {
+  if(cache.trimFonts && !annotationCount && !get(resources,'XObject')?.keys().length && !get(resources,'Pattern')?.keys().length) {
     const lifted=new Set(items.filter(e=>e.item.kind==='text').map(e=>e.from));
     const used=new Set(shows.filter(e=>!lifted.has(e.start)).map(e=>e.font?.key));
     const local=resources.clone(), fonts=get(resources,'Font')?.clone();
@@ -452,14 +487,21 @@ async function lift(pdf,page,cache) {
 export async function liftPdfObjects(model,pdf,{preservePdfText=false,trimFonts=false}={}) {
   const cache={trimFonts,preservePdfText,remaining:64*1024*1024,images:new WeakMap(),fonts:new Map()};
   let unchanged=0;
+  model.warnings=[];
+  model.pdfInkFallbacks=[];
   for(const [i,page] of model.pages.entries()) {
-    page.annotations=await lift(pdf,pdf.getPage(i),cache).catch(()=>[]);
+    const pdfPage=pdf.getPage(i), contentInk=new Set(), coincident=new Set();
+    const plan=await lift(pdf,pdfPage,cache,contentInk).catch(()=>null);
+    let annotations=[];
     try {
-      page.annotations.push(...liftAnnotations(pdf,pdf.getPage(i),20000-page.annotations.length));
+      annotations=liftAnnotations(pdf,pdfPage,20000-(plan?.items.length??0),contentInk,coincident);
     } catch { /* Leave an unreadable annotation array intact. */ }
+    page.annotations=annotations?[...applyContentLift(pdf,pdfPage,cache,plan,coincident),...annotations]:[];
+    if(!annotations) coincident.clear();
+    if(coincident.size) model.pdfInkFallbacks.push({page:i+1,type:'Ink',paths:coincident.size,
+      reason:'笔迹同时存在于 PDF 页面和墨迹批注，均保留在底图'});
     if(!page.annotations.length) unchanged++;
   }
-  model.warnings=[];
   if(unchanged<model.pages.length) {
     model.extractedPdf=true;
     model.originalPdf=null;
