@@ -208,6 +208,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
       const trace={page:i+1,sourcePage,modelObject:index+1,sourceObjectId:item.sourceId,
         modelKind:item.kind,method:'pdf-background',targetObjects:[],appVerification:'not-tested'};
       if (item.kind==='stroke' && item.behindContent) trace.reason='底层荧光笔绘入底图，避免遮住正文';
+      else if (item.kind==='image' && (item.opacity??1)!==1) trace.reason='华为笔记原生图片元素无法保留透明度，已合入 PDF 底图';
       else if (item.starFixedText && !canWriteText(item)) trace.reason='按原文字框绘入底图，避免换行溢出';
       else if (item.sourceType===48 && item.kind==='text' && !canWriteText(item)) trace.reason='识别单字按原位置绘入底图，避免文字框裁切';
       else if (item.airbrush) trace.reason='PDF 底图保留喷枪渐变';

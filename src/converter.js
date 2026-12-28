@@ -17,7 +17,7 @@ import {sourceKind, targets, supportsNoteAudio} from './formats.js';
 const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote], starnote: [importStarNote, exportStarNote]};
 export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName} from './formats.js';
 
-async function readExportedModel(bytes,target,name) {
+async function readExportedModel(bytes,target,name,cardRecords) {
   if (target==='pdf') {
     const pdf=await readPdf(bytes);
     return documentModel(name,pdf.getPages().map((page,index)=>sheet(pageSize(page),{pdf,index})));
@@ -31,7 +31,7 @@ async function readExportedModel(bytes,target,name) {
   }
   if (target==='starnote') return importStarNote(archive,name,{collectObjectFailures:true});
   return target==='marginpkg'
-    ? adapters[target][0](archive,name,{linkedPdf:true})
+    ? adapters[target][0](archive,name,{linkedPdf:true,cardRecords})
     : adapters[target][0](archive,name);
 }
 
@@ -64,8 +64,16 @@ function verifyPdfBackgroundMappings(model,restored,backgrounds,readbackMappings
   return originalPdfVerifiedPages;
 }
 
-async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds) {
-  const restored=await readExportedModel(bytes,target,name);
+function isNativeTape(target,item) {
+  if (item.kind!=='stroke') return false;
+  if (target==='starnote') return item.sourceType===39 && Boolean(item.starTape);
+  if (target==='note') return item.notabilityReviewTape===true;
+  return ['goodnotes','freenotes'].includes(target) && item.brush==='tape';
+}
+
+export async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds) {
+  const cardRecords=target==='marginpkg' ? new Map() : undefined;
+  const restored=await readExportedModel(bytes,target,name,cardRecords);
   const pages=restored.pages.map(page=>page.size);
   const expected=(model.pageOrder??model.pages.map((_,index)=>index+1)).map(page=>model.pages[page-1].size);
   if (pages.length!==expected.length) throw Error('导出回读页数不一致，预期 '+expected.length+' 页，实际 '+pages.length+' 页');
@@ -80,7 +88,7 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
   const missingBackgrounds=[];
   const generatedBackgroundPages=new Set(pdfBackgrounds?.map(entry=>entry.page));
   for (const trace of objectEncoding??[]) {
-    if (trace.method==='pdf-background' || trace.method==='pdf-layer') generatedBackgroundPages.add(trace.page);
+    if (trace.method==='pdf-layer' || trace.method.startsWith('pdf-background')) generatedBackgroundPages.add(trace.page);
   }
   const verifiedPdfBackgroundPages=new Map();
   // A standalone PDF has no separate background reference to verify.
@@ -98,43 +106,191 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
     }
   }
   if (missingBackgrounds.length) throw Object.assign(Error('导出回读缺少 PDF 底图'),{objectIssues:missingBackgrounds});
-  const originalPdfVerifiedPages=verifyPdfBackgroundMappings(model,restored,pdfBackgrounds,verifiedPdfBackgroundPages);
-  const trackedStrokes=objectEncoding?.flatMap(trace=>trace.targetObjects
-    .filter(item=>item.kind==='stroke' && item.targetObjectId)
-    .map(item=>({page:item.page,type:'笔迹',sourceObjectId:trace.sourceObjectId,
-      targetObjectId:item.targetObjectId,modelObject:trace.modelObject??trace.object,direct:trace.targetObjects.length===1})))??[];
-  const strokesByPage=trackedStrokes.length ? restored.pages.map(page=>new Map(page.annotations
-    .filter(item=>item.points?.length)
-    .map(item=>[item.targetObjectId??item.sourceId,item]))) : [];
+  const originalPdfVerifiedPages=verifyPdfBackgroundMappings(
+    model,restored,pdfBackgrounds,verifiedPdfBackgroundPages);
+  const trackedObjects=objectEncoding?.flatMap(trace=>trace.targetObjects
+    .map(item=>({page:item.page??trace.page,kind:item.kind,type:item.kind==='stroke'?'笔迹':item.kind==='shape'?'图形':
+      item.kind==='text'?'文本':item.kind==='image'?'图片':item.kind==='card'?'MarginNote 卡片':item.kind,
+      sourceObjectId:trace.sourceObjectId,targetObjectId:item.targetObjectId,
+      modelObject:trace.modelObject??trace.object,direct:trace.targetObjects.length===1})))??[];
+  const invalidRecords=trackedObjects.filter(record=>!record.targetObjectId).map(record=>({
+    ...record,targetObjectId:null,reason:'导出记录缺少目标对象 ID，无法核对是否保留',
+  }));
+  if (invalidRecords.length) throw Object.assign(Error('导出记录缺少目标对象 ID'),{objectIssues:invalidRecords});
+  const trackedStrokes=trackedObjects.filter(item=>['stroke','shape'].includes(item.kind));
+  const tagComponents=objectEncoding?.filter(trace=>trace.method==='native-tag-component')??[];
+  const objectsByPage=trackedObjects.length ? restored.pages.map(page=>{
+    const byId=new Map();
+    for (const item of page.annotations) {
+      const id=item.targetObjectId??item.sourceId;
+      if (!id) continue;
+      if (!byId.has(id)) byId.set(id,[]);
+      byId.get(id).push(item);
+    }
+    return byId;
+  }) : [];
   const objectIssues=[];
+  const matchedTargetObjects={};
+  const matchedTags=new Map();
+  const nativeObjectComparison={compared:0,attributeDifferences:[]};
+  for (const record of trackedObjects) {
+    if (['stroke','shape','card'].includes(record.kind)) continue;
+    const candidates=objectsByPage[record.page-1]?.get(record.targetObjectId)??[];
+    const matches=candidates.filter(item=>{
+      if (record.kind==='tape') return isNativeTape(target,item);
+      if (record.kind==='tag') return target==='starnote' && item.kind==='text' && item.sourceType===45 && item.starTag;
+      return item.kind===record.kind && !item.starTag && !item.starTagPlate;
+    });
+    if (matches.length!==1) {
+      objectIssues.push({...record,reason:!candidates.length?'未在导出笔记的对应页回读到此对象':
+        matches.length?'回读发现多个同类型的同 ID 对象':'回读对象类型与导出记录不一致'});
+      continue;
+    }
+    const [actual]=matches;
+    if (record.kind==='tag') {
+      const plates=candidates.filter(item=>item.kind==='image' && item.sourceType===45 && item.starTagPlate===true);
+      if (plates.length!==1) {
+        objectIssues.push({...record,reason:'回读未找到唯一且与标签同 ID 的原生标签底板'});
+        continue;
+      }
+      matchedTags.set(JSON.stringify([record.page,record.targetObjectId]),record.sourceObjectId);
+    }
+    matchedTargetObjects[record.kind]=(matchedTargetObjects[record.kind]??0)+1;
+    const sourcePage=model.pageOrder?.[record.page-1]??record.page;
+    const original=model.pages[sourcePage-1]?.annotations[record.modelObject-1];
+    nativeObjectComparison.compared++;
+    const properties=['text','tag'].includes(record.kind)
+      ? ['text','rect','rotation','opacity','color','fontKey','fontSize','align','bold','italic','underline','strikethrough','runs']
+      : record.kind==='image' ? ['rect','rotation','opacity'] : [];
+    for (const property of properties) {
+      const defaults={rotation:0,opacity:1,bold:false,italic:false,underline:false,strikethrough:false};
+      const before=original?.[property]??defaults[property]??null, after=actual[property]??defaults[property]??null;
+      const equal=Array.isArray(before)||Array.isArray(after)
+        ? JSON.stringify(before)===JSON.stringify(after)
+        : typeof before==='number'&&typeof after==='number' ? Math.abs(before-after)<1e-5 : before===after;
+      if (!equal) nativeObjectComparison.attributeDifferences.push({page:record.page,sourcePage,kind:record.kind,
+        sourceObjectId:record.sourceObjectId,targetObjectId:record.targetObjectId,modelObject:record.modelObject,
+        property,before,after});
+    }
+    if (record.kind==='image' && original?.bytes instanceof Uint8Array && actual.bytes instanceof Uint8Array &&
+        !sameBytes(original.bytes,actual.bytes)) nativeObjectComparison.attributeDifferences.push({page:record.page,
+      sourcePage,kind:'image',sourceObjectId:record.sourceObjectId,targetObjectId:record.targetObjectId,
+      modelObject:record.modelObject,property:'bytes',beforeBytes:original.bytes.length,afterBytes:actual.bytes.length,
+      reason:'图片内容字节不同'});
+  }
+  for (const trace of tagComponents) {
+    const key=JSON.stringify([trace.page,trace.partOfTargetObjectId]);
+    if (target!=='starnote' || !matchedTags.has(key) || matchedTags.get(key)!==trace.sourceObjectId) {
+      objectIssues.push({page:trace.page,kind:'tag-component',sourceObjectId:trace.sourceObjectId,
+        targetObjectId:trace.partOfTargetObjectId,reason:'标签底板未关联到对应页的已回读原生标签'});
+    }
+  }
   const strokeComparison={comparedRecords:0,comparedPoints:0,uncomparedRecords:0,
     maxPositionDeltaPt:null,maxWidthDeltaPt:null,maxPositionSample:null,maxWidthSample:null,
-    attributeDifferences:[]};
+    attributeDifferences:[],pressureDifferences:[],uncomparedPointRecords:[]};
+  const reportedSplitObjects=new Set();
+  const shapeComparison={matchedRecords:0,comparedRecords:0,uncomparedRecords:0,geometryMismatches:0,
+    attributeMismatches:0,uncomparedAttributeMismatches:0,uncomparedRecordsDetails:[]};
   for (const {direct, ...record} of trackedStrokes) {
-    const actual=strokesByPage[record.page-1]?.get(record.targetObjectId);
-    if (!actual) {
-      objectIssues.push({...record,reason:'未在导出笔记的对应页回读到此笔迹'});
+    const candidates=objectsByPage[record.page-1]?.get(record.targetObjectId)??[];
+    const actual=candidates.length===1 ? candidates[0] : undefined;
+    const snappedShape=target==='freenotes' && record.kind==='shape' &&
+      actual?.kind==='stroke' && actual.freeNotesSnappedGeometry===true;
+    if (!actual || (actual.kind!==record.kind && !snappedShape) || isNativeTape(target,actual) ||
+        (record.kind==='stroke' && actual.freeNotesSnappedGeometry===true)) {
+      objectIssues.push({...record,reason:candidates.length>1?'回读发现多个同 ID 的笔迹或图形对象':actual?'回读对象类型与导出记录不一致':'未在导出笔记的对应页回读到此对象'});
       continue;
     }
     const sourcePage=model.pageOrder?.[record.page-1]??record.page;
     const original=model.pages[sourcePage-1]?.annotations[record.modelObject-1];
+    if (record.kind==='shape') {
+      shapeComparison.matchedRecords++;
+      const numericClose=(left,right)=>typeof left==='number' && typeof right==='number' && Math.abs(left-right)<1e-5;
+      const normalizedPoints=points=>{
+        if (!Array.isArray(points)) return null;
+        const normalized=points.map(point=>point.map(Number));
+        if (normalized.length>1 && normalized[0].length===normalized.at(-1).length &&
+            normalized[0].every((value,axis)=>numericClose(value,normalized.at(-1)[axis]))) normalized.pop();
+        return normalized;
+      };
+      const sourcePoints=normalizedPoints(original?.points);
+      const targetPoints=normalizedPoints(actual.points);
+      const pointsMatch=sourcePoints && targetPoints && sourcePoints.length===targetPoints.length &&
+        sourcePoints.every((point,index)=>point.length===targetPoints[index].length &&
+          point.every((value,axis)=>numericClose(value,targetPoints[index][axis])));
+      const shapeProperties=[['closed',original?.closed??!!original?.starGeometry,actual.closed??false],
+        ['color',original?.color??'#000000',actual.color??'#000000'],['opacity',original?.opacity??1,actual.opacity??1],
+        ['fill',original?.fill,actual.fill],['fillOpacity',original?.fillOpacity,actual.fillOpacity],
+        ['line',original?.line??'solid',actual.line??'solid'],['blend',!!original?.blend,!!actual.blend],
+        ['shadow',original?.shadow,actual.shadow],['behindContent',!!original?.behindContent,!!actual.behindContent],
+        ['width',original?.width,actual.width]];
+      const mappedShapeType=original?.shapeType??original?.starGeometry;
+      if (mappedShapeType!==undefined) shapeProperties.push(['shapeType',mappedShapeType,actual.shapeType]);
+      const differences=shapeProperties.flatMap(([property,before,after])=>{
+        const equal=typeof before==='number' && typeof after==='number'?numericClose(before,after):before===after;
+        return equal?[]:[{property,before,after}];
+      });
+      const geometryCompared=original?.kind==='shape' && actual.kind==='shape' &&
+        Array.isArray(original.points) && Array.isArray(actual.points);
+      if (geometryCompared) {
+        shapeComparison.comparedRecords++;
+        if (!pointsMatch) shapeComparison.geometryMismatches++;
+        if (differences.length) shapeComparison.attributeMismatches+=differences.length;
+      } else {
+        shapeComparison.uncomparedRecords++;
+        shapeComparison.uncomparedAttributeMismatches+=differences.length;
+        shapeComparison.uncomparedRecordsDetails.push({page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,
+          targetObjectId:record.targetObjectId,modelObject:record.modelObject,attributeDifferences:differences,
+          reason:'源或目标记录缺少可比较的图形顶点，属性仅列出差异，未计入已比较属性差异'});
+      }
+      continue;
+    }
+    if (actual.kind==='stroke' && original?.kind==='stroke') {
+      const sourceAttributes={color:original.color??'#000000',opacity:original.opacity??1,blend:!!original.blend,
+        brush:original.brush??'standard-ink',line:original.line??'solid'};
+      const targetAttributes={color:actual.color??'#000000',opacity:actual.opacity??1,blend:!!actual.blend,
+        brush:actual.brush??'standard-ink',line:actual.line??'solid'};
+      for (const key of Object.keys(sourceAttributes)) {
+        if (sourceAttributes[key]!==targetAttributes[key]) strokeComparison.attributeDifferences.push({
+          page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,targetObjectId:record.targetObjectId,
+          modelObject:record.modelObject,property:key,before:sourceAttributes[key],after:targetAttributes[key],
+        });
+      }
+      const sourceFactors=original.widthFactors??[];
+      const targetFactors=actual.widthFactors??[];
+      if (!direct) {
+        const key=JSON.stringify([record.page,record.modelObject,record.kind]);
+        if (!reportedSplitObjects.has(key)) {
+          reportedSplitObjects.add(key);
+          strokeComparison.pressureDifferences.push({page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,
+            modelObject:record.modelObject,reason:'一个源笔迹被拆成多个目标对象，无法逐点一一比较宽度因子',
+            targetObjectIds:objectEncoding.find(trace=>trace.page===record.page &&
+              trace.modelObject===record.modelObject)?.targetObjects.map(item=>item.targetObjectId)??[]});
+        }
+      } else if (sourceFactors.length!==targetFactors.length) {
+        strokeComparison.pressureDifferences.push({page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,
+          targetObjectId:record.targetObjectId,modelObject:record.modelObject,reason:'逐点宽度样本数量不同',
+          before:sourceFactors.length,after:targetFactors.length});
+      } else for (let index=0;index<sourceFactors.length;index++) {
+        if (Math.abs(sourceFactors[index]-targetFactors[index])>1e-5) strokeComparison.pressureDifferences.push({
+          page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,targetObjectId:record.targetObjectId,
+          modelObject:record.modelObject,sample:index+1,before:sourceFactors[index],after:targetFactors[index]});
+      }
+    }
+    const sourcePoints=original?.points?.length??null;
+    const targetPoints=actual.points?.length??0;
     if (!direct || actual.kind!=='stroke' || original?.kind!=='stroke' || original.line!=='solid' ||
-        original.points?.length!==actual.points.length) {
+        sourcePoints!==targetPoints) {
       strokeComparison.uncomparedRecords++;
+      strokeComparison.uncomparedPointRecords.push({page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,
+        targetObjectId:record.targetObjectId,modelObject:record.modelObject,sourcePoints,targetPoints,
+        reasons:[...(!direct?['multiple-target-records']:[]),...(original?.line!=='solid'?['patterned-source-stroke']:[]),
+          ...(actual.kind!=='stroke'||original?.kind!=='stroke'?['different-object-type']:[]),
+          ...(sourcePoints!==targetPoints?['different-point-count']:[])]});
       continue;
     }
     strokeComparison.comparedRecords++;
-    strokeComparison.comparedPoints+=actual.points.length;
-    const sourceAttributes={color:original.color??'#000000',opacity:original.opacity??1,blend:!!original.blend,
-      brush:original.brush??'standard-ink',line:original.line??'solid'};
-    const targetAttributes={color:actual.color??'#000000',opacity:actual.opacity??1,blend:!!actual.blend,
-      brush:actual.brush??'standard-ink',line:actual.line??'solid'};
-    for (const key of Object.keys(sourceAttributes)) {
-      if (sourceAttributes[key]!==targetAttributes[key]) strokeComparison.attributeDifferences.push({
-        page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,targetObjectId:record.targetObjectId,
-        property:key,before:sourceAttributes[key],after:targetAttributes[key],
-      });
-    }
+    strokeComparison.comparedPoints+=targetPoints;
     for (const [i,[x,y]] of actual.points.entries()) {
       const [sourceX,sourceY]=original.points[i];
       const width=actual.width*(actual.widthFactors?.[i]??1);
@@ -151,7 +307,24 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
       }
     }
   }
-  if (objectIssues.length) throw Object.assign(Error('导出回读缺少 '+objectIssues.length+' 条笔迹记录'),{objectIssues});
+  if (objectIssues.length) throw Object.assign(Error('导出回读发现 '+objectIssues.length+' 个原生对象缺失或类型不符'),{objectIssues});
+  let matchedCardRecords=0;
+  if (cardRecords) {
+    for (const trace of objectEncoding??[]) for (const record of trace.targetObjects) {
+      if (record.kind!=='card') continue;
+      const actual=cardRecords.get(record.targetObjectId);
+      const original=model.pages[trace.sourcePage-1]?.annotations[trace.modelObject-1];
+      const [x,y,right,bottom]=original?.rect??[0,0,0,0];
+      if (actual?.page===record.page && actual.endPage===record.page && actual.text===original?.text &&
+          actual.start===x+','+y && actual.end===right+','+bottom) {
+        matchedCardRecords++;
+      } else {
+        objectIssues.push({page:record.page,type:'MarginNote 卡片',sourceObjectId:trace.sourceObjectId,
+          targetObjectId:record.targetObjectId,reason:'回读卡片的 ID、页码、文本或位置与导出记录不一致'});
+      }
+    }
+    if (objectIssues.length) throw Object.assign(Error('导出回读有 '+objectIssues.length+' 张 MarginNote 卡片不一致'),{objectIssues});
+  }
   const readbackObjectKinds={stroke:0,text:0,image:0,shape:0};
   for (const page of restored.pages) for (const item of page.annotations) {
     if (Object.hasOwn(readbackObjectKinds,item.kind)) readbackObjectKinds[item.kind]++;
@@ -160,9 +333,13 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
     ...(backgroundPages.length ? {pdfBackgroundReferencePages:backgroundPages} : {}),
     ...(verifiedPdfBackgroundPages.size ? {pdfBackgroundMappings:[...verifiedPdfBackgroundPages.values()]} : {}),
     ...(originalPdfVerifiedPages.length ? {originalPdfVerifiedPages} : {}),
-    ...(trackedStrokes.length ? {strokeComparison} : {}),
+    ...(trackedStrokes.some(item=>item.kind==='stroke') ? {strokeComparison} : {}),
+    ...(trackedStrokes.some(item=>item.kind==='shape') ? {shapeComparison} : {}),
+    ...(trackedObjects.some(item=>['text','image'].includes(item.kind)) ? {nativeObjectComparison} : {}),
+    ...(trackedObjects.length ? {matchedNativeObjectKinds:{...matchedTargetObjects,stroke:trackedStrokes.filter(item=>item.kind==='stroke').length,shape:trackedStrokes.filter(item=>item.kind==='shape').length,total:trackedObjects.length}} : {}),
     modelObjects:restored.pages.reduce((count,page)=>count+page.annotations.length,0),
     readbackObjectKinds,
+    ...(cardRecords ? {matchedCardRecords} : {}),
     readbackRecordings:restored.recordings?.length??0};
 }
 
@@ -184,8 +361,10 @@ export async function convert(file, target, options) {
 }
 
 async function preserveStarNotePages(model, file, issues) {
-  const pdf=await readPdf(new Uint8Array(await file.arrayBuffer()));
   const type='StarNote 外观 PDF';
+  let pdf;
+  try { pdf=await readPdf(new Uint8Array(await file.arrayBuffer())); }
+  catch (error) { throw objectFailure(null,type,'无法读取提供的 PDF：'+error.message); }
   if (pdf.getPageCount()!==model.pages.length) throw objectFailure(null,type,'PDF 页数与原笔记不一致');
   const byPage=new Map();
   for (const issue of issues) {
@@ -336,6 +515,12 @@ async function runConversion(file,target,options,state) {
   state.readbackVerification='failed';
   const readback=await verifyExportReadback(output.bytes??output,target,name,model,objectEncoding,pdfBackgrounds);
   delete state.readbackVerification;
+  const objectEncodingSummary=objectEncoding?.reduce((counts,{modelKind,targetObjects})=>{
+    if (targetObjects.length) counts.sourceObjectsWithNativeRecords++;
+    if (targetObjects.length>1) counts.sourceObjectsSplitIntoNativeRecords++;
+    if (modelKind && targetObjects.some(item=>item.kind!==modelKind)) counts.sourceObjectsWithChangedRecordType++;
+    return counts;
+  },{sourceObjectsWithNativeRecords:0,sourceObjectsSplitIntoNativeRecords:0,sourceObjectsWithChangedRecordType:0});
   const encodedObjects=objectEncoding?.reduce((n,item)=>n+item.targetObjects.length,0)??null;
   const tracedPdfObjects=objectEncoding?.filter(item=>item.method==='pdf-background'||item.method==='pdf-layer').length;
   const flattened=tracedPdfObjects===undefined
@@ -344,7 +529,8 @@ async function runConversion(file,target,options,state) {
   const report={version:1,status:'exported',...state,
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
     ...(output.nativeCards===undefined?{}:{nativeCards:output.nativeCards}),
-    objectEncoding,encodedObjects,pdfBackgroundObjects:flattened,
+    objectEncoding,objectEncodingSummary,encodedObjects,pdfBackgroundObjects:flattened,
+    partlyFlattenedObjects:objectEncoding?.filter(item=>item.method.startsWith('pdf-background+')).length??null,
     ...(appearancePages ? {appearancePages} : {}),
     ...(output.pdfLinkTargetPagesAdded?.length ? {pdfLinkTargetPagesAdded:output.pdfLinkTargetPagesAdded} : {}),
     ...(model.pdfInkFallbacks?.length ? {pdfInkFallbacks:model.pdfInkFallbacks} : {}),
