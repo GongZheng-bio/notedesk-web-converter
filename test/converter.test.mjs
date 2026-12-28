@@ -430,6 +430,12 @@ for(const a of Object.keys(formats)) {
     const {bytes,pages,report}=await convert(new File([await sourceBytes],outputName('笔记.pdf',a,new Set())),b);
     assert.equal(pages,2);
     assert.equal(report.pagesWithPdfBackground,2);
+    assert.deepEqual(report.readbackVerification.pdfBackgroundReferencePages,b==='pdf'?undefined:[1,2]);
+    if (b!=='pdf') {
+      const mappings=report.readbackVerification.pdfBackgroundMappings;
+      assert.deepEqual(mappings.map(({page,sourcePage})=>[page,sourcePage]),[[1,1],[2,2]]);
+      assert.ok(mappings.every(({resourcePage})=>Number.isInteger(resourcePage) && resourcePage>0));
+    }
     await checkMatrixPaper(b,bytes);
   });
 }

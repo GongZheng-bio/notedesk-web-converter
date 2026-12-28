@@ -258,7 +258,7 @@ export async function importMarginNote(files,name,{editable=false,linkedPdf=fals
   if(editable||linkedPdf) {
     if(editable) warnings.push('未能提取的正文保留在底图，字体和排版可能变化');
     const SQL=globalThis.process?.versions?.node
-      ? await (await import('sql.js/dist/sql-wasm-inline.js')).default()
+      ? await (await import('./vendor/sql-wasm-node.js')).default()
       : await (await import('./vendor/sql-wasm-inline.js')).default();
     for(const [path,bytes] of files) if(path.toLowerCase().endsWith('.marginnotes')) {
       const db=new SQL.Database(bytes);

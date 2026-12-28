@@ -42,7 +42,7 @@ async function pdfPaper(row,files,root,cache) {
   if (!cache.has(filename)) cache.set(filename,{pdf:await readPdf(bytes),bytes});
   const {pdf,bytes:originalBytes}=cache.get(filename), {pageIndex:index}=json(row,11);
   if (!Number.isInteger(index) || index<0 || index>=pdf.getPageCount()) throw Error('PDF 底图页码无效');
-  return {pdf,index,originalBytes};
+  return {pdf,index,originalBytes,resource:filename};
 }
 
 async function paper(page,files,root,id,contentPath,warnings,pageNumber) {

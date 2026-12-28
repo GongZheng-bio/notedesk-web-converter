@@ -452,9 +452,30 @@ test('Goodnotes → StarNote exports a distinct .note archive and reads back nat
   assert.equal(result.report.objectEncoding[0].targetObjects[0].targetObjectId,actual.sourceId);
   assert.equal(result.report.adjustedStrokeObjects,0);
   assert.equal(result.report.quantizedStrokeObjects,1);
-  assert.deepEqual(result.report.readbackVerification,{
+  const {strokeComparison,...readback}=result.report.readbackVerification;
+  assert.deepEqual(readback,{
     status:'passed',format:'starnote',pages:2,pageSizes:[[320,460],[460,320]],matchedStrokeRecords:1,modelObjects:1,
+    pdfBackgroundReferencePages:[1,2],
+    pdfBackgroundMappings:[{page:1,sourcePage:1,resource:'background-1.pdf',resourcePage:1},
+      {page:2,sourcePage:2,resource:'background-2.pdf',resourcePage:1}],
   });
+  assert.equal(strokeComparison.comparedRecords,1);
+  assert.equal(strokeComparison.comparedPoints,ink.points.length);
+  assert.equal(strokeComparison.uncomparedRecords,0);
+  assert.ok(strokeComparison.maxPositionDeltaPt<1e-4);
+  assert.ok(strokeComparison.maxWidthDeltaPt>0 && strokeComparison.maxWidthDeltaPt<1e-4);
+  for (const sample of [strokeComparison.maxPositionSample,strokeComparison.maxWidthSample]) {
+    assert.equal(sample.sourcePage,1);
+    assert.equal(sample.page,1);
+    assert.equal(sample.modelObject,1);
+    assert.equal(sample.targetObjectId,actual.sourceId);
+  }
+  const widthSample=strokeComparison.maxWidthSample;
+  assert.equal(widthSample.after,actual.width*actual.widthFactors[widthSample.sample-1]);
+  assert.equal(strokeComparison.maxWidthDeltaPt,Math.abs(widthSample.after-widthSample.before));
+  const {english}=await import('../src/language.js');
+  assert.ok(result.note.includes('与源笔迹逐点对照 1 条、3 个采样点'));
+  assert.ok(english(result.pages+' 页 · '+result.note).includes('Compared 1 strokes and 3 sample points with the source.'));
   assert.equal(result.report.appVerification,'not-tested');
   assert.match(result.note,/1 个笔迹对象有编码精度差异/);
 });
@@ -508,6 +529,7 @@ test('PDF → StarNote retains original bytes, blank pages, text, rotation and c
   const original=await pdf.save();
   const result=await convert(new File([original],'mixed.pdf'),'starnote');
   assert.equal(result.report.exportedPdfBackgroundPages,2);
+  assert.deepEqual(result.report.readbackVerification.originalPdfVerifiedPages,[1,2]);
   assert.match(result.note,/2 页复用原始 PDF 字节/);
   assert.doesNotMatch(result.note,/页使用重建的 PDF 底图/);
   assert.deepEqual(result.report.pdfBackgrounds,[1,2].map(page=>({page,resource:'background-1.pdf',
@@ -627,7 +649,8 @@ test('FreeNotes → StarNote retains cross-page links in a rebuilt PDF',async()=
   const {PDFDocument,PDFName}=await import('../src/vendor/pdf-lib.mjs');
   const pdf=await PDFDocument.create();
   const first=pdf.addPage([320,460]);
-  const second=pdf.addPage([360,480]);
+  const second=pdf.addPage([320,460]);
+  second.drawText('Destination');
   first.node.addAnnot(pdf.context.register(pdf.context.obj({
     Type:'Annot',Subtype:'Link',Rect:[10,20,40,50],Dest:[second.ref,'Fit'],
   })));
@@ -635,6 +658,10 @@ test('FreeNotes → StarNote retains cross-page links in a rebuilt PDF',async()=
   const star=await convert(new File([free.bytes],'linked.freenotes'),'starnote');
   assert.equal(star.report.omittedLinks,0);
   assert.deepEqual(star.report.pdfBackgrounds.map(page=>page.method),['rebuilt','rebuilt']);
+  assert.deepEqual(star.report.readbackVerification.pdfBackgroundReferencePages,[1,2]);
+  assert.deepEqual(star.report.readbackVerification.pdfBackgroundMappings,[1,2].map(page=>({
+    page,sourcePage:page,resource:'background-1.pdf',resourcePage:page,
+  })));
   const {pages}=await importStarNote(await unzip(star.bytes),'linked');
   const [start,end]=pages.map(page=>page.paper);
   assert.equal(start.pdf,end.pdf);

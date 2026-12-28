@@ -2,7 +2,7 @@ import {exportHiNote} from './hinote-export.js';
 import {importHiNote} from './hinote.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
-import {makePdfWithLinkReport, readPdf, pageSize} from './pdf.js';
+import {makePdfWithLinkReport, readPdf, pageSize, sameBytes} from './pdf.js';
 import {sheet, documentModel, objectFailure} from './model.js';
 import {importFreeNotes, exportFreeNotes} from './freenotes.js';
 
@@ -35,7 +35,39 @@ async function readExportedModel(bytes,target,name) {
     : adapters[target][0](archive,name);
 }
 
-async function verifyExportReadback(bytes,target,name,model,objectEncoding) {
+function verifyPdfBackgroundMappings(model,restored,backgrounds) {
+  const mappedPages=[];
+  const originalPdfVerifiedPages=[];
+  const objectIssues=[];
+  const comparedResources=new Map();
+  for (const {page,resource,resourcePage,method} of backgrounds ?? []) {
+    const sourcePage=model.pageOrder[page-1];
+    const source=model.pages[sourcePage-1]?.paper;
+    const actual=restored.pages[page-1]?.paper;
+    let reason;
+    if (!actual || actual.resource!==resource || actual.index+1!==resourcePage) {
+      reason='导出回读的 PDF 底图资源或页码与导出计划不一致';
+    } else if (method==='original-bytes') {
+      if (!source?.originalBytes || !actual.originalBytes) reason='无法回读原始 PDF 底图字节';
+      else if (source.index!==actual.index) reason='导出回读的原始 PDF 底图页码与源文件不一致';
+      else {
+        if (!comparedResources.has(source.originalBytes)) comparedResources.set(source.originalBytes,new Map());
+        const matches=comparedResources.get(source.originalBytes);
+        if (!matches.has(actual.originalBytes)) matches.set(actual.originalBytes,sameBytes(source.originalBytes,actual.originalBytes));
+        if (!matches.get(actual.originalBytes)) reason='导出回读的 PDF 底图字节与源文件不一致';
+      }
+    }
+    if (reason) objectIssues.push({page,sourcePage,type:'PDF 底图',reason});
+    else {
+      mappedPages.push({page,sourcePage,resource,resourcePage});
+      if (method==='original-bytes') originalPdfVerifiedPages.push(page);
+    }
+  }
+  if (objectIssues.length) throw Object.assign(Error(objectIssues[0].reason),{objectIssues});
+  return {mappedPages,originalPdfVerifiedPages};
+}
+
+async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds) {
   const restored=await readExportedModel(bytes,target,name);
   const pages=restored.pages.map(page=>page.size);
   const expected=(model.pageOrder??model.pages.map((_,index)=>index+1)).map(page=>model.pages[page-1].size);
@@ -47,16 +79,82 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding) {
     }
   }
   if (mismatches.length) throw Object.assign(Error('导出回读页面尺寸不一致'),{pageMismatches:mismatches});
+  const backgroundPages=[];
+  const missingBackgrounds=[];
+  const generatedBackgroundPages=new Set(pdfBackgrounds?.map(entry=>entry.page));
+  for (const trace of objectEncoding??[]) {
+    if (trace.method==='pdf-background' || trace.method==='pdf-layer') generatedBackgroundPages.add(trace.page);
+  }
+  const verifiedPdfBackgroundPages=[];
+  // A standalone PDF has no separate background reference to verify.
+  for (const [index,page] of (target==='pdf'?[]:restored.pages).entries()) {
+    const sourcePage=model.pageOrder?.[index]??index+1;
+    const expectedBackground=Boolean(model.pages[sourcePage-1].paper?.pdf || generatedBackgroundPages.has(index+1));
+    const paper=page.paper;
+    if (paper?.pdf && Number.isInteger(paper.index) && paper.index>=0 && paper.index<paper.pdf.getPageCount()) {
+      if (expectedBackground) {
+        backgroundPages.push(index+1);
+        verifiedPdfBackgroundPages.push({page:index+1,sourcePage,resource:paper.resource??null,resourcePage:paper.index+1});
+      }
+    } else if (expectedBackground) {
+      missingBackgrounds.push({page:index+1,sourcePage,type:'PDF 底图',reason:'导出回读缺少有效的 PDF 底图页引用'});
+    }
+  }
+  if (missingBackgrounds.length) throw Object.assign(Error('导出回读缺少 PDF 底图'),{objectIssues:missingBackgrounds});
+  const {mappedPages,originalPdfVerifiedPages}=verifyPdfBackgroundMappings(model,restored,pdfBackgrounds);
+  const missingMappings=(pdfBackgrounds??[]).filter(entry=>!verifiedPdfBackgroundPages.some(actual=>
+    actual.page===entry.page && actual.resource===entry.resource && actual.resourcePage===entry.resourcePage));
+  if (missingMappings.length) throw Object.assign(Error('导出 PDF 底图映射未能全部回读核对'),{objectIssues:missingMappings.map(entry=>({
+    page:entry.page,sourcePage:model.pageOrder[entry.page-1],type:'PDF 底图',reason:'报告中的底图资源或资源页未在导出文件中回读到',
+  }))});
   const trackedStrokes=objectEncoding?.flatMap(trace=>trace.targetObjects
     .filter(item=>item.kind==='stroke' && item.targetObjectId)
     .map(item=>({page:item.page,type:'笔迹',sourceObjectId:trace.sourceObjectId,
-      targetObjectId:item.targetObjectId,reason:'未在导出笔记的对应页回读到此笔迹'})))??[];
-  if (trackedStrokes.length) {
-    const idsByPage=restored.pages.map(page=>new Set(page.annotations.filter(item=>item.points?.length).map(item=>item.targetObjectId??item.sourceId)));
-    const objectIssues=trackedStrokes.filter(item=>!idsByPage[item.page-1]?.has(item.targetObjectId));
-    if (objectIssues.length) throw Object.assign(Error('导出回读缺少 '+objectIssues.length+' 条笔迹记录'),{objectIssues});
+      targetObjectId:item.targetObjectId,modelObject:trace.modelObject??trace.object,direct:trace.targetObjects.length===1})))??[];
+  const strokesByPage=trackedStrokes.length ? restored.pages.map(page=>new Map(page.annotations
+    .filter(item=>item.points?.length)
+    .map(item=>[item.targetObjectId??item.sourceId,item]))) : [];
+  const objectIssues=[];
+  const strokeComparison={comparedRecords:0,comparedPoints:0,uncomparedRecords:0,
+    maxPositionDeltaPt:null,maxWidthDeltaPt:null,maxPositionSample:null,maxWidthSample:null};
+  for (const {direct, ...record} of trackedStrokes) {
+    const actual=strokesByPage[record.page-1]?.get(record.targetObjectId);
+    if (!actual) {
+      objectIssues.push({...record,reason:'未在导出笔记的对应页回读到此笔迹'});
+      continue;
+    }
+    const sourcePage=model.pageOrder?.[record.page-1]??record.page;
+    const original=model.pages[sourcePage-1]?.annotations[record.modelObject-1];
+    if (!direct || actual.kind!=='stroke' || original?.kind!=='stroke' || original.line!=='solid' ||
+        original.points?.length!==actual.points.length) {
+      strokeComparison.uncomparedRecords++;
+      continue;
+    }
+    strokeComparison.comparedRecords++;
+    strokeComparison.comparedPoints+=actual.points.length;
+    for (const [i,[x,y]] of actual.points.entries()) {
+      const [sourceX,sourceY]=original.points[i];
+      const width=actual.width*(actual.widthFactors?.[i]??1);
+      const sourceWidth=original.width*(original.widthFactors?.[i]??1);
+      const positionDelta=Math.hypot(x-sourceX,y-sourceY);
+      const widthDelta=Math.abs(width-sourceWidth);
+      if (strokeComparison.maxPositionDeltaPt===null || positionDelta>strokeComparison.maxPositionDeltaPt) {
+        strokeComparison.maxPositionDeltaPt=positionDelta;
+        strokeComparison.maxPositionSample={...record,sourcePage,sample:i+1,before:[sourceX,sourceY],after:[x,y]};
+      }
+      if (strokeComparison.maxWidthDeltaPt===null || widthDelta>strokeComparison.maxWidthDeltaPt) {
+        strokeComparison.maxWidthDeltaPt=widthDelta;
+        strokeComparison.maxWidthSample={...record,sourcePage,sample:i+1,before:sourceWidth,after:width};
+      }
+    }
   }
-  return {status:'passed',format:target,pages:pages.length,pageSizes:pages,matchedStrokeRecords:trackedStrokes.length,modelObjects:restored.pages.reduce((count,page)=>count+page.annotations.length,0)};
+  if (objectIssues.length) throw Object.assign(Error('导出回读缺少 '+objectIssues.length+' 条笔迹记录'),{objectIssues});
+  return {status:'passed',format:target,pages:pages.length,pageSizes:pages,matchedStrokeRecords:trackedStrokes.length,
+    ...(backgroundPages.length ? {pdfBackgroundReferencePages:backgroundPages} : {}),
+    ...(verifiedPdfBackgroundPages.length ? {pdfBackgroundMappings:verifiedPdfBackgroundPages} : {}),
+    ...(originalPdfVerifiedPages.length ? {originalPdfVerifiedPages} : {}),
+    ...(trackedStrokes.length ? {strokeComparison} : {}),
+    modelObjects:restored.pages.reduce((count,page)=>count+page.annotations.length,0)};
 }
 
 export async function convert(file, target, options) {
@@ -162,7 +260,7 @@ async function runConversion(file,target,options,state) {
     objectEncoding=[...objectEncoding,...replaced].sort((a,b)=>a.page-b.page || a.modelObject-b.modelObject);
   }
   state.readbackVerification='failed';
-  const readback=await verifyExportReadback(output.bytes??output,target,name,model,objectEncoding);
+  const readback=await verifyExportReadback(output.bytes??output,target,name,model,objectEncoding,pdfBackgrounds);
   delete state.readbackVerification;
   const encodedObjects=objectEncoding?.reduce((n,item)=>n+item.targetObjects.length,0)??null;
   const tracedPdfObjects=objectEncoding?.filter(item=>item.method==='pdf-background'||item.method==='pdf-layer').length;
@@ -209,6 +307,14 @@ async function runConversion(file,target,options,state) {
     '输出已重新解析并核对 '+readback.pages+' 页的页面尺寸，回读模型对象 '+readback.modelObjects+' 个',
   ];
   if (readback.matchedStrokeRecords) details.push('按页核对 '+readback.matchedStrokeRecords+' 条笔迹记录');
+  if (readback.pdfBackgroundReferencePages) details.push('回读确认 '+readback.pdfBackgroundReferencePages.length+' 页有有效的 PDF 底图引用');
+  const comparison=readback.strokeComparison;
+  if (comparison?.comparedPoints) {
+    const formatDelta=value=>value>0 && value<0.000001?'<0.000001':String(Number(value.toFixed(6)));
+    details.push('与源笔迹逐点对照 '+comparison.comparedRecords+' 条、'+comparison.comparedPoints+' 个采样点，最大坐标偏差 '+
+      formatDelta(comparison.maxPositionDeltaPt)+' pt，最大线宽差 '+formatDelta(comparison.maxWidthDeltaPt)+' pt（含线宽补偿）');
+  }
+  if (comparison?.uncomparedRecords) details.push(comparison.uncomparedRecords+' 条已回读的笔迹未逐点对照');
   if (output.nativeCards) details.push(output.nativeCards+' 个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中');
   if (output.pdfBackgroundPages>0) details.push(output.pdfBackgroundPages+' 页带有导出的 PDF 底图');
   if (output.pdfBackgrounds?.length) {

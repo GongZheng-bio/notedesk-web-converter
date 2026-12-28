@@ -216,7 +216,7 @@ test('HiNote 1.0.5 native sample across all target formats',{skip:!sample},async
       assert.match(localized,/0 native page objects, 20 objects merged into the PDF background/);
       assert.match(localized,/1 text object also saved as a MarginNote card/);
       assert.ok(!/\p{Script=Han}/u.test(localized),localized);
-      const initSql=(await import('sql.js/dist/sql-wasm-inline.js')).default;
+      const initSql=(await import('../src/vendor/sql-wasm-node.js')).default;
       const {Database}=await initSql();
       const [,database]=[...archive].find(([path])=>path.endsWith('.marginnotes'));
       const db=new Database(database);

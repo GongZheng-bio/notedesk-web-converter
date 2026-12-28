@@ -53,7 +53,7 @@ export async function exportMarginNote(model, {title = model.name} = {}) {
   const topicId = uuid();
   const flattenedCards = {};
   const SQL = globalThis.process?.versions?.node
-    ? await (await import('sql.js/dist/sql-wasm-inline.js')).default()
+    ? await (await import('./vendor/sql-wasm-node.js')).default()
     : await (await import('./vendor/sql-wasm-inline.js')).default();
   const db = new SQL.Database();
   db.run(schema);

@@ -91,6 +91,12 @@ function detail(value) {
   if (readback) return 'Re-imported output, checked dimensions for ' + readback[1] + ' pages and read ' + readback[2] + ' model objects.';
   const strokes = value.match(/^按页核对 (\d+) 条笔迹记录$/);
   if (strokes) return 'Matched ' + strokes[1] + ' stroke records by page.';
+  const backgroundReferences = value.match(/^回读确认 ([0-9]+) 页有有效的 PDF 底图引用$/);
+  if (backgroundReferences) return 'Readback found valid PDF background references on ' + backgroundReferences[1] + ' pages.';
+  const comparison = value.match(/^与源笔迹逐点对照 ([0-9]+) 条、([0-9]+) 个采样点，最大坐标偏差 ([<0-9.]+) pt，最大线宽差 ([<0-9.]+) pt（含线宽补偿）$/);
+  if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum width difference ' + comparison[4] + ' pt, including width adjustments.';
+  const uncompared = value.match(/^([0-9]+) 条已回读的笔迹未逐点对照$/);
+  if (uncompared) return uncompared[1] + ' matched stroke records were left out of the point-by-point comparison.';
   const appearance = value.match(/^第 (\d+(?:、\d+)*) 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹$/);
   if (appearance) return 'The supplied PDF replaces the following pages because of partial erasure masks: ' + appearance[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check that the PDF shows the ink as it appeared after erasing.';
   const unresolved = value.match(/^第 (\d+(?:、\d+)*) 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象$/);

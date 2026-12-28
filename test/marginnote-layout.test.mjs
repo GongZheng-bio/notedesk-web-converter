@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import initSqlJs from 'sql.js/dist/sql-wasm-inline.js';
+import initSqlJs from '../src/vendor/sql-wasm-node.js';
 import {PDFDocument} from '../src/vendor/pdf-lib.mjs';
 import {UID,writePlist} from '../src/plist.js';
 import {insertBlanks,mindPage} from '../src/margin-layout.js';
