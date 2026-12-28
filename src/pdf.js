@@ -491,7 +491,10 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
         }
       }
     }
-    for (const [index,item] of page.annotations.entries()) {
+    const entries=page.annotations.entries();
+    const ordered=model.sourceFormat==='starnote' && page.annotations.some(a=>a.behindContent)
+      ? Array.from(entries).sort(([,a],[,b])=>Number(!!b.behindContent)-Number(!!a.behindContent)) : entries;
+    for (const [index,item] of ordered) {
       try {
         for (const ink of displayPaths(item)) {
           if (ink.kind==='shape') {
@@ -643,7 +646,8 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
           const color = rgbHex(ink.color);
           const scale = Math.min(display[0] / page.size[0], display[1] / page.size[1]);
           const diameter = i => ink.width * (ink.widthFactors?.[i] ?? 1) * scale;
-          const translucent = ink.opacity !== 1 || ink.blend;
+          const multiply=ink.blend || (model.sourceFormat==='starnote' && ink.behindContent);
+          const translucent = ink.opacity !== 1 || multiply;
           const overlay = translucent ? await PDFDocument.create() : null;
           const layer = overlay ? overlay.addPage([width,height]) : output;
           const local = position => {
@@ -674,7 +678,7 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
             pdf.context.lookup(embedded.ref).dict.set(PDFName.of('Group'),PDFDict.fromMapWithContext(new Map([
               [PDFName.of('S'),PDFName.of('Transparency')], [PDFName.of('CS'),PDFName.of('DeviceRGB')]
             ]),pdf.context));
-            output.drawPage(embedded,{x,y,opacity:ink.opacity,blendMode:ink.blend?BlendMode.Multiply:undefined});
+            output.drawPage(embedded,{x,y,opacity:ink.opacity,blendMode:multiply?BlendMode.Multiply:undefined});
           }
         }
       } catch (cause) {

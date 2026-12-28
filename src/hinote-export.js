@@ -13,6 +13,7 @@ const gzip=async obj=>new Uint8Array(await new Response(new Blob([jsonBytes(obj)
 
 const penNames={1:'pressure-pen',2:'ballpoint',3:'fine-pen',5:'marker',11:'pencil'};
 function penCode(ink,sourceFormat) {
+  if (sourceFormat==='starnote' && (ink.behindContent || ink.sourceType===15)) return 5;
   const variable=ink.widthFactors?.some(value=>value!==1);
   const original=ink.hinotePenCode;
   if (sourceFormat==='hinote' && original!==4 && hiNotePenWidths.has(original) &&
@@ -26,7 +27,7 @@ function penCode(ink,sourceFormat) {
 const hasTextAlignment=item=>item.kind==='text' && item.align && item.align!=='left';
 function canWriteText(item) {
   // A StarNote recognition box bounds the painted glyph, not a Huawei text frame.
-  if (item.sourceType===48 && typeof OffscreenCanvas!=='undefined') return false;
+  if ((item.sourceType===48 || item.starFixedText) && typeof OffscreenCanvas!=='undefined') return false;
   return item.kind==='text' && item.text && item.fontSize>0 && !item.backgroundColor &&
     !item.runs?.length && !item.bold && !item.italic && !item.underline &&
     !item.strikethrough && !hasTextAlignment(item) && (item.opacity??1)===1;
@@ -82,7 +83,7 @@ function pencil(paths,width,now) {
     u(p,48);u(p+8,65538);u(p+12,136+size);
     bytes.set(targetObjectId.match(/../g).map(x=>parseInt(x,16)),p+16);
     u(p+32,68);u(p+36,48);u(p+40,116);u(p+44,size+20);
-    d.setBigUint64(p+48,BigInt(now));f(p+60,n-1);u(p+64,0x01000000);u(p+68,0xffffffff);
+    d.setBigUint64(p+48,BigInt(now));f(p+60,n-1);u(p+64,pen===5?0x01010000:0x01000000);u(p+68,0xffffffff);
     d.setBigUint64(p+72,BigInt(now));d.setBigUint64(p+80,BigInt(now+8*(n-1)));
     u(p+116,pen);
     for(let j=0;j<3;j++) f(p+132-4*j,parseInt(ink.color.slice(1+j*2,3+j*2),16)/255);
@@ -102,7 +103,23 @@ function pencil(paths,width,now) {
 
 // A background cannot cover an editable stroke. Flatten only the prefix
 // needed to preserve stacking when a page interleaves pictures and ink.
-function layers(page,editable) {
+function layers(page,editable,star=false) {
+  // A native Huawei pen always paints over page elements. Separate the underlay
+  // before overlap checks so it never forces ordinary handwriting into the PDF.
+  const under=page.annotations.filter(a=>a.kind==='stroke' && a.behindContent);
+  if (under.length) {
+    const rest=layers({...page,annotations:page.annotations.filter(a=>a.kind!=='stroke' || !a.behindContent)},editable);
+    const native=[], flat=[];
+    for (const source of under) {
+      if (editable && star && source.line==='solid' && !source.airbrush && !source.blend && source.opacity>0 && source.opacity<1) {
+        native.push({ink:source,source});
+      } else flat.push(source);
+    }
+    rest.paths=native.concat(rest.paths);
+    rest.strokeCount+=native.length;
+    rest.background.annotations=flat.concat(rest.background.annotations);
+    return rest;
+  }
   if (editable) {
     const annotations=[],elements=[],paths=[],orderFallback=new Set();
     const plan=[];
@@ -156,7 +173,7 @@ function layers(page,editable) {
 }
 
 export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
-  const pages=model.pageOrder.map(n=>layers(model.pages[n-1],editableHiNote));
+  const pages=model.pageOrder.map(n=>layers(model.pages[n-1],editableHiNote,model.sourceFormat==='starnote'));
   // A plain PDF in source order can be embedded byte for byte. Use the
   // rebuilt page list for edited documents or notes with separate paper assets.
   const originalPdf=model.pageOrder.every((n,i)=>n===i+1) && model.pageOrder.length===model.pages.length &&
@@ -190,7 +207,9 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
     for (const [index,item] of model.pages[sourcePage-1].annotations.entries()) {
       const trace={page:i+1,sourcePage,modelObject:index+1,sourceObjectId:item.sourceId,
         modelKind:item.kind,method:'pdf-background',targetObjects:[],appVerification:'not-tested'};
-      if (item.sourceType===48 && item.kind==='text' && !canWriteText(item)) trace.reason='识别单字按原位置绘入底图，避免文字框裁切';
+      if (item.kind==='stroke' && item.behindContent) trace.reason='底层荧光笔绘入底图，避免遮住正文';
+      else if (item.starFixedText && !canWriteText(item)) trace.reason='按原文字框绘入底图，避免换行溢出';
+      else if (item.sourceType===48 && item.kind==='text' && !canWriteText(item)) trace.reason='识别单字按原位置绘入底图，避免文字框裁切';
       else if (item.airbrush) trace.reason='PDF 底图保留喷枪渐变';
       else if (item.blend) trace.reason='PDF 底图保留笔迹混合模式';
       else if (orderFallback?.has(item)) trace.reason='保留遮挡顺序';
@@ -214,6 +233,10 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
         const targetObjectId=id();
         const pen=penCode(ink,model.sourceFormat), brush=penNames[pen]??('hinote-pen-'+pen);
         Object.assign(register(source,'stroke',targetObjectId),{brush,penCode:pen});
+        if (source.behindContent && pen===5) {
+          traces.get(source).reason='以原生荧光笔先于普通笔迹写入，可能覆盖文字和图片';
+          if (ink.widthFactors?.some(f=>f!==1)) traces.get(source).approximate=true;
+        }
         const sourcePen=model.sourceFormat==='hinote'?source.hinotePenCode:undefined;
         const sourceBrush=source.brush??(sourcePen===undefined?undefined:penNames[sourcePen]??('hinote-pen-'+sourcePen));
         if (sourceBrush && (sourcePen===undefined?sourceBrush!==brush:sourcePen!==pen)) {
@@ -263,12 +286,18 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
     files.push(['pages/'+notePageId+'.jhinote',await gzip({customNotePageContent:page,fileList:list})]);
   }
   files.push(['custom_md.jhinote',await gzip({customMdContents})]);
+  const editableMarkers=pages.reduce((n,p)=>n+p.paths.filter(a=>a.source.behindContent).length,0);
+  const underCount=pages.reduce((n,p)=>n+p.background.annotations.filter(a=>a.kind==='stroke' && a.behindContent).length,0);
+  const fixedCount=pages.reduce((n,p)=>n+p.background.annotations.filter(a=>a.starFixedText).length,0);
   const glyphCount=pages.reduce((n,p)=>n+p.background.annotations.filter(a=>a.kind==='text' && a.sourceType===48).length,0);
   const airbrushCount=pages.reduce((count,page)=>count+page.background.annotations.filter(item=>item.airbrush).length,0);
   const orderCount=pages.reduce((count,page)=>count+(page.flattenedForOrder??0),0);
   return {bytes:await zipCompact(files),nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,
-    fontSubstitutions,approximateObjects:nativeText,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
+    fontSubstitutions,approximateObjects:objectEncoding.filter(t=>t.approximate).length,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
     warnings:[...warnings,...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
+      ...(editableMarkers?[editableMarkers+' 条底层荧光笔以华为原生笔画写入，宽度可能变化，可能覆盖文字和图片']:[]),
+      ...(underCount?[underCount+' 条底层荧光笔已绘入底图，不能单独擦除']:[]),
+      ...(fixedCount?[fixedCount+' 个特殊文字框已绘入底图，不能单独编辑']:[]),
       ...(glyphCount?[glyphCount+' 个手写识别文字已绘入底图，不能单独编辑']:[]),
       ...(airbrushCount?[airbrushCount+' 条喷枪笔迹以 PDF 底图保留渐变外观']:[]),
       ...(orderCount?[orderCount+' 个可写入原生层的对象合入 PDF 底图以保留遮挡顺序']:[]),

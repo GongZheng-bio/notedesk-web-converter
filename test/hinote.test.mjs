@@ -449,3 +449,30 @@ test('StarNote handwriting keeps pressure, endpoints and separate strokes with c
     });
   }
 });
+
+test('StarNote under-content highlights are separate native markers only in editable mode',async()=>{
+  const {stroke,sheet,documentModel}=await import('../src/model.js');
+  const pen=stroke([[10,20],[90,20]],[1,1],'#000000',1);
+  const marker={...stroke([[10,20],[90,20]],[3,8],'#ffaa00',.3),sourceType:15,behindContent:true};
+  const model={...documentModel('highlight',[sheet([120,100],null,[pen,marker])]),sourceFormat:'starnote'};
+  for(const editableHiNote of [true,false]) {
+    const result=await exportHiNote(model,{editableHiNote});
+    const files=await unzip(result.bytes);
+    const saved=await importHiNote(files,'highlight');
+    const strokes=saved.pages[0].annotations;
+    assert.equal(result.objectEncoding[0].method,'native-layer');
+    if(editableHiNote) {
+      assert.deepEqual(strokes.map(a=>a.hinotePenCode),[5,2]);
+      assert.equal(strokes[0].color,marker.color);
+      assert.ok(Math.abs(strokes[0].opacity-.3)<1e-6);
+      const bin=[...files].find(([p])=>p.endsWith('.bin'))[1];
+      assert.equal(new DataView(bin.buffer,bin.byteOffset).getUint32(136+64),0x01010000);
+      assert.equal(result.objectEncoding[1].targetObjects[0].targetObjectId,strokes[0].targetObjectId);
+      assert.doesNotMatch(result.warnings.join(' '),/不能单独擦除/);
+    } else {
+      assert.equal(result.objectEncoding[1].method,'pdf-background');
+      assert.deepEqual(strokes.map(a=>a.color),['#000000']);
+      assert.match(Buffer.from(await saved.pages[0].paper.pdf.save({useObjectStreams:false})).toString('latin1'),/Multiply/);
+    }
+  }
+});

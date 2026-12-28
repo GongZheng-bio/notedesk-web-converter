@@ -244,7 +244,9 @@ async function addObject(row,page,files,root,points,warnings) {
     const link=type===33 ? json(row,10) : null;
     if (type===33 && (link?.key!=='NOTE' || typeof link.docBean?.title!=='string')) throw Error('无法识别笔记链接');
     const tagData=tag ? json(row,10) : null;
-    const text=link ? link.docBean.title : tag ? tagData.tagList.map(t=>'# '+t.content).join(' ') : row.text(10).replace(/\n$/,'');
+    let text=link ? link.docBean.title : tag ? tagData.tagList.map(t=>'# '+t.content).join(' ') : row.text(10).replace(/\n$/,'');
+    const encodedSpaces=type===16 && /&(?:nbsp|#160|#x0*a0);/i.test(text);
+    if (encodedSpaces) text=text.replace(/&(?:nbsp|#160|#x0*a0);/gi,' ');
     if (!text) return '空文本框未保留';
     if (tag) {
       const [x,y,u,v]=rect;
@@ -256,6 +258,10 @@ async function addObject(row,page,files,root,points,warnings) {
     const face=type===48 && typeof style.fontFace==='string' ?
       style.fontFace.split(/[/\\]/).pop().replace(/\.(ttf|otf|ttc)$/i,'') : '';
     let fontSize=tag?30:style.textSize;
+    // Text boxes are already in page coordinates, but the font is in local units.
+    const scaled=type===16 && Number.isFinite(fontSize) && zoom>0 && Math.abs(zoom-1)>1e-5 &&
+      Math.abs(rect[2]-rect[0]-style.textWidth*zoom)<1;
+    if (scaled) fontSize*=zoom;
     if (type===48 || link) {
       const [x,y,u,v]=rect;
       if (!(x<u && y<v) || (fontSize!=null && (!Number.isFinite(fontSize) || fontSize<=0))) {
@@ -268,6 +274,7 @@ async function addObject(row,page,files,root,points,warnings) {
       fontKey:face || (tag || type===48 || link?'PingFangSC-Regular':style.fontFace),
       color:tag?'#bd9c28':hexColor(inkColor),opacity:tag?1:alpha(inkColor),
       bold:!!style.textBold,italic:!!style.textItalic,underline:!!style.textUnderline,align:tag?'center':'left',
+      ...(scaled || encodedSpaces ? {starFixedText:true} : {}),
       ...(tag?{starTag:{data:tagData,style,matrix:[a,b,c,d,e,f],color}}:{})});
   } else if (type===298997141) {
     const grouped=json(row,24).repo?.KEY_SHAPE_GROUP_TYPE==='2';

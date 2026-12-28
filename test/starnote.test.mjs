@@ -1386,3 +1386,14 @@ test('StarNote recognition uses glyph color and strips device paths from font na
   assert.deepEqual(items.map(a=>a.color),['#b33333','#2b4faf','#000000']);
   assert.ok(items.every(a=>a.fontKey==='测试楷体' && a.opacity===1));
 });
+
+test('StarNote scaled text decodes spaces and uses the local font scale only once',async()=>{
+  const index=field(1,concat([field(12,jsonBytes({pageInfoMap:{p:{width:2100,height:2970}}})),field(20,jsonBytes({pageNameList:['p']}))]));
+  const text=field(1,concat([field(1,'theorem'),field(12,16),field(7,jsonBytes({left:10,top:30,right:610,bottom:102})),
+    field(8,jsonBytes({values:[.6,0,20,0,.6,30,0,0,1]})),field(9,jsonBytes({textSize:84,textWidth:1000})),field(10,'A&nbsp;B&#160;C&#xa0;D')]));
+  const model=await importStarNote(new Map([['doc/note/pb/note_info',index],['doc/shape/p#x#1.zip',zipStore([['p',text]])]]),'test');
+  const [item]=model.pages[0].annotations;
+  assert.equal(item.text,'A B C D');
+  assert.ok(Math.abs(item.fontSize-84*.6*72/254)<1e-6);
+  assert.equal(item.starFixedText,true);
+});
