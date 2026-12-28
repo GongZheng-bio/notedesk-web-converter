@@ -151,7 +151,7 @@ test('StarNote blocks export and rolls back a geometry object with an unknown vi
 });
 
 test('StarNote uses a supplied full-page PDF for an unresolved object and keeps the other page editable',async()=>{
-  const {PDFDocument,StandardFonts,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
+  const {PDFDocument,PDFName,StandardFonts,decodePDFRawStream}=await import('../src/vendor/pdf-lib.mjs');
   const {importFreeNotes}=await import('../src/freenotes.js');
   const {english}=await import('../src/language.js');
   const pageInfoMap={a:{width:1000,height:1500},b:{width:1000,height:1500}};
@@ -162,11 +162,14 @@ test('StarNote uses a supplied full-page PDF for an unresolved object and keeps 
   const size=[1000,1500].map(n=>n*72/254);
   const background=async({missingPage=false,wrongSize=false,blank=false,overlay=false}={})=>{
     const pdf=await PDFDocument.create();
-    pdf.addPage(size);
+    const first=pdf.addPage(size);
     if (!missingPage) {
       const page=pdf.addPage(wrongSize ? [...size].reverse() : size);
       if (!blank) page.drawText(overlay ? 'Unresolved object PDF appearance' : 'Source background',
         {font:await pdf.embedFont(StandardFonts.Helvetica),x:20,y:100});
+      if (overlay) page.node.addAnnot(pdf.context.register(pdf.context.obj({
+        Type:'Annot',Subtype:'Link',Rect:[15,20,80,40],Dest:[first.ref,'Fit'],
+      })));
     }
     return pdf.save();
   };
@@ -178,7 +181,7 @@ test('StarNote uses a supplied full-page PDF for an unresolved object and keeps 
     ['doc/shape/a#x#1.zip',zipStore([['rows',caption]])],
     ['doc/shape/b#x#1.zip',zipStore([['rows',concat([caption,row('unknown',999)])]])],
   ])],'unknown.note');
-  for (const [bytes,reason] of [[sourcePaper,/与原底图相同/],
+  for (const [bytes,reason] of [[sourcePaper,/与原底图相同/],[Uint8Array.of(1),/无法读取提供的 PDF/],
     [await background({blank:true}),/没有绘制内容/],[await background({missingPage:true}),/页数/],
     [await background({wrongSize:true}),/尺寸或方向/]]) {
     await assert.rejects(convert(source,'freenotes',{appearancePdf:new File([bytes],'reference.pdf')}),({report})=>{
@@ -192,6 +195,9 @@ test('StarNote uses a supplied full-page PDF for an unresolved object and keeps 
   assert.equal(result.report.unidentifiedObjects,1);
   assert.equal(result.report.pdfBackgroundObjects,2);
   assert.equal(result.report.appearancePages[0].page,2);
+  assert.deepEqual(result.report.objectEncodingSummary,{
+    sourceObjectsWithNativeRecords:1,sourceObjectsSplitIntoNativeRecords:0,sourceObjectsWithChangedRecordType:0,
+  });
   assert.equal(result.report.appearancePages[0].objects[0].sourceObjectId,'unknown');
   assert.equal(result.report.sourceObjects.find(item=>item.sourceId==='unknown').representation,'companion-pdf-page');
   assert.match(english('2 页 · '+result.note),/Pages 2 use the supplied StarNote PDF/);
@@ -199,6 +205,9 @@ test('StarNote uses a supplied full-page PDF for an unresolved object and keeps 
   assert.equal(restored.pages[0].annotations[0].text,'Editable');
   assert.equal(restored.pages[1].annotations.length,0);
   const {pdf,index}=restored.pages[1].paper;
+  const link=pdf.context.lookup(pdf.getPage(index).node.Annots().get(0));
+  assert.equal(link.lookup(PDFName.of('Dest')).get(0),pdf.getPage(restored.pages[0].paper.index).ref);
+  assert.equal(result.report.omittedLinks,0);
   const content=pdf.getPage(index).node.Contents().asArray().map(ref=>
     new TextDecoder().decode(decodePDFRawStream(pdf.context.lookup(ref)).decode())).join(' ');
   assert.match(content,new RegExp(Buffer.from('Unresolved object PDF appearance').toString('hex'),'i'));
@@ -556,8 +565,9 @@ test('Goodnotes → StarNote exports a distinct .note archive and reads back nat
   assert.equal(result.report.adjustedStrokeObjects,0);
   assert.equal(result.report.quantizedStrokeObjects,1);
   const {strokeComparison,...readback}=result.report.readbackVerification;
+  readback.matchedNativeObjectKinds.total=1;
   assert.deepEqual(readback,{
-    status:'passed',format:'starnote',pages:2,pageSizes:[[320,460],[460,320]],matchedStrokeRecords:1,modelObjects:1,
+    status:'passed',format:'starnote',pages:2,pageSizes:[[320,460],[460,320]],matchedStrokeRecords:1,matchedNativeObjectKinds:{stroke:1,shape:0,total:1},modelObjects:1,
     readbackObjectKinds:{stroke:1,text:0,image:0,shape:0},readbackRecordings:0,
     pdfBackgroundReferencePages:[1,2],
     pdfBackgroundMappings:[{page:1,sourcePage:1,resource:'background-1.pdf',resourcePage:1},
@@ -811,6 +821,8 @@ test('Goodnotes → StarNote maps a fine pen and pencil without widening the fin
   const attributeDifferences=result.report.readbackVerification.strokeComparison.attributeDifferences;
   assert.deepEqual(attributeDifferences.map(({property,before,after})=>({property,before,after})),
     [{property:'brush',before:'fine-pen',after:'standard-ink'}]);
+  assert.equal(attributeDifferences[0].modelObject,2);
+  assert.equal(result.report.readbackVerification.shapeComparison,undefined);
 });
 
 test('StarNote writes both rails of a double line and uses the visible fine pen diameter', async () => {
@@ -885,6 +897,7 @@ test('StarNote writes a filled triangle and an outlined rectangle as independent
   assert.equal(out.nativeStrokes,0);
   assert.equal(out.objectEncoding[0].sourceObjectId,'triangle-source');
   assert.deepEqual(out.objectEncoding.map(t=>t.targetObjects.map(o=>o.kind)),[['shape'],['shape']]);
+  assert.deepEqual(out.objectEncoding.map(t=>t.targetObjects.length),[1,1]);
   const reopened=await importStarNote(await unzip(out.bytes),'polygon calibration');
   const actual=reopened.pages[0].annotations;
   assert.equal(actual.length,2);
@@ -936,6 +949,11 @@ test('StarNote to Notability preserves native polygon fill, border and layer ord
   const out=await convert(new File([source.bytes],'Filled polygon test.note'),'note');
   assert.equal(out.report.nativeObjects.shape,2);
   assert.equal(out.report.pdfBackgroundObjects,0);
+  assert.equal(out.report.readbackVerification.shapeComparison.matchedRecords,2);
+  assert.equal(out.report.readbackVerification.shapeComparison.comparedRecords,2);
+  assert.equal(out.report.readbackVerification.shapeComparison.uncomparedRecords,0);
+  assert.equal(out.report.readbackVerification.shapeComparison.geometryMismatches,0);
+  assert.equal(out.report.readbackVerification.shapeComparison.attributeMismatches,0);
   const note=await importNotability(await unzip(out.bytes),'Filled polygon test');
   const objects=note.pages[0].annotations;
   assert.deepEqual(objects.map(item=>item.shapeType??item.kind),['stroke','triangle','triangle']);
@@ -947,6 +965,22 @@ test('StarNote to Notability preserves native polygon fill, border and layer ord
       [expected.color,expected.opacity,expected.fill,expected.fillOpacity]);
     assert.equal(out.report.objectEncoding[index+1].targetObjects[0].targetObjectId,item.targetObjectId);
   }
+  const tamperedModel={...note,pages:note.pages.map((page,index)=>index===0?{...page,annotations:page.annotations.map((item,objectIndex)=>
+    objectIndex===1?{...item,width:item.width+0.25}:item)}:page)};
+  tamperedModel.pages[0].annotations[1].width+=0.25;
+  const tamperedVerification=await (await import('../src/converter.js')).verifyExportReadback(out.bytes,'note',
+    'Filled polygon test',tamperedModel,out.report.objectEncoding,out.report.pdfBackgrounds);
+  assert.equal(tamperedVerification.shapeComparison.comparedRecords,2);
+  assert.equal(tamperedVerification.shapeComparison.attributeMismatches,1);
+  const missingVertices={...note,pages:note.pages.map((page,index)=>index===0?{...page,annotations:page.annotations.map((item,objectIndex)=>
+    objectIndex===1?{...item,points:undefined,width:item.width+0.5}:item)}:page)};
+  const incompleteVerification=await (await import('../src/converter.js')).verifyExportReadback(out.bytes,'note',
+    'Filled polygon test',missingVertices,out.report.objectEncoding,out.report.pdfBackgrounds);
+  assert.equal(incompleteVerification.shapeComparison.comparedRecords,1);
+  assert.equal(incompleteVerification.shapeComparison.uncomparedRecords,1);
+  assert.equal(incompleteVerification.shapeComparison.attributeMismatches,0);
+  assert.equal(incompleteVerification.shapeComparison.uncomparedAttributeMismatches,1);
+  assert.equal(incompleteVerification.shapeComparison.uncomparedRecordsDetails[0].attributeDifferences[0].property,'width');
   const second=await exportNotability({...note,sourceFormat:'note'});
   assert.equal(second.nativeShapes,2);
   assert.ok(second.objectEncoding.filter(entry=>entry.modelKind==='shape')

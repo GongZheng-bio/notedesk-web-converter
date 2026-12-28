@@ -610,8 +610,8 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     }
     for (const [i,ink] of page.annotations.entries()) {
       const stamp=time+rows.length;
-      const trace={page:pageNumber,object:i+1,sourceObjectId:ink.sourceId??ink.id??null,method:'native-layer',
-        targetObjects:[]};
+      const trace={page:pageNumber,object:i+1,sourceObjectId:ink.sourceId??ink.id??null,modelKind:ink.kind,
+        method:'native-layer',targetObjects:[]};
       if (pdfIndices.has(i)) {
         trace.method='pdf-layer';
         trace.reason=requiredPdf.has(i)?'目标缺少能保留此对象外观的原生编码':'随下方 PDF 图层保留原有叠放顺序';

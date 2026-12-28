@@ -8,6 +8,7 @@ import {documentModel,sheet} from '../src/model.js';
 import {importMarginNote,exportMarginNote} from '../src/marginnote.js';
 import {unzip,zipStore} from '../src/archive.js';
 import {convert} from '../src/converter.js';
+import {exportGoodNotes} from '../src/goodnotes.js';
 
 test('MarginNote reopens exported PDF pages without duplicating unchanged cards',async()=>{
   const text=value=>({kind:'text',text:value,rect:[10,20,110,45],fontSize:14,
@@ -18,11 +19,20 @@ test('MarginNote reopens exported PDF pages without duplicating unchanged cards'
   const out=await exportMarginNote(model);
   assert.equal(out.nativeCards,2);
   assert.equal(out.flattenedObjects,2);
+  assert.equal(out.objectEncoding.filter(item=>item.method==='pdf-background+native-card').length,2);
+  assert.ok(out.objectEncoding.every(item=>item.method==='pdf-background+native-card' || item.method==='pdf-background'));
+  assert.ok(out.objectEncoding.filter(item=>item.method==='pdf-background+native-card').every(item=>item.targetObjects.length===1));
   const files=await unzip(out.bytes);
   const restored=await importMarginNote(files,model.name,{linkedPdf:true});
   assert.deepEqual(restored.pages.map(page=>page.size),[[300,200],[200,300]]);
   assert.equal(restored.cardsAlreadyInPdf,2);
   const pdfPath=[...files.keys()].find(path=>path.endsWith('.pdf'));
+  const goodnotes=await exportGoodNotes(model);
+  const convertedPackage=await convert(new File([goodnotes.bytes],'roundtrip.goodnotes'),'marginpkg');
+  assert.equal(convertedPackage.report.readbackVerification.matchedCardRecords,2);
+  assert.equal(convertedPackage.report.pdfBackgroundObjects,0);
+  assert.equal(convertedPackage.report.partlyFlattenedObjects,2);
+  assert.deepEqual(convertedPackage.report.readbackVerification.pdfBackgroundReferencePages,[1,2]);
   const converted=await convert(new File([zipStore([...files])],'roundtrip.marginpkg'),'pdf');
   assert.deepEqual(converted.bytes,files.get(pdfPath));
   assert.equal(converted.report.marginNoteLayout.cardsAlreadyInPdf,2);

@@ -45,13 +45,16 @@ function insert(db, table, columns, values) {
   stmt.free();
 }
 
-export async function exportMarginNote(model, {title = model.name} = {}) {
-  const {bytes:pdf,omittedLinks,omittedPageLinks,warnings}=await makePdfWithLinkReport(model);
+export async function exportMarginNote(model, {title = model.name, nativeText = false} = {}) {
+  const hasCard = item => item.kind === 'text' && Boolean(item.text);
+  const pdfModel = nativeText ? {...model,pages:model.pages.map(page=>({...page,annotations:page.annotations.filter(item=>!hasCard(item))}))} : model;
+  const {bytes:pdf,omittedLinks,omittedPageLinks,warnings}=await makePdfWithLinkReport(pdfModel);
   const bytes = new Uint8Array(pdf);
   const short = md5hex(bytes);
   const long = short;
   const topicId = uuid();
   const flattenedCards = {};
+  const nativeTextCards = {};
   const SQL = globalThis.process?.versions?.node
     ? await (await import('./vendor/sql-wasm-node.js')).default()
     : await (await import('./vendor/sql-wasm-inline.js')).default();
@@ -62,19 +65,31 @@ export async function exportMarginNote(model, {title = model.name} = {}) {
   insert(db, 'Z_METADATA', ['Z_VERSION','Z_UUID','Z_PLIST'], [1, uuid(), new Uint8Array()]);
   insert(db, 'ZTOPIC', ['Z_PK','Z_ENT','Z_OPT','ZTOPICFLAGS','ZUSNFTS','ZUSNPROPERTIES','ZDATE','ZHISTORYDATE','ZLASTVISIT','ZAUTHOR','ZBOOKLIST','ZLOCALBOOKMD5','ZTITLE','ZTOPICID','ZISCHINA','ZISLINK','ZPRIVATEFORUM','ZSYNCDIRTY','ZSYNCMODE'], [1,11,1,0,0,0,ts,ts,ts,'',long,long,title,topicId,0,0,0,1,0]);
   let nativeCards=0, flattenedObjects=0;
+  const objectEncoding=[];
   for (const [i,physical] of model.pageOrder.entries()) {
     const page = model.pages[physical-1];
-    flattenedObjects+=page.annotations.length;
-    for (const item of page.annotations.filter(item => item.kind === 'text' && item.text)) {
-      const id=uuid(), pageNumber=i+1, cardTitle=item.text.slice(0,120);
+    const pdfPage = pdfModel.pages[physical-1];
+    flattenedObjects+=pdfPage.annotations.length;
+    for (const [index,item] of page.annotations.entries()) {
+      const pageNumber=i+1;
+      const card=hasCard(item);
+      const trace={page:pageNumber,sourcePage:physical,modelObject:index+1,sourceObjectId:item.sourceId,
+        modelKind:item.kind,method:card ? (nativeText ? 'native-layer' : 'pdf-background+native-card') : 'pdf-background',
+        targetObjects:[],appVerification:'not-tested'};
+      objectEncoding.push(trace);
+      if (!card) continue;
+      const id=uuid(), cardTitle=item.text.slice(0,120);
+      trace.targetObjects.push({page:pageNumber,targetObjectId:id,kind:'card'});
       const [x,y,right,bottom] = item.rect ?? [0,0,0,0];
       const start=`${x},${y}`, end=`${right},${bottom}`, mindPos=';;;900.000000,0.000000';
       insert(db, 'ZBOOKNOTE', ['Z_PK','Z_ENT','Z_OPT','ZSTARTPAGE','ZENDPAGE','ZTYPE','ZNOTE_DATE','ZBOOKMD5','ZNOTEID','ZNOTETITLE','ZNOTES_TEXT','ZSTARTPOS','ZENDPOS','ZTOPICID','ZMINDPOS'], [++nativeCards,5,1,pageNumber,pageNumber,256,ts,short,id,cardTitle,item.text,start,end,topicId,mindPos]);
       flattenedCards[id]=marginCardFingerprint([topicId,pageNumber,pageNumber,cardTitle,item.text,start,end,mindPos]);
+      if(nativeText) nativeTextCards[id]={fontSize:item.fontSize,color:item.color,opacity:item.opacity,fontKey:item.fontKey};
     }
   }
   const options={maxPageNo:model.pageOrder.length};
-  if (nativeCards) options.noteDeskFlattenedCards={version:1,pdf:short,cards:flattenedCards};
+  if (nativeCards && nativeText) options.noteDeskNativeTextCards={version:2,pdf:short,cards:nativeTextCards};
+  if (nativeCards && !nativeText) options.noteDeskFlattenedCards={version:1,pdf:short,cards:flattenedCards};
   insert(db, 'ZBOOKCONFIG', ['Z_PK','Z_ENT','Z_OPT','ZCURRPAGE','ZCURRPAGEOFF','ZSYNCMODE','ZUSNFTS','ZUSNPROPERTIES','ZCURRPAGEPERCENT','ZFONTSCALE','ZMD5','ZMD5LONG','ZOPTIONS','ZTITLE'], [1,4,1,1,0,0,0,0,0,1,short,long,JSON.stringify(options),title]);
   db.run('UPDATE Z_PRIMARYKEY SET Z_MAX=? WHERE Z_ENT=5',[nativeCards]);
   db.run('VACUUM');
@@ -84,5 +99,5 @@ export async function exportMarginNote(model, {title = model.name} = {}) {
   const pdfName = `${folder}/${title}.pdf`;
   const dbName = `${folder}/${title}.marginnotes`;
   const archive = await zipCompact([[pdfName,bytes],[dbName,database]]);
-  return {bytes:archive,nativeCards,flattenedObjects,omittedLinks,omittedPageLinks,warnings:[...warnings,'MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
+  return {bytes:archive,nativeCards,flattenedObjects,objectEncoding,omittedLinks,omittedPageLinks,warnings:[...warnings,'MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
 }
