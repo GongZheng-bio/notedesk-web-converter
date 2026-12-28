@@ -1328,6 +1328,7 @@ test('StarNote ignores stale deleted page IDs and resolves cross-page excerpts i
       row('a',field(9,'geo_layout')),row('b',field(9,'import_pdf'),field(10,'document/doc/resource/content/p.pdf'),field(11,jsonBytes({pageIndex:0})))])],
     ['doc/resource/content/p.pdf',await pdf.save()],['doc/resource/data/img.png',png],
     ['doc/template/json/a.template_json',jsonBytes({properties:{fillAttr:{color:0},imageAttr:{relativePath:'resource/data/img.png'}}})],
+    ['doc/shape/gone#x#1.zip',Uint8Array.of(1)],
     ['doc/shape/a#x#1.zip',zipStore([['a',concat([shape('ref',2000,ref),shape('char',48,field(9,jsonBytes({textSize:30})),field(10,'字')),
       shape('link',33,field(10,jsonBytes({key:'NOTE',docBean:{title:'Title'}})))])]])],
     ['doc/shape/b#x#1.zip',zipStore([['b',shape('quote',42,field(14,jsonBytes({relativePath:'img.png'})))]])]
@@ -1341,4 +1342,35 @@ test('StarNote ignores stale deleted page IDs and resolves cross-page excerpts i
   assert.equal(a.annotations[0].bytes,b.annotations[0].bytes);
   assert.deepEqual(a.annotations.slice(1).map(x=>x.text),['字','Title']);
   assert.ok(model.sourceObjects.every(o=>o.status==='parsed'));
+
+  const files=await unzip(bytes);
+  const missing=shape('missing',2000,field(26,jsonBytes({shapeReferenceBean:{pageId:'b',shapeId:'missing'}})));
+  const badBounds=row('bad-bounds',field(7,jsonBytes({...box,left:'5'})),field(12,2000),ref);
+  const badText=shape('bad-text',48,field(9,jsonBytes({textSize:0})),field(10,'字'));
+  const goodText=shape('good-text',48,field(10,'字'));
+  const duplicate=shape('duplicate-ref',2000,field(26,jsonBytes({shapeReferenceBean:{pageId:'b',shapeId:'duplicate'}})));
+  const repeatedImage=shape('duplicate',42,field(14,jsonBytes({relativePath:'img.png'})));
+  files.set('doc/shape/a#x#1.zip',zipStore([['a',concat([missing,refShape(),badBounds,badText,goodText,duplicate])]]));
+  files.set('doc/shape/b#x#2.zip',zipStore([['b',concat([repeatedImage,repeatedImage])]]));
+  function refShape() { return shape('ref',2000,ref); }
+
+  await assert.rejects(importStarNote(files,'fixture'),{
+    objectIssue:{page:1,type:'StarNote 对象 2000',sourceObjectId:'bad-bounds',reason:'跨页引用无效'},
+  });
+  const collected=await importStarNote(files,'fixture',{collectObjectFailures:true});
+  assert.deepEqual(collected.pages[0].annotations.map(o=>o.sourceId),['ref','good-text']);
+  assert.deepEqual(collected.sourceObjects.filter(o=>o.status==='failed').map(o=>[o.sourceId,o.outputs]),
+    [['missing',0],['bad-bounds',0],['bad-text',0],['duplicate-ref',0]]);
+  await assert.rejects(convert(new File([zipStore([...files])],'fixture.note'),'pdf'),({report})=>{
+    assert.equal(report.visualPreservation,'failed');
+    assert.deepEqual(report.failureObjects.map(o=>[o.page,o.sourceObjectId]),
+      [[1,'missing'],[1,'bad-bounds'],[1,'bad-text'],[1,'duplicate-ref']]);
+    assert.match(report.failureObjects[0].reason,/未找到对应图片/);
+    assert.match(report.failureObjects.at(-1).reason,/对应多张图片/);
+    return true;
+  });
+  files.set('doc/shape/a#x#1.zip',zipStore([['a',missing]]));
+  await assert.rejects(importStarNote(files,'fixture'),{
+    objectIssue:{page:1,type:'StarNote 对象 2000',sourceObjectId:'missing',reason:'跨页引用未找到对应图片'},
+  });
 });

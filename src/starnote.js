@@ -254,6 +254,9 @@ async function addObject(row,page,files,root,points,warnings) {
     let fontSize=tag?30:style.textSize;
     if (type===48 || link) {
       const [x,y,u,v]=rect;
+      if (!(x<u && y<v) || (fontSize!=null && (!Number.isFinite(fontSize) || fontSize<=0))) {
+        throw Error('StarNote 识别文字或笔记链接的尺寸无效');
+      }
       fontSize=Math.min(fontSize??Infinity,v-y,(u-x)/Array.from(text).length);
       warnings.add(link?'笔记链接转为标题文字，未保留跳转':'手写识别文字转为普通文字，字体和间距可能有差异');
     }
@@ -311,7 +314,7 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
     if (!points.has(id)) points.set(id,new Map());
     points.get(id).set(key,pointIndex(bytes));
   }
-  const references=[];
+  const references=[], referenceTargets=new Map();
   let budget=256*1024**2;
   const order=new Map(ids.map((id,i)=>[id,i]));
   const objectArchives=[...files].filter(([path])=>path.startsWith(root+'shape/')&&path.endsWith('.zip')).sort(([a],[b])=>{const pa=a.split('/').pop().split('#'),pb=b.split('/').pop().split('#');return ((order.get(pa[0])??-1)-(order.get(pb[0])??-1))||((Number(pa[2])||0)-(Number(pb[2])||0))});
@@ -327,7 +330,7 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
 
         const source={sourceId:row.text(1),sourceType:row.num(12),sourceGroup:row.text(13),page:pageNumber,pageId:id};
         const start=page?.annotations.length??0;
-        let reason, status='parsed', kind='visual';
+        let reason, status='parsed', kind='visual', reference;
         try {
           const resource=row.data(14).length ? json(row,14) : null;
           if (resource?.type===2) {
@@ -343,14 +346,16 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
             }
           } else if (page && source.sourceType===2000) {
             const ref=json(row,26).shapeReferenceBean, {left,top,right,bottom}=json(row,7);
+            if (typeof ref?.shapeId!=='string' || !ref.shapeId || typeof ref.pageId!=='string' || !ref.pageId ||
+                ![left,top,right,bottom].every(n=>Number.isFinite(n) && Math.abs(n)<1e7) ||
+                !(left<right && top<bottom)) throw Error('跨页引用无效');
             const rect=[left,top,right,bottom].map(n=>n*scale);
-            if (!ref?.shapeId || !ref.pageId || !rect.every(Number.isFinite) || !(left<right && top<bottom)) throw Error('跨页引用无效');
             if (rect[2]<=0 || rect[3]<=0 || rect[0]>=page.size[0] || rect[1]>=page.size[1]) {
               status='omitted';
               reason='已忽略完全位于页面外的跨页引用';
             } else {
               const item={kind:'image',rect};
-              references.push({item,ref,pageNumber});
+              reference={item,ref,page};
               page.annotations.push(item);
             }
           } else if (page) {
@@ -373,21 +378,44 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
         if (reason) warnings.add(reason);
         const emitted=page?.annotations.slice(start)??[];
         for(const item of emitted) Object.assign(item,{sourceId:source.sourceId,sourceType:source.sourceType,sourceGroup:source.sourceGroup});
-        sourceObjects.push({...source,kind,status,reason,outputs:emitted.length});
+        const trace={...source,kind,status,reason,outputs:emitted.length};
+        sourceObjects.push(trace);
+        if (reference) references.push({...reference,trace});
       }
     }
   }
-  // A clipped image may refer forward to the following page. Keep its original drawing order.
-  for (const {item,ref,pageNumber} of references) {
-    const image=pages.get(ref.pageId)?.annotations.find(a=>a.sourceId===ref.shapeId && a.kind==='image' && a.sourceType!==2000);
-    if (!image?.bytes) throw objectFailure(pageNumber,'StarNote 跨页引用','未找到对应图片');
-    item.bytes=image.bytes;
+  // Resolve forward references without moving their placeholders in the drawing order.
+  const failedReferences=new Set();
+  for (const {item,ref,page,trace} of references) {
+    if (!referenceTargets.has(ref.pageId)) {
+      const images=new Map();
+      for (const image of pages.get(ref.pageId)?.annotations??[]) {
+        if (image.kind==='image' && image.bytes && image.sourceType!==2000) {
+          images.set(image.sourceId,images.has(image.sourceId)?null:image);
+        }
+      }
+      referenceTargets.set(ref.pageId,images);
+    }
+    const image=referenceTargets.get(ref.pageId).get(ref.shapeId);
+    if (image) {
+      item.bytes=image.bytes;
+      continue;
+    }
+    const reason=image===null?'跨页引用对应多张图片':'跨页引用未找到对应图片';
+    if (!collectObjectFailures) {
+      const failure=objectFailure(trace.page,'StarNote 对象 '+trace.sourceType,reason);
+      failure.objectIssue.sourceObjectId=trace.sourceId;
+      throw failure;
+    }
+    Object.assign(trace,{status:'failed',reason,outputs:0});
+    warnings.add(reason);
+    failedReferences.add(item);
   }
   for(const page of pages.values()) {
     const backs=new Map(page.annotations.filter(a=>a.sourceGroup && a.sourceType===298997141).map(a=>[a.sourceGroup,a]));
     const moved=new Set();
     page.annotations=page.annotations.flatMap(item=>{
-      if(moved.has(item)) return [];
+      if(moved.has(item) || failedReferences.has(item)) return [];
       const back=backs.get(item.sourceGroup);
       if(item===back) backs.delete(item.sourceGroup);
       if(item.sourceType!==16 || !back) return [item];
