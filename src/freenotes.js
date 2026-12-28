@@ -1090,7 +1090,34 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   return model;
 }
 
-export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=false} = {}) {
+function writeRecordings(model,enabled,include,warnings) {
+  const rows=[], recordingEncoding=[];
+  const pages=new Set(model.pageOrder);
+  for(const [index,audio] of (model.recordings??[]).entries()) {
+    const {recordedAt,duration,bytes,page}=audio;
+    const trace={object:index+1,page:page??null,sourceObjectId:audio.sourceId??null,status:'omitted',targetFile:null};
+    recordingEncoding.push(trace);
+    if(!enabled) trace.reason='未启用录音迁移';
+    else if(page!=null && !pages.has(page)) trace.reason='录音关联页不在导出范围内';
+    else if(!bytes?.length || !/[.]m4a$/i.test(audio.name)) trace.reason='录音缺失或非 M4A';
+    else if(!Number.isFinite(duration) || duration<=0 || !(recordedAt>0 && recordedAt<=8.64e15)) trace.reason='录音时长或创建时间无效';
+    else {
+      const id=uuid(),targetFile=id+'.m4a';
+      const timestamp=join([f(1,Math.floor(recordedAt/1000)),f(2,Math.floor((recordedAt%1000)*1e6))]);
+      // Native Records/record.dat stores a creation timestamp and a timed segment.
+      rows.push(f(1,join([f(1,id),f(2,audio.title||'录音 '+(index+1)),f(3,timestamp),
+        f(4,join([f(1,timestamp),real(2,duration)])),f(6,0),f(7,'m4a')])));
+      include('Records/'+targetFile,bytes);
+      Object.assign(trace,{status:'exported',targetFile,durationSeconds:duration,timingPreserved:false,
+        pageAssociationPreserved:page==null?null:false});
+    }
+  }
+  include('Records/record.dat',join(rows));
+  if(rows.length) warnings.push(rows.length+' 段录音写入自由笔记，未迁移页面关联、笔迹同步和转写，客户端播放待验证');
+  return {nativeRecordings:rows.length,...(recordingEncoding.length?{recordingEncoding}:{})};
+}
+
+export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=false,includeRecordings=false} = {}) {
   // Use native template pages for the known legacy grid, with an independent
   // vector paper asset. Keep the PDF-backed route for general input documents.
   const firstPage = model.pages[0];
@@ -1386,7 +1413,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     imageState.push(f(1,join([f(1,digest),f(2,asset.extension),...asset.links])));
   }
   include('AssetState/imageObjectState.dat',join(imageState));
-  for (const name of ['Records/record.dat','WebVideos/webVideo.dat','AssetState/imageState.dat','AssetState/assetState.dat','Objects/Images/','Images/','FNPages/','FNPagesObject/']) include(name,empty);
+  const audio=writeRecordings(model,includeRecordings,include,warnings);
+  for (const name of ['WebVideos/webVideo.dat','AssetState/imageState.dat','AssetState/assetState.dat','Objects/Images/','Images/','FNPages/','FNPagesObject/']) include(name,empty);
   if (calibratedMarginStrokes) warnings.push(calibratedMarginStrokes + ' 条笔迹按自由笔记的显示效果调整了笔宽，极细线可能偏粗');
   if(nativeTapes) warnings.push('自由笔记原生胶带沿用原色，显示为自由笔记的默认斜纹');
   if (adjustedStrokes) warnings.push(adjustedStrokes + ' 个笔迹对象按自由笔记 4.1 的显示效果校准了笔宽');
@@ -1396,5 +1424,5 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (splitStrokes) warnings.push(splitStrokes + ' 条虚线或点线已拆成笔迹段');
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
-  return {bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
+  return {...audio,bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
 }

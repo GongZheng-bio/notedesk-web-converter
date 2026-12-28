@@ -58,6 +58,8 @@ const counts = new Map(Object.entries({
   '条页面跳转链接未随笔记导出':'page navigation links omitted',
   '个笔迹对象存在笔刷映射差异，详见报告':'strokes have brush mapping differences. See the report.',
   '段录音未随笔记导出':'recordings omitted', '页未提取对象，保留原页':'pages kept as backgrounds',
+  '个笔迹对象的线宽被调整，调整前后宽度见报告':'strokes have adjusted widths. Before and after values are in the report.',
+  '个笔迹对象使用渲染补偿线宽，详见报告':'strokes have renderer-compensated widths. See the report.',
   '个图片资源缺失':'missing images', '条遮字胶带转为普通笔迹，无法点击揭开':'tapes converted to static strokes',
   '条自由笔记胶带无法点击揭开，未提供印花的胶带按纯色显示':'static tapes (solid color if no pattern provided)',
   '条笔迹按自由笔记的显示效果调整了笔宽，极细线可能偏粗':'stroke widths calibrated for FreeNotes. Very fine lines may appear thicker.',
@@ -95,6 +97,8 @@ function detail(value) {
   if (backgroundReferences) return 'Readback found valid PDF background references on ' + backgroundReferences[1] + ' pages.';
   const comparison = value.match(/^与源笔迹逐点对照 ([0-9]+) 条、([0-9]+) 个采样点，最大坐标偏差 ([<0-9.]+) pt，最大线宽差 ([<0-9.]+) pt（含线宽补偿）$/);
   if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum width difference ' + comparison[4] + ' pt, including width adjustments.';
+  const minimum = value.match(/^(\d+) 个笔迹对象的 (\d+) 个极细采样点由 ([\d.]+) pt 调至 ([\d.]+) pt，详见报告$/);
+  if (minimum) return minimum[2] + ' very fine sample points across ' + minimum[1] + ' strokes changed from ' + minimum[3] + ' pt to ' + minimum[4] + ' pt.';
   const uncompared = value.match(/^([0-9]+) 条已回读的笔迹未逐点对照$/);
   if (uncompared) return uncompared[1] + ' matched stroke records were left out of the point-by-point comparison.';
   const appearance = value.match(/^第 (\d+(?:、\d+)*) 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹$/);

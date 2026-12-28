@@ -1,5 +1,8 @@
 export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', freenotes: '自由笔记', marginpkg: 'MarginNote（实验）', hinote:'华为笔记（实验）', starnote:'StarNote（实验）'};
 export const inputFormats = formats;
+export const supportsNoteAudio = (kind,target='note') => target==='note'
+  ? ['freenotes','hinote','starnote'].includes(kind)
+  : target==='freenotes' && ['note','hinote','starnote'].includes(kind);
 export const preferredTarget = {hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes', marginpkg:'goodnotes',starnote:'goodnotes'};
 export function defaultTarget(kind, selectedTarget) {
   if (!kind) return '';

@@ -690,8 +690,12 @@ test('Notability to FreeNotes reports the display floor for wholly thin standard
   assert.equal(output.report.widthChanges[0].rendererCompensation,false);
   assert.equal(output.report.minimumWidthStrokeObjects,1);
   assert.equal(output.report.rendererCompensatedStrokeObjects,0);
-  assert.match(output.note,/1 个笔迹对象有点被调至最小线宽/);
+  assert.match(output.note,/1 个笔迹对象的 3 个极细采样点由 0\.400 pt 调至 2\.100 pt，详见报告/);
   assert.doesNotMatch(output.note,/线宽渲染补偿/);
+  const {english}=await import('../src/language.js');
+  assert.match(english(output.pages+' 页 · '+output.note),/3 very fine sample points across 1 strokes changed from 0\.400 pt to 2\.100 pt/);
+  assert.doesNotMatch(english(output.pages+' 页 · '+output.note),/renderer-compensated widths/);
+  assert.doesNotMatch(output.note,/渲染补偿线宽/);
   assert.deepEqual(output.report.widthChanges[0].after.map(n=>+n.toFixed(5)),widths(thinOutput));
   assert.deepEqual(output.report.widthChanges[0].before.map(n=>+n.toFixed(5)),[.4,.5,.4]);
   assert.deepEqual(output.report.widthChanges[0].calibration,{
@@ -1428,6 +1432,60 @@ test('StarNote recordings and interactive tape can be selected independently',as
       assert.ok(Math.max(...xs)-Math.min(...xs)>5);
     }
   }
+});
+
+test('FreeNotes recording export reports page-link loss and rejects invalid audio',async()=>{
+  const sourceBytes=Uint8Array.of(0,1,2,3,4,5);
+  const recording={name:'clip.m4a',title:'Linked lecture',bytes:sourceBytes,
+    recordedAt:1700000000123,duration:8.25,page:2,sourceId:'source-audio'};
+  const model=documentModel('Recording metadata',[sheet([200,300]),sheet([200,300])]);
+  model.recordings=[recording];
+
+  const source=await exportNotability(model,{includeRecordings:true});
+  const sourceModel=await importNotability(await unzip(source.bytes),'Recording metadata');
+  assert.equal(sourceModel.recordings[0].duration,8.25);
+  assert.ok(Math.abs(sourceModel.recordings[0].recordedAt-recording.recordedAt)<1000);
+  assert.equal(sourceModel.recordings[0].title,recording.title);
+  const sourceFiles=await unzip(source.bytes);
+  const audioPath=[...sourceFiles.keys()].find(path=>path.startsWith('Recording metadata/Recordings/')&&path.endsWith('.m4a'));
+  const legacyFiles=new Map(sourceFiles);
+  legacyFiles.delete('Recording metadata/Recordings/library.plist');
+  const legacy=await importNotability(legacyFiles,'Recording metadata');
+  assert.equal(legacy.recordings.length,1);
+  assert.deepEqual(legacy.recordings[0].bytes,sourceFiles.get(audioPath));
+  assert.equal(legacy.recordings[0].duration,undefined);
+  const corruptFiles=new Map(sourceFiles);
+  corruptFiles.set('Recording metadata/Recordings/library.plist',new TextEncoder().encode('<plist><dict>unreadable'));
+  const corrupt=await importNotability(corruptFiles,'Recording metadata');
+  assert.equal(corrupt.recordings.length,1);
+  assert.deepEqual(corrupt.recordings[0].bytes,sourceFiles.get(audioPath));
+  const converted=await convert(new File([source.bytes],'Recording metadata.note'),'freenotes',{includeRecordings:true});
+  assert.equal(converted.report.recordingCounts.parsed,1);
+  assert.equal(converted.report.recordingCounts.exported,1);
+  assert.equal(converted.report.omittedRecordings,0);
+  assert.equal(converted.report.recordingEncoding[0].status,'exported');
+  assert.equal(converted.report.recordingEncoding[0].pageAssociationPreserved,null);
+  assert.equal(converted.report.recordingEncoding[0].timingPreserved,false);
+  const convertedModel=await importFreeNotes(await unzip(converted.bytes),'Recording metadata');
+  assert.equal(convertedModel.recordings.length,1);
+  assert.deepEqual(convertedModel.recordings[0].bytes,recording.bytes);
+  assert.equal(convertedModel.recordings[0].duration,recording.duration);
+  const notabilityFiles=sourceFiles;
+  const realAudio=[...notabilityFiles].find(([path])=>path.startsWith('Recording metadata/Recordings/') && path.endsWith('.m4a'))[1];
+  const audioModel=documentModel('Recording metadata',[sheet([200,300]),sheet([200,300])]);
+  audioModel.recordings=[{...recording,bytes:realAudio}];
+  const valid=await exportFreeNotes(audioModel,{includeRecordings:true});
+  const restored=await importFreeNotes(await unzip(valid.bytes),'Recording metadata');
+  assert.equal(restored.recordings.length,1);
+  assert.deepEqual(restored.recordings[0].bytes,realAudio);
+  assert.equal(valid.recordingEncoding[0].pageAssociationPreserved,false);
+  assert.equal(valid.recordingEncoding[0].timingPreserved,false);
+
+  const invalid={...model,recordings:[{...recording,duration:0}]};
+  const rejected=await exportFreeNotes(invalid,{includeRecordings:true});
+  assert.equal(rejected.nativeRecordings,0);
+  assert.equal(rejected.recordingEncoding[0].status,'omitted');
+  assert.equal(rejected.recordingEncoding[0].reason,'录音时长或创建时间无效');
 });
 
 test('Notability keeps a solid rectangular StarNote tape in the PDF by default',async()=>{

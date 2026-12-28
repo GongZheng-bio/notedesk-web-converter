@@ -257,20 +257,29 @@ test('StarNote snapped highlighter keeps flat ends and underlay without changing
 test('StarNote highlighter keeps its native type and opacity after archive readback',async()=>{
   const {stroke}=await import('../src/model.js');
   const {exportStarNote}=await import('../src/starnote-export.js');
-  const marker={...stroke([[20,30],[70,30],[100,34]],[8,12,10],'#ffff00',128/255,true),highlighter:true};
-  const model=documentModel('Highlighter readback',[sheet([200,300],null,[marker])]);
+  const marker={...stroke([[20,30],[70,30],[100,34]],[8,12,10],'#ffff00',128/255,true),
+    widthFactors:[.5,1,.75],highlighter:true};
+  const ink=stroke([[25,55],[85,60]],[2,4],'#173a82');
+  const model=documentModel('Highlighter readback',[sheet([200,300],null,[marker,ink])]);
   model.sourceFormat='starnote';
   const output=await exportStarNote(model);
-  const [restored]=(await importStarNote(await unzip(output.bytes),'Highlighter readback')).pages[0].annotations;
-  assert.equal(output.nativeStrokes,1);
+  const restored=(await importStarNote(await unzip(output.bytes),'Highlighter readback')).pages[0].annotations;
+  assert.equal(output.nativeStrokes,2);
   assert.equal(output.flattenedObjects,0);
-  assert.equal(output.objectEncoding[0].method,'native-layer');
-  assert.equal(restored.highlighter,true);
-  assert.equal(restored.blend,true);
-  assert.equal(restored.opacity,marker.opacity);
-  assert.equal(restored.points.length,marker.points.length);
+  assert.deepEqual(output.objectEncoding.map(item=>item.method),['native-layer','native-layer']);
+  assert.equal(restored.length,2);
+  assert.equal(restored[0].highlighter,true);
+  assert.equal(restored[0].blend,true);
+  assert.equal(restored[0].behindContent,undefined);
+  assert.equal(restored[0].opacity,marker.opacity);
+  assert.ok(Math.abs(restored[0].width-marker.width)<0.000001);
+  assert.equal(restored[0].points.length,marker.points.length);
+  restored[0].widthFactors.forEach((factor,index)=>assert.ok(Math.abs(factor-marker.widthFactors[index])<0.00003));
+  assert.equal(restored[1].highlighter,undefined);
+  assert.equal(restored[1].blend,false);
+  assert.ok(restored[0].points[0][1]<restored[1].points[0][1]);
   for(const [index,point] of marker.points.entries()) {
-    assert.ok(Math.hypot(restored.points[index][0]-point[0],restored.points[index][1]-point[1])<0.00001);
+    assert.ok(Math.hypot(restored[0].points[index][0]-point[0],restored[0].points[index][1]-point[1])<0.00001);
   }
 });
 
@@ -475,6 +484,7 @@ test('Goodnotes → StarNote exports a distinct .note archive and reads back nat
   const {strokeComparison,...readback}=result.report.readbackVerification;
   assert.deepEqual(readback,{
     status:'passed',format:'starnote',pages:2,pageSizes:[[320,460],[460,320]],matchedStrokeRecords:1,modelObjects:1,
+    readbackObjectKinds:{stroke:1,text:0,image:0,shape:0},readbackRecordings:0,
     pdfBackgroundReferencePages:[1,2],
     pdfBackgroundMappings:[{page:1,sourcePage:1,resource:'background-1.pdf',resourcePage:1},
       {page:2,sourcePage:2,resource:'background-2.pdf',resourcePage:1}],
@@ -1350,7 +1360,10 @@ test('StarNote to Notability traces same-named recordings and explains rejected 
   const {importNotability}=await import('../src/notability.js');
   const restored=await importNotability(files,'Recording trace QA');
   assert.equal(restored.pages.length,1);
-  assert.deepEqual(restored.recordings,[{name:first.targetFile,bytes:audio},{name:second.targetFile,bytes:audio}]);
+  assert.deepEqual(restored.recordings.map(({name,bytes})=>({name,bytes})),
+    [{name:first.targetFile,bytes:audio},{name:second.targetFile,bytes:audio}]);
+  assert.equal(restored.recordings[0].title,'A & B');
+  assert.equal(restored.recordings[0].duration,4.5);
   const library=[...files].find(([path])=>path.endsWith('/Recordings/library.plist'))[1];
   const xml=new TextDecoder().decode(library);
   assert.equal((xml.match(/<key>duration<\/key>\s*<real>4\.5<\/real>/g)??[]).length,2);

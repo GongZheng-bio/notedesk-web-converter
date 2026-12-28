@@ -491,8 +491,49 @@ export async function importNotability(files, name) {
   if (!pdfLayout && !grid && !oldGrid && (value(session.paperLineStyle) || paperModel.documentPaperAttributes)) {
     model.warnings.push('尚未识别此纸张样式，线格可能缺失');
   }
-  model.recordings = [...files].filter(([path]) => path.startsWith(root+'Recordings/') &&
-    /[.](m4a|wav|caf|mp3|aac)$/i.test(path)).map(([path,bytes]) => ({name:path.split('/').at(-1),bytes}));
+  const audioFiles=new Map([...files].filter(([path])=>path.startsWith(root+'Recordings/') &&
+    /[.](m4a|wav|caf|mp3|aac)$/i.test(path)));
+  const recordings=new Map();
+  const library=files.get(root+'Recordings/library.plist');
+  if(library) {
+    const xml=new TextDecoder().decode(library);
+    const entity=value=>value.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);/gi,(match,key)=>{
+      if(key[0]!=='#') return ({amp:'&',lt:'<',gt:'>',quot:'"',apos:"'"})[key.toLowerCase()];
+      const code=Number(key.slice(1).replace(/^x/i,'0x'));
+      return code<=0x10ffff?String.fromCodePoint(code):'�';
+    });
+    const marker=xml.match(/<key>recordings<\/key>\s*<dict>/i);
+    let block='';
+    if(marker) {
+      const start=marker.index+marker[0].length;
+      let depth=1,end=-1;
+      for(const tag of xml.slice(start).matchAll(/<\/?dict\b[^>]*>/gi)) {
+        depth+=tag[0].startsWith('</')?-1:1;
+        if(depth===0) {end=start+tag.index;break;}
+      }
+      if(end>=start) block=xml.slice(start,end);
+    }
+    for(const entry of block.split(/<key>\d+<\/key>\s*<dict>/i).slice(1)) {
+      const fields=new Map();
+      const tags=[...entry.matchAll(/<key>([^<]+)<\/key>\s*<(string|real|integer|date|data|true|false|dict|array)>/gi)];
+      for(const field of tags) {
+        const type=field[2].toLowerCase();
+        if(!['string','real','integer','date'].includes(type)) continue;
+        const start=field.index+field[0].length;
+        const end=entry.indexOf('</'+type+'>',start);
+        if(end>=0) fields.set(entity(field[1]),{type,value:entity(entry.slice(start,end).trim())});
+      }
+      const path=fields.get('filepath')?.value;
+      const bytes=audioFiles.get(root+'Recordings/'+path);
+      if(!bytes) continue;
+      const date=Date.parse(fields.get('createddate')?.value??'');
+      const duration=Number(fields.get('duration')?.value);
+      recordings.set(path,{name:path,title:fields.get('name')?.value,bytes,
+        ...(Number.isFinite(date)?{recordedAt:date}:{}),...(Number.isFinite(duration)?{duration}:{})});
+      audioFiles.delete(root+'Recordings/'+path);
+    }
+  }
+  model.recordings=[...recordings.values(),...[...audioFiles].map(([path,bytes])=>({name:path.split('/').at(-1),bytes}))];
   if (tapeCount) model.warnings.push(tapeCount+' 条遮字胶带按笔迹或形状读取，跨格式转换后可能无法点击揭开');
   if (pages.some(page => page.bookmarked)) model.warnings.push('页面书签未随笔记导出');
   return model;

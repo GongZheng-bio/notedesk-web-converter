@@ -12,7 +12,7 @@ import {importMarginNote, exportMarginNote} from './marginnote.js';
 import {importStarNote} from './starnote.js';
 import {exportStarNote} from './starnote-export.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
-import {sourceKind, targets} from './formats.js';
+import {sourceKind, targets, supportsNoteAudio} from './formats.js';
 
 const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote], starnote: [importStarNote, exportStarNote]};
 export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName} from './formats.js';
@@ -160,12 +160,18 @@ async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBa
     }
   }
   if (objectIssues.length) throw Object.assign(Error('导出回读缺少 '+objectIssues.length+' 条笔迹记录'),{objectIssues});
+  const readbackObjectKinds={stroke:0,text:0,image:0,shape:0};
+  for (const page of restored.pages) for (const item of page.annotations) {
+    if (Object.hasOwn(readbackObjectKinds,item.kind)) readbackObjectKinds[item.kind]++;
+  }
   return {status:'passed',format:target,pages:pages.length,pageSizes:pages,matchedStrokeRecords:trackedStrokes.length,
     ...(backgroundPages.length ? {pdfBackgroundReferencePages:backgroundPages} : {}),
     ...(verifiedPdfBackgroundPages.length ? {pdfBackgroundMappings:verifiedPdfBackgroundPages} : {}),
     ...(originalPdfVerifiedPages.length ? {originalPdfVerifiedPages} : {}),
     ...(trackedStrokes.length ? {strokeComparison} : {}),
-    modelObjects:restored.pages.reduce((count,page)=>count+page.annotations.length,0)};
+    modelObjects:restored.pages.reduce((count,page)=>count+page.annotations.length,0),
+    readbackObjectKinds,
+    readbackRecordings:restored.recordings?.length??0};
 }
 
 export async function convert(file, target, options) {
@@ -230,7 +236,20 @@ async function runConversion(file,target,options,state) {
       throw error;
     }
   }
-  const output = target === 'pdf' ? await makePdfWithLinkReport(model) : await adapters[target][1](model, target === 'marginpkg' ? {title:name} : target === 'hinote' || target === 'starnote' ? options : target === 'goodnotes' || (target === 'freenotes' && ['goodnotes','starnote'].includes(source)) ? options : target==='note' ? {editablePdf:source==='pdf'&&!!options?.editablePdf,editableText:source==='pdf'?!!options?.editablePdf:(source==='marginpkg'||(source==='starnote'?options?.editableText!==false:options?.editableText===true)),nativeTape:source==='starnote' && options?.nativeTape===true,includeRecordings:['freenotes','hinote','starnote'].includes(source) && options?.includeRecordings===true} : undefined);
+  let exportOptions;
+  if(target==='note') {
+    const editablePdf=source==='pdf' && !!options?.editablePdf;
+    exportOptions={editablePdf,
+      editableText:source==='pdf' ? editablePdf : source==='marginpkg' ||
+        (source==='starnote' ? options?.editableText!==false : options?.editableText===true),
+      nativeTape:source==='starnote' && options?.nativeTape===true,
+      includeRecordings:supportsNoteAudio(source) && options?.includeRecordings===true};
+  } else if(target==='freenotes' && supportsNoteAudio(source,target)) {
+    exportOptions={...(source==='starnote' ? options : {}),includeRecordings:options?.includeRecordings===true};
+  } else if(target==='marginpkg') exportOptions={title:name};
+  else if(['hinote','starnote','goodnotes'].includes(target) ||
+    (target==='freenotes' && ['goodnotes','starnote'].includes(source))) exportOptions=options;
+  const output=target==='pdf' ? await makePdfWithLinkReport(model) : await adapters[target][1](model,exportOptions);
   const modelObjects={stroke:0,text:0,image:0,shape:0};
   let total=0;
   for (const page of model.pages) for (const item of page.annotations) {
@@ -321,6 +340,8 @@ async function runConversion(file,target,options,state) {
     (state.unidentifiedObjects===undefined?'未识别对象未全面统计':'未识别对象 '+state.unidentifiedObjects+' 个')+'。视觉效果及选择、擦除和编辑能力未完成实际软件验证',
     '输出已重新解析并核对 '+readback.pages+' 页的页面尺寸，回读模型对象 '+readback.modelObjects+' 个',
   ];
+  if (readback.readbackObjectKinds) details.push('回读对象分类：笔迹 '+readback.readbackObjectKinds.stroke+'、文本 '+readback.readbackObjectKinds.text+'、图片 '+readback.readbackObjectKinds.image+'、图形 '+readback.readbackObjectKinds.shape);
+  if (readback.readbackRecordings) details.push('回读录音 '+readback.readbackRecordings+' 段');
   if (readback.matchedStrokeRecords) details.push('按页核对 '+readback.matchedStrokeRecords+' 条笔迹记录');
   if (readback.pdfBackgroundReferencePages) details.push('回读确认 '+readback.pdfBackgroundReferencePages.length+' 页有有效的 PDF 底图引用');
   const comparison=readback.strokeComparison;
@@ -342,9 +363,19 @@ async function runConversion(file,target,options,state) {
   if (report.approximateObjects) details.push(report.approximateObjects+' 个对象采用近似转换');
   if (report.brushMappingObjects) details.push(report.brushMappingObjects+' 个对象的笔刷发生映射，详见报告');
   if (report.fontSubstitutions) details.push(report.fontSubstitutions+' 个对象的字体发生替换，详见报告');
-  if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的编码线宽有变化，详见报告');
-  if (report.minimumWidthStrokeObjects) details.push(report.minimumWidthStrokeObjects+' 个笔迹对象有点被调至最小线宽');
-  if (report.rendererCompensatedStrokeObjects) details.push(report.rendererCompensatedStrokeObjects+' 个笔迹对象使用了线宽渲染补偿');
+  if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的线宽被调整，调整前后宽度见报告');
+  if (report.minimumWidthStrokeObjects) {
+    const samples=widthChanges.filter(change=>change.minimumAppliedPoints>0)
+      .flatMap(change=>change.before.flatMap((before,index)=>before<change.minimum-1e-8 &&
+        Math.abs(change.after[index]-change.minimum)<1e-8 ? [{before,after:change.after[index]}] : []));
+    if(samples.length) {
+      const before=Math.min(...samples.map(sample=>sample.before));
+      const after=Math.min(...samples.map(sample=>sample.after));
+      details.push(report.minimumWidthStrokeObjects+' 个笔迹对象的 '+samples.length+
+        ' 个极细采样点由 '+before.toFixed(3)+' pt 调至 '+after.toFixed(3)+' pt，详见报告');
+    }
+  }
+  if (report.rendererCompensatedStrokeObjects) details.push(report.rendererCompensatedStrokeObjects+' 个笔迹对象使用渲染补偿线宽，详见报告');
   if (report.quantizedStrokeObjects) details.push(report.quantizedStrokeObjects+' 个笔迹对象有编码精度差异，详见报告');
   return {bytes:output.bytes??output,pages:state.pages,note:[...details,...warnings].join(' · '),report};
 }

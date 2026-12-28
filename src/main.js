@@ -1,7 +1,7 @@
 import {wellnoteStatus} from './wellnote.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {english} from './language.js';
-import {inputFormats as formats, defaultTarget, sourceKind, targets, outputName} from './formats.js';
+import {inputFormats as formats, supportsNoteAudio, defaultTarget, sourceKind, targets, outputName} from './formats.js';
 
 const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
@@ -115,7 +115,7 @@ function updateActions() {
   $('download-all').disabled = batchBusy;
   input.disabled = batchBusy;
   $('tape-option').hidden=!queue.some(row=>['goodnotes','note','freenotes'].includes(row.target) && row.kind==='starnote');
-  $('audio-option').hidden=!queue.some(row=>row.target==='note' && ['freenotes','hinote','starnote'].includes(row.kind));
+  $('audio-option').hidden=!queue.some(row=>supportsNoteAudio(row.kind,row.target));
   $('pdf-option').hidden=!queue.some(row=>row.kind==='pdf' && row.target && row.target!=='starnote');
   $('pdf-layout-option').hidden=$('pdf-option').hidden || !editablePdf.checked;
   $('hinote-option').hidden=!queue.some(row=>row.target==='hinote');
@@ -247,7 +247,7 @@ input.addEventListener('change', () => { append(input.files); input.value = ''; 
 $('clear-appearance').addEventListener('click', () => { appearanceFiles.value=''; appearanceFiles.dispatchEvent(new Event('change')); });
 for (const option of [editableHiNote,editablePdf,preservePdfText,compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio,nativeTape]) option.addEventListener('change', () => {
   for (const row of completed()) {
-    if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf || option===preservePdfText ? (row.kind!=='pdf' || row.target==='starnote') : option===nativeTape ? row.kind!=='starnote' || !['note','goodnotes','freenotes'].includes(row.target) : option===noteAudio ? !['freenotes','hinote','starnote'].includes(row.kind) || row.target!=='note' : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
+    if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf || option===preservePdfText ? (row.kind!=='pdf' || row.target==='starnote') : option===nativeTape ? row.kind!=='starnote' || !['note','goodnotes','freenotes'].includes(row.target) : option===noteAudio ? !supportsNoteAudio(row.kind,row.target) : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
     release(row);
     updateRow(row, formats[row.kind] + ' · 待转换');
   }
