@@ -56,6 +56,19 @@ export function partitionNative(pages, canLift = ink => ink.kind === 'stroke' &&
   return {native, background, nativeStrokes:native.reduce((total, page) => total + page.length, 0)};
 }
 
+// Runs use Unicode character offsets, including unstyled gaps between runs.
+export function* styledSpans(item) {
+  const chars=[...item.text];
+  let at=0;
+  for(const run of item.runs??[]) {
+    if(!Number.isInteger(run.start) || !Number.isInteger(run.end) || run.start<at || run.end<=run.start || run.end>chars.length) throw Error('文字样式范围无效');
+    if(run.start>at) yield [chars.slice(at,run.start).join(''),item];
+    yield [chars.slice(run.start,run.end).join(''),{...item,...run}];
+    at=run.end;
+  }
+  if(at<chars.length) yield [chars.slice(at).join(''),item];
+}
+
 export function displayPaths(ink) {
   if (ink.kind!=='stroke') return [ink];
   if (ink.parallelSpacing && ink.points.length === 2) {

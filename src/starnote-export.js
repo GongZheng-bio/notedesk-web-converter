@@ -1,6 +1,6 @@
 import {concat,jsonBytes,zipCompact,zipStore} from './archive.js';
 import {field,uuid} from './wire.js';
-import {dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sheet} from './model.js';
+import {styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sheet} from './model.js';
 import {hasCompletePictureData,imageSize} from './image-size.js';
 import {foldPdfAnnotationAppearances,isBlankPdfContent,makePdf,pageSize,pdfLinkTargetPages,readPdf,samePdfPage} from './pdf.js';
 import {PDFName} from './vendor/pdf-lib.mjs';
@@ -52,7 +52,8 @@ function canEncodeText(item) {
     rect[0]<rect[2] && rect[1]<rect[3] && Number.isFinite(fontSize) && fontSize>0 &&
     fontKey && /^[\p{L}\p{N} _.-]+$/u.test(fontKey) &&
     /^#[0-9a-f]{6}$/i.test(inkColor) && opacity>0 && opacity<=1 &&
-    (!item.align || item.align==='left') && !item.rotation && !item.strikethrough && !item.runs?.length &&
+    (!item.align || item.align==='left') && !item.rotation && (!item.runs?.length || item.runs.every(run=>
+      canEncodeText({...item,...run,runs:null}))) &&
     !item.backgroundColor && !item.glyphBounds && !item.lineHeight && !item.letterSpacing);
 }
 
@@ -66,13 +67,19 @@ function textRecord(item,id,page,key,time) {
     alignType:0,paddingEnd:0,paddingStart:0,fontFace:fontKey,orientation:0,vertical:false,
     textLayoutMode:'UNDEFINED',textConvertType:'NONE',textSize,
     textBold:!!item.bold,textItalic:!!item.italic,textUnderline:!!item.underline};
-  const css=['font-size:'+textSize+'px','font-family:'+fontKey,'color:#'+color.toString(16).padStart(8,'0').toUpperCase()];
-  if (item.bold) css.push('font-weight:bold');
-  if (item.italic) css.push('font-style:italic');
-  if (item.underline) css.push('text-decoration:underline');
-  const html='<version data-client="iOS" data-version="3"></version><div align="left">'+
-    '<font face="'+escapeText(fontKey)+'" data-size="'+textSize+'px" style="'+escapeText(css.join(';'))+';">'+
-    escapeText(text).replaceAll('\n','<br>')+'</font></div>';
+  const spans=[];
+  for(const [value,part] of styledSpans(item)) {
+    const size=part.fontSize*units, face=part.fontKey;
+    const tint=argb(part.color??inkColor,part.opacity??opacity);
+    const css=['font-size:'+size+'px','font-family:'+face,'color:#'+tint.toString(16).padStart(8,'0').toUpperCase()];
+    if(part.bold) css.push('font-weight:bold');
+    if(part.italic) css.push('font-style:italic');
+    const decoration=[part.underline&&'underline',part.strikethrough&&'line-through'].filter(Boolean);
+    if(decoration.length) css.push('text-decoration:'+decoration.join(' '));
+    spans.push('<font face="'+escapeText(face)+'" data-size="'+size+'px" style="'+escapeText(css.join(';'))+';">'+
+      escapeText(value).replaceAll('\n','<br>')+'</font>');
+  }
+  const html='<version data-client="iOS" data-version="3"></version><div align="left">'+spans.join('')+'</div>';
   return message(1,field(1,id),field(2,time),field(3,time),field(4,color),json(7,{left,top,right,bottom}),
     json(8,{values:identity}),json(9,style),field(10,text+'\n'),field(12,16),field(16,key),json(17,solidLine),
     field(18,page),json(19,[]),json(20,{audioMarkList:[],textSize:0,audioDataSetList:[],textContent:'',audioInfoList:[]}),
@@ -312,7 +319,7 @@ function canDrawOnPdf(item) {
 }
 
 function canEncodeInk(item) {
-  return item.kind==='stroke' && !item.blend && !item.tapePattern && !item.behindContent &&
+  return item.kind==='stroke' && (!item.blend || item.highlighter===true) && !item.tapePattern && !item.behindContent &&
     !item.texture && !item.closed && !item.shadow && !item.airbrush &&
     (!item.line || ['solid','dashed','dotted'].includes(item.line)) &&
     penTypes.has(item.brush??'standard-ink') && !item.widthFactors?.some(f=>f<.1 || f>1);
@@ -671,7 +678,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
         }
       }
       const sourceBrush=ink.brush??'standard-ink';
-      const penType=penTypes.get(sourceBrush);
+      const penType=ink.highlighter ? 15 : penTypes.get(sourceBrush);
       const segmented=ink.line==='dashed' || ink.line==='dotted';
       if (!canEncodeInk(ink)) {
         throw exportObjectFailure(pageNumber,ink,i,'StarNote 实验导出暂无法保留此对象的外观');

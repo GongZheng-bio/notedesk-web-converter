@@ -254,6 +254,26 @@ test('StarNote snapped highlighter keeps flat ends and underlay without changing
   }
 });
 
+test('StarNote highlighter keeps its native type and opacity after archive readback',async()=>{
+  const {stroke}=await import('../src/model.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const marker={...stroke([[20,30],[70,30],[100,34]],[8,12,10],'#ffff00',128/255,true),highlighter:true};
+  const model=documentModel('Highlighter readback',[sheet([200,300],null,[marker])]);
+  model.sourceFormat='starnote';
+  const output=await exportStarNote(model);
+  const [restored]=(await importStarNote(await unzip(output.bytes),'Highlighter readback')).pages[0].annotations;
+  assert.equal(output.nativeStrokes,1);
+  assert.equal(output.flattenedObjects,0);
+  assert.equal(output.objectEncoding[0].method,'native-layer');
+  assert.equal(restored.highlighter,true);
+  assert.equal(restored.blend,true);
+  assert.equal(restored.opacity,marker.opacity);
+  assert.equal(restored.points.length,marker.points.length);
+  for(const [index,point] of marker.points.entries()) {
+    assert.ok(Math.hypot(restored.points[index][0]-point[0],restored.points[index][1]-point[1])<0.00001);
+  }
+});
+
 test('seal cover keeps paths, opacity and band shadow without a raster canvas',async()=>{
   const {sealCover}=await import('../src/starnote-art.js');
   const boxes=[],paths=[];

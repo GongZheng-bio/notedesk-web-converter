@@ -220,6 +220,7 @@ async function addObject(row,page,files,root,points,warnings) {
       const marker=flatMarker(line,row.num(5,1)*zoom);
       emit(marker?.path??line,{},marker?.factors??pressure);
     } else emit(line,{},type===47?nibFactors(line,pressure):pressure);
+    if(type===15) Object.assign(target.at(-1),{blend:true,highlighter:true});
     if(type===15 && options.KEY_UNDER_CONTENT) target.at(-1).behindContent=true;
     if(type===46) target.at(-1).brush='pencil';
   } else if (info?.style===3 && info.type===1 && info.rectList?.length) {
