@@ -31,12 +31,13 @@ export async function samePdfPage(left, right, rightIndex) {
     const [page] = await pdf.copyPages(source, [index]);
     pdf.addPage(page);
     // Compare page commands independently of how a PDF editor compressed them.
-    // Keep the copied resources and annotations in the comparison.
+    // Form XObjects can hold the page's drawing commands too. Keep their
+    // dictionaries, including appearance and resource metadata, in the comparison.
     const content = page.node.Contents();
-    const streams = content instanceof PDFArray ? content.asArray() : content ? [page.node.get(PDFName.of('Contents'))] : [];
-    for (const ref of streams) {
-      const stream = pdf.context.lookup(ref);
-      if (!(ref instanceof PDFRef) || !(stream instanceof PDFRawStream)) continue;
+    const streams = new Set(content instanceof PDFArray ? content.asArray() : content ? [page.node.get(PDFName.of('Contents'))] : []);
+    for (const [ref, stream] of pdf.context.enumerateIndirectObjects()) {
+      if (!(stream instanceof PDFRawStream)) continue;
+      if (!streams.has(ref) && stream.dict.get(PDFName.of('Subtype')) !== PDFName.of('Form')) continue;
       try {
         const bytes = decodePDFRawStream(stream).decode();
         const dict = stream.dict.clone();
@@ -56,16 +57,52 @@ const nonPaintingOperators = new Set(['q','Q','cm','w','J','j','M','m','l','c','
 
 // Only report blank when all streams can be decoded and contain no paint operators.
 export function isBlankPdfContent(page) {
-  const content=page.node.Contents();
-  const streams=content instanceof PDFArray ? content.asArray() : content ? [content] : [];
-  return streams.every(ref=>{
-    const stream=page.doc.context.lookup(ref);
+  const {context}=page.doc;
+  const name=PDFName.of;
+  const decoder=new TextDecoder('latin1',{ignoreBOM:true});
+  const active=new Set();
+  let remainingBytes=1024*1024;
+  let remainingStreams=512;
+  function isBlankStream(stream,resources) {
     if (!(stream instanceof PDFRawStream)) return false;
+    if (active.has(stream) || active.size>=32 || --remainingStreams<0) return false;
+    if (stream.getContentsSize()>remainingBytes) return false;
+    active.add(stream);
     try {
-      const tokens=new TextDecoder().decode(decodePDFRawStream(stream).decode()).trim().split(/\s+/);
-      return tokens.every(token=>token==='' || nonPaintingOperators.has(token) || /^[-+]?\d*\.?\d+$/.test(token));
-    } catch { return false; }
-  });
+      const bytes=decodePDFRawStream(stream).getBytes(remainingBytes+1);
+      remainingBytes-=bytes.length;
+      if (remainingBytes<0) return false;
+      // PDF names and comments may abut operators without whitespace. Stop
+      // on any unrecognized syntax, including strings and inline images.
+      const tokens=/[\x00\t\n\f\r ]+|%[^\r\n]*|\/?[^\x00\t\n\f\r ()<>\[\]{}\/%]+|./gs;
+      const data=decoder.decode(bytes);
+      let objectName;
+      for (const [token] of data.matchAll(tokens)) {
+        if (/^[\x00\t\n\f\r %]/.test(token)) continue;
+        if (objectName) {
+          if (token!=='Do') return false;
+          const xObjects=resources?.lookupMaybe(name('XObject'),PDFDict);
+          const form=xObjects?.lookupMaybe(name(objectName),PDFRawStream);
+          if (!form || form.dict.lookupMaybe(name('Subtype'),PDFName)!==name('Form') ||
+              !isBlankStream(form,form.dict.lookupMaybe(name('Resources'),PDFDict))) return false;
+          objectName=undefined;
+        } else if (/^\/(?:#[\da-fA-F]{2}|[^#\s()<>\[\]{}\/%])+$/u.test(token)) {
+          objectName=token.slice(1);
+        } else if (!nonPaintingOperators.has(token) && !/^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(token)) {
+          return false;
+        }
+      }
+      return !objectName;
+    } finally {
+      active.delete(stream);
+    }
+  }
+  try {
+    const content=page.node.Contents();
+    const streams=content instanceof PDFArray ? content.asArray() : content ? [content] : [];
+    const resources=page.node.Resources();
+    return streams.every(ref=>isBlankStream(context.lookup(ref),resources));
+  } catch { return false; }
 }
 
 export function foldPdfAnnotationAppearances(page, message='PDF 包含无法合入页面的独立批注外观', {preserveLinks=false}={}) {
@@ -388,6 +425,14 @@ function relinkCopiedPages(copiesByDocument, linkTargetsByDocument, outputContex
       }
     }
   }
+}
+
+// Keep the full PDF only when the note references its entire page sequence.
+export function originalPdfForPages(pages) {
+  const first=pages[0]?.paper;
+  if (!first?.originalBytes || first.pdf.getPageCount()!==pages.length) return null;
+  return pages.every(({paper},index)=>paper?.pdf===first.pdf && paper.index===index)
+    ? first.originalBytes : null;
 }
 
 export async function makePdfWithLinkReport(model, pages = model.pageOrder) {

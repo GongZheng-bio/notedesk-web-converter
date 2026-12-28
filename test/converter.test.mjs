@@ -926,6 +926,17 @@ test('FreeNotes reports unreadable ink and can retain its page from a companion 
     assert.match(error.report.error,/没有绘制内容/);
     return true;
   });
+  const emptyForm=pdf.context.register(pdf.context.flateStream('q Q',{
+    Type:'XObject',Subtype:'Form',BBox:[0,0,321,456],Resources:{},
+  }));
+  page.node.setXObject(PDFName.of('Empty'),emptyForm);
+  page.node.addContentStream(pdf.context.register(pdf.context.flateStream('/Empty Do')));
+  await assert.rejects(convert(file,'goodnotes',await appearance()),error=>{
+    assert.equal(error.report.visualPreservation,'failed');
+    assert.equal(error.report.failureObjects[0].sourceObjectId,'stroke-without-path');
+    assert.match(error.report.error,/没有绘制内容/);
+    return true;
+  });
   page.drawRectangle({x:15,y:30,width:37,height:9});
   const result=await convert(file,'goodnotes',await appearance());
   assert.equal(result.report.pdfLayerObjects,2);

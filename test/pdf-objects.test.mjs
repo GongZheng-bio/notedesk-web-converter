@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PDFDocument,PDFName,degrees,rgb,decodePDFRawStream} from '../src/vendor/pdf-lib.mjs';
 import {convert} from '../src/converter.js';
-import {makePdf,readPdf,samePdfPage} from '../src/pdf.js';
+import {isBlankPdfContent,makePdf,readPdf,samePdfPage} from '../src/pdf.js';
 import {documentModel,sheet} from '../src/model.js';
 import {liftPdfObjects} from '../src/pdf-objects.js';
 import {pageSize} from '../src/pdf.js';
@@ -26,6 +26,44 @@ test('a re-encoded background is still the same PDF page', async()=>{
 
   edited.getPage(0).drawLine({start:{x:5,y:5},end:{x:50,y:50}});
   assert.equal(await samePdfPage({pdf:original,index:0},await readPdf(await edited.save()),0),false);
+});
+
+test('a re-encoded Form background is still the same PDF page',async()=>{
+  const source=await PDFDocument.create();
+  const page=source.addPage([321,456]);
+  const ctx=source.context;
+  const commands='0.2 0.3 0.4 rg 20 40 30 70 re f';
+  const attributes={Type:'XObject',Subtype:'Form',BBox:[0,0,321,456],Resources:{}};
+  const form=ctx.register(ctx.flateStream(commands,attributes));
+  page.node.setXObject(PDFName.of('Paper'),form);
+  page.node.addContentStream(ctx.register(ctx.flateStream('/Paper Do')));
+  const original=await readPdf(await source.save());
+  ctx.assign(form,ctx.stream(commands,attributes));
+  assert.equal(await samePdfPage({pdf:original,index:0},await readPdf(await source.save()),0),true);
+  ctx.assign(form,ctx.stream(commands+' 10 15 10 10 re f',attributes));
+  assert.equal(await samePdfPage({pdf:original,index:0},await readPdf(await source.save()),0),false);
+});
+
+test('blank PDF detection follows named Form resources without treating unknown drawing as blank',async()=>{
+  const pdf=await PDFDocument.create();
+  const {context}=pdf;
+  const form=(commands,resources={})=>context.register(context.flateStream(commands,{
+    Type:'XObject',Subtype:'Form',BBox:[0,0,100,100],Resources:resources,
+  }));
+  const empty=form('% comment with f and Do\nq 1 0 0 1 0 0 cm Q');
+  const nested=form('q/Em#70ty Do Q',{XObject:{Empty:empty}});
+  const painted=form('10 10 20 20 re f');
+  const cycle=context.nextRef();
+  context.assign(cycle,context.flateStream('/Art Do',{
+    Type:'XObject',Subtype:'Form',BBox:[0,0,100,100],Resources:{XObject:{Art:cycle}},
+  }));
+  for (const [ref,commands] of [[empty,'/Art Do'],[nested,'q /Art Do Q'],[painted,'/Art Do'],[cycle,'/Art Do'],[empty,'/Missing Do'],[empty,'/Art Unknown']]) {
+    const page=pdf.addPage([100,100]);
+    page.node.setXObject(PDFName.of('Art'),ref);
+    page.node.addContentStream(context.register(context.flateStream(commands)));
+  }
+  const readback=await readPdf(await pdf.save());
+  assert.deepEqual(readback.getPages().map(isBlankPdfContent),[true,true,false,false,false,false]);
 });
 
 test('PDF-backed images fail with object location when embedding would omit pages or annotations',async()=>{
