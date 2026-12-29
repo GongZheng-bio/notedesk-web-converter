@@ -286,6 +286,15 @@ async function addObject(row,page,files,root,points,warnings) {
     if(type===15) Object.assign(target.at(-1),{blend:true,highlighter:true});
     if(type===15 && options.KEY_UNDER_CONTENT) target.at(-1).behindContent=true;
     if(type===46) target.at(-1).brush='pencil';
+    const nibMetadata=type===47 ? json(row,20) : null;
+    if(type===47 && !row.text(13) && !row.data(14).length &&
+        ['audioMarkList','audioDataSetList','audioInfoList','textContent'].every(key=>!nibMetadata?.[key]?.length)) {
+      const ink=target.at(-1);
+      ink.starBroadNib={pointBytes,diameter:row.num(5),color,
+        secondaryColor:row.num(23,color),fields:[7,8,9,11,17,20,24].flatMap(key=>
+          row.data(key).length ? [[key,row.data(key)]] : []),
+        points:ink.points.map(point=>point.slice()),width:ink.width,widthFactors:ink.widthFactors.slice()};
+    }
   } else if (info?.style===3 && info.type===1 && info.rectList?.length) {
     for(const {left:x,top:y,right:u,bottom:v} of info.rectList) {
       if(![x,y,u,v].every(q=>Number.isFinite(q)&&Math.abs(q)<1e7) || !(x<u && y<v)) throw Error('摘录范围无效');

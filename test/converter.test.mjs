@@ -116,11 +116,19 @@ test('Goodnotes unknown objects can use a companion PDF across output formats',a
   const first=pdf.addPage([200,300]);
   const affected=pdf.addPage([300,200]);
   const secondTape=pdf.addPage([220,300]);
+  const emptyAppearance=pdf.context.register(pdf.context.flateStream('q 1 0 0 rg Q',{
+    Type:'XObject',Subtype:'Form',BBox:[0,0,65,13],Resources:{},
+  }));
+  affected.node.addAnnot(pdf.context.register(pdf.context.obj({
+    Type:'Annot',Subtype:'Ink',Rect:[25,40,90,53],AP:{N:emptyAppearance},
+  })));
   await assert.rejects(convert(source,'freenotes',{appearancePdf:new Blob([await pdf.save()])}),({report})=>{
     checkIssue(report.failureObjects[0]);
+    assert.equal(report.failureObjects.at(-1).page,2);
     assert.match(report.failureObjects.at(-1).reason,/没有绘制内容/);
     return true;
   });
+  affected.node.set(PDFName.of('Annots'),pdf.context.obj([]));
   affected.drawRectangle({x:25,y:40,width:65,height:13});
   affected.node.addAnnot(pdf.context.register(pdf.context.obj({
     Type:'Annot',Subtype:'Link',Rect:[25,40,90,53],Dest:[first.ref,'Fit'],
@@ -132,6 +140,11 @@ test('Goodnotes unknown objects can use a companion PDF across output formats',a
     checkIssue(report.appearancePages[0].objects[0]);
     assert.equal(report.unidentifiedObjects,1,target);
     assert.equal(report.appearancePages[0].flattenedObjects,2,target);
+    assert.equal(report.modelObjects.total,3,target);
+    assert.equal(report.objectTraceCoverage.status,'complete',target);
+    assert.equal(report.objectTraceCoverage.tracedModelObjects,3,target);
+    assert.deepEqual(report.objectEncoding.filter(({page})=>page===2).map(({method,sourceObjectId})=>
+      [method,sourceObjectId]),[['pdf-background',tapeId]],target);
     assert.equal(report.readbackVerification.status,'passed',target);
     assert.deepEqual(report.appearancePages.map(row=>row.page),[2,3],target);
     if(target==='starnote') {
@@ -978,7 +991,7 @@ test('original PDF reuse requires every original page in its original position',
 test('PDF same-format PDF background round trip',async()=>{
   const source=await matrixPdf;
   const pdf=await readPdf(source);
-  const model=documentModel('round-trip',pdf.getPages().map((page,index)=>sheet(pageSize(page),{pdf,index})),source);
+  const model=documentModel('round-trip',pdf.getPages().map((page,index)=>sheet(pageSize(page),{pdf,index,originalBytes:source})),source);
   const result=await makePdf(model);
   await checkMatrixPaper('pdf',result);
   assert.deepEqual(result,source);
@@ -1010,6 +1023,22 @@ test('readback fails when a generated PDF object background has no resource mapp
       reason:'导出计划缺少 PDF 底图的资源和页码映射'}]);
     return true;
   });
+});
+
+test('Notability readback rejects a replaced rebuilt PDF at the same resource and page',async()=>{
+  const source=await PDFDocument.create();
+  source.addPage([200,300]).drawRectangle({x:20,y:30,width:40,height:50});
+  const model=documentModel('Rebuilt background',[sheet([200,300],{pdf:source,index:0})]);
+  const output=await exportNotability(model);
+  const verify=bytes=>verifyExportReadback(bytes,'note',model.name,model,
+    output.objectEncoding,output.pdfBackgrounds,[],[],[],output.pdfResources);
+  assert.deepEqual((await verify(output.bytes)).packagedPdfVerifiedPages,[1]);
+  const files=await unzip(output.bytes);
+  const replacement=await PDFDocument.create();
+  replacement.addPage([200,300]).drawRectangle({x:90,y:100,width:20,height:30});
+  files.set(output.pdfBackgrounds[0].resource,await replacement.save());
+  await assert.rejects(verify(zipStore([...files])),error=>
+    error.objectIssues?.[0].page===1 && /打包前生成的内容不一致/.test(error.message));
 });
 
 test('PDF → Huawei Notes embeds the original PDF bytes',async()=>{
@@ -1640,10 +1669,10 @@ test('Notability to FreeNotes reports the display floor for wholly thin standard
   assert.equal(output.report.widthChanges[0].rendererCompensation,false);
   assert.equal(output.report.minimumWidthStrokeObjects,1);
   assert.equal(output.report.rendererCompensatedStrokeObjects,0);
-  assert.match(output.note,/1 个笔迹对象的 3 个极细采样点由 0\.400 pt 调至 2\.100 pt，详见报告/);
+  assert.match(output.note,/1 个笔迹对象的 3 个极细采样点由 0\.400–0\.500 pt 调至 2\.100 pt，详见报告/);
   assert.doesNotMatch(output.note,/线宽渲染补偿/);
   const {english}=await import('../src/language.js');
-  assert.match(english(output.pages+' 页 · '+output.note),/3 very fine sample points across 1 strokes changed from 0\.400 pt to 2\.100 pt/);
+  assert.match(english(output.pages+' 页 · '+output.note),/3 very fine sample points across 1 strokes changed from 0\.400–0\.500 pt to 2\.100 pt/);
   assert.doesNotMatch(english(output.pages+' 页 · '+output.note),/renderer-compensated widths/);
   assert.doesNotMatch(output.note,/渲染补偿线宽/);
   assert.deepEqual(output.report.widthChanges[0].after.map(n=>+n.toFixed(5)),widths(thinOutput));
@@ -1652,6 +1681,27 @@ test('Notability to FreeNotes reports the display floor for wholly thin standard
     sourceFormat:'note',targetFormat:'freenotes',targetBrush:'standard-ink',
     canvasUnitsPerPoint:1,minimumCanvasWidth:2.1,evidence:'macos-freenotes-sample-visible-and-whole-stroke-erase',
   });
+});
+
+test('Notability to FreeNotes keeps the endpoints on both sides of a thin erasure gap', async () => {
+  const left=stroke([[30,80],[89.75,90]],[.2,.2],'#1647a0',1);
+  const right=stroke([[111.75,87.5],[178,80]],[.185,.14],'#1647a0',1);
+  const source=await exportNotability(documentModel('Erasure gap',[sheet([612,643],null,[left,right])]));
+  const input=new File([source.bytes],'erasure-gap.note');
+  const {bytes,report}=await convert(input,'freenotes');
+  const restored=await importFreeNotes(await unzip(bytes),'Erasure gap');
+  const [first,second]=restored.pages[0].annotations;
+  assert.equal(restored.pages[0].annotations.length,2);
+  assert.equal(first.points.length,2);
+  assert.equal(second.points.length,2);
+  assert.ok(second.points[0][0]-first.points[1][0]>21.99);
+  assert.equal(report.readbackVerification.strokeComparison.comparedPoints,4);
+  assert.ok(report.readbackVerification.strokeComparison.maxPositionDeltaPt<1e-6);
+  assert.ok(report.readbackVerification.strokeComparison.maxEncodedWidthDeltaPt<1e-6);
+  assert.deepEqual(report.widthChanges.map(change=>change.before.map(width=>+width.toFixed(3))),
+    [[.2,.2],[.185,.14]]);
+  assert.deepEqual(report.widthChanges.map(change=>change.targetObjectId),[first.targetObjectId,second.targetObjectId]);
+  assert.equal(report.appVerification,'not-tested');
 });
 
 test('FreeNotes retains both endpoints and reports the original width of a thin line shape', async () => {
@@ -1836,7 +1886,7 @@ test('Notability keeps overlapping predecessors in the PDF and independent ink e
   const under=line([10,30],[32,30],'#ff0000');
   const crossing=line([30,30],[75,30],'#0000ff');
   const cover={kind:'shape',points:[[60,20],[85,20],[85,45],[60,45]],closed:true,
-    width:1,color:'#000000',opacity:1,fill:'#ffffff',fillOpacity:1};
+    width:1,color:'#000000',opacity:1,fill:'#ffffff',fillOpacity:1,line:'dashed'};
   const above=line([64,35],[80,35],'#00aa00');
   const unrelated=line([10,80],[90,80],'#4a3480');
   const doc=documentModel('Layer order',[sheet([120,100],null,[under,crossing,cover,above,unrelated])]);
@@ -1869,7 +1919,7 @@ test('Notability keeps independent ink native on pages with many PDF objects', a
 test('Notability checks calibrated thin ink against later PDF objects before lifting it', async()=>{
   const ink=y=>stroke([[10,y],[40,y]],[0.2,0.2],'#1647a0',1);
   const cover={kind:'shape',points:[[15,30.42],[35,30.42],[35,45],[15,45]],closed:true,
-    width:0.01,color:'#000000',opacity:1,fill:'#ffffff',fillOpacity:1};
+    width:0.01,color:'#000000',opacity:1,fill:'#ffffff',fillOpacity:1,line:'dashed'};
   const model=documentModel('Thin ink near a shape',[sheet([610,900],null,[ink(30),cover,ink(80)])]);
   model.sourceFormat='goodnotes';
   const output=await exportNotability(model);
@@ -3314,6 +3364,32 @@ test('FreeNotes keeps thin StarNote ink visible and avoids unrelated tape sticke
       assert.equal(items.length,3);
       assert.ok(items.slice(1).every(i=>i.color===tape.color && !i.texture));
     }else assert.ok(items.length>3);
+  }
+});
+
+test('Notability keeps independent translucent fills editable without changing overlap order',async()=>{
+  const fill={kind:'shape',closed:true,points:[[15,20],[55,20],[55,60],[15,60],[15,20]],
+    width:0,opacity:0,color:'#102030',fill:'#123456',fillOpacity:.1};
+  const move=(points,dx)=>points.map(([x,y])=>[x+dx,y]);
+  const crossing={...fill,points:[[10,75],[50,105],[10,105],[50,75]]};
+  const occluded={...fill,points:move(fill.points,80)};
+  const covering={...fill,points:move(fill.points,84),line:'dashed'};
+  for(const sourceFormat of ['freenotes','goodnotes']) {
+    const doc=documentModel('Fill',[sheet([200,150],null,[fill,crossing,occluded,covering])]);
+    doc.sourceFormat=sourceFormat;
+    const out=await exportNotability(doc);
+    assert.equal(out.nativeShapes,1);
+    assert.deepEqual(out.objectEncoding.map(row=>row.method),['native-layer','pdf-background','pdf-background','pdf-background']);
+    const saved=await importNotability(await unzip(out.bytes),'Fill');
+    assert.equal(saved.pages[0].annotations.length,1);
+    const [shape]=saved.pages[0].annotations;
+    assert.equal(shape.targetObjectId,out.objectEncoding[0].targetObjects[0].targetObjectId);
+    assert.equal(shape.fill,fill.fill);
+    assert.ok(Math.abs(shape.fillOpacity-fill.fillOpacity)<1e-6);
+    assert.equal(shape.width,0);
+    assert.equal(shape.opacity,0);
+    assert.equal(shape.points.length,4);
+    assert.ok(shape.points.every(([x,y],i)=>Math.hypot(x-fill.points[i][0],y-fill.points[i][1])<1e-8));
   }
 });
 

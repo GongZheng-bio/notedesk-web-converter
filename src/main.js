@@ -63,8 +63,8 @@ function labelRow(row) {
   row.reportLink.textContent = en ? 'Report' : '报告';
   row.download.textContent = en ? 'Download' : '下载';
   if (row.appearanceLabel) row.appearanceLabel.textContent = row.kind==='goodnotes'
-    ? (en ? 'Optional PDF exported from this Goodnotes notebook with all objects visible and all pages in order'
-      : '可选：同一本 Goodnotes 笔记导出的 PDF，须包含全部对象的外观并保持原页序')
+    ? (en ? 'Optional PDF from the same Goodnotes notebook. Export all pages in order with annotations, and confirm the PDF shows tape in the cover or reveal state you want to keep.'
+      : '可选：同一本 Goodnotes 笔记导出的 PDF。请按原页序导出全部页面及批注，并确认 PDF 中的胶带处于需要保留的遮盖或揭开状态。')
     : row.kind==='note'
     ? (en ? 'Optional PDF exported from this Notability notebook with all objects visible and all pages in order'
       : '可选：同一本 Notability 笔记导出的 PDF，须包含全部对象的外观并保持原页序')

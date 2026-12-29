@@ -1077,7 +1077,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   const doubleLines=native.flat().filter(item=>item.parallelSpacing).length;
   const nativeText=native.flat().filter(item=>item.kind==='text').length;
   const base={...model,pages:background};
-  const omittedPageLinks=[], objectEncoding=[], brushChanges=[], pdfBackgrounds=[];
+  const omittedPageLinks=[], objectEncoding=[], brushChanges=[], pdfBackgrounds=[], pdfResources=new Map();
   for (const [i,n] of model.pageOrder.entries()) {
     const pid=uuid(), nid=adjacent(pid,1), template=uuid(), asset=uuid();
     const page=model.pages[n-1];
@@ -1097,6 +1097,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     const resource='attachments/'+asset;
     const backgroundObjects=background[n-1].annotations.length;
     if (page.paper || backgroundObjects || page.paperTemplate || page.paperBackgroundColor) {
+      pdfResources.set(resource,paper);
       pdfBackgrounds.push({page:i+1,resource,resourcePage:1,method:originalPaper?'original-bytes':'rebuilt',flattenedObjects:backgroundObjects});
     }
     if(linkStats.omitted) omittedPageLinks.push({page:i+1,count:linkStats.omitted});
@@ -1160,5 +1161,5 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   if (brushChanges.length) warnings.push(brushChanges.length+' 个笔迹对象存在笔刷映射差异，详见报告');
   const omittedLinks=omittedPageLinks.reduce((sum,page)=>sum+page.count,0);
   if(omittedLinks) warnings.push(omittedLinks+' 条页面跳转链接未随笔记导出');
-  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes:nativeStrokes-(model.sourceFormat==='starnote'?nativeShapes:0),nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfBackgroundPages:pdfBackgrounds.length,omittedLinks,omittedPageLinks,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
+  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes:nativeStrokes-(model.sourceFormat==='starnote'?nativeShapes:0),nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources,pdfBackgroundPages:pdfBackgrounds.length,omittedLinks,omittedPageLinks,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
 }

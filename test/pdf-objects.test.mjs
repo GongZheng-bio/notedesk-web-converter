@@ -13,6 +13,22 @@ import {importGoodNotes} from '../src/goodnotes.js';
 import {importNotability} from '../src/notability.js';
 import {importFreeNotes} from '../src/freenotes.js';
 
+test('PDF export does not reuse the old document bytes after replacing the paper',async()=>{
+  const original=await PDFDocument.create();
+  original.addPage([200,300]);
+  original.addPage([200,300]);
+  const originalBytes=await original.save();
+  const replacement=await PDFDocument.create();
+  replacement.addPage([200,300]).drawRectangle({x:10,y:20,width:30,height:40});
+  const bytes=await replacement.save();
+  const paper={pdf:await readPdf(bytes),index:0,originalBytes:bytes};
+  const model=documentModel('Selected page',[sheet([200,300],paper)],originalBytes);
+  const output=await readPdf(await makePdf(model));
+  assert.equal(output.getPageCount(),1);
+  assert.ok(await samePdfPage(paper,output,0));
+  assert.equal(await makePdf({...model,originalPdf:bytes}),bytes);
+});
+
 test('PDF backgrounds retain 16-bit PNG samples and the embedded color profile',async()=>{
   const chunk=(type,bytes)=>{
     const record=Buffer.alloc(bytes.length+12);

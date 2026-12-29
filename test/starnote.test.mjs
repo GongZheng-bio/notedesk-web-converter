@@ -588,6 +588,7 @@ test('Goodnotes → StarNote exports a distinct .note archive and reads back nat
     status:'passed',format:'starnote',pages:2,pageSizes:[[320,460],[460,320]],matchedStrokeRecords:1,matchedNativeObjectKinds:{stroke:1,shape:0,total:1},modelObjects:1,
     readbackObjectKinds:{stroke:1,text:0,image:0,shape:0},readbackRecordings:0,
     pdfBackgroundReferencePages:[1,2],
+    packagedPdfVerifiedPages:[1,2],
     pdfBackgroundMappings:[{page:1,sourcePage:1,resource:'background-1.pdf',resourcePage:1},
       {page:2,sourcePage:2,resource:'background-2.pdf',resourcePage:1}],
   });
@@ -1177,6 +1178,32 @@ test('StarNote keeps a straight native line above an overlapping native text box
   assert.deepEqual(actualLine.points.map(point=>point.map(Math.round)),line.points);
   assert.deepEqual(out.objectEncoding.map(trace=>trace.targetObjects[0].targetObjectId),
     page.annotations.map(item=>item.sourceId));
+});
+
+test('StarNote reuses unchanged broad-nib data and respects a changed brush',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const ink=stroke([[20,40],[30,80],[70,100]],[4,3,4],'#806040',1);
+  const fixture=await exportStarNote(documentModel('Broad nib',[sheet([200,200],null,[ink])]));
+  const files=await unzip(fixture.bytes);
+  const shapePath=[...files.keys()].find(path=>path.includes('/shape/'));
+  const [[entry,raw]]=await unzip(files.get(shapePath));
+  const row=new Wire(new Wire(raw).data(1));
+  const native=field(1,concat([field(1,row.text(1)),field(4,0xff806040),field(5,14,5),
+    ...[7,8,11,16,17,24].map(key=>field(key,row.data(key))),field(12,47)]));
+  files.set(shapePath,zipStore([[entry,native]]));
+  const model=await importStarNote(files,'Broad nib');
+  const [original]=model.pages[0].annotations;
+  const roundTrip=await exportStarNote(model);
+  const [restored]=(await importStarNote(await unzip(roundTrip.bytes),model.name)).pages[0].annotations;
+  assert.equal(restored.sourceType,47);
+  assert.deepEqual(restored.starBroadNib,original.starBroadNib);
+  model.pages[0].annotations[0]={...original,brush:'pencil'};
+  const edited=await exportStarNote(model);
+  const [pencil]=(await importStarNote(await unzip(edited.bytes),model.name)).pages[0].annotations;
+  assert.equal(pencil.sourceType,46);
+  assert.equal(edited.brushChanges[0].to,'pencil');
+  assert.equal(edited.approximateObjects,1);
 });
 
 test('StarNote re-encodes its own tags and tape as single native records',async()=>{

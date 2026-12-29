@@ -104,5 +104,5 @@ export async function exportMarginNote(model, {title = model.name, nativeText = 
     page:index+1,resource:pdfName,resourcePage:index+1,method,
     flattenedObjects:pdfModel.pages[sourcePage-1].annotations.length,
   }));
-  return {bytes:archive,pdfBackgrounds,pdfBackgroundPages:pdfBackgrounds.length,nativeCards,flattenedObjects,objectEncoding,omittedLinks,omittedPageLinks,warnings:[...warnings,'MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
+  return {bytes:archive,pdfBackgrounds,pdfResources:new Map([[pdfName,bytes]]),pdfBackgroundPages:pdfBackgrounds.length,nativeCards,flattenedObjects,objectEncoding,omittedLinks,omittedPageLinks,warnings:[...warnings,'MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
 }

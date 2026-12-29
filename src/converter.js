@@ -36,8 +36,9 @@ async function readExportedModel(bytes,target,name,cardRecords) {
     : adapters[target][0](archive,name);
 }
 
-function verifyPdfBackgroundMappings(model,restored,backgrounds,readbackMappings,target,objectEncoding) {
+function verifyPdfBackgroundMappings(model,restored,backgrounds,readbackMappings,target,objectEncoding,pdfResources) {
   const originalPdfVerifiedPages=[];
+  const packagedPdfVerifiedPages=[];
   const objectIssues=[];
   const comparedResources=new Map();
   const expectedBackgroundPages=new Set();
@@ -53,6 +54,7 @@ function verifyPdfBackgroundMappings(model,restored,backgrounds,readbackMappings
     const source=model.pages[sourcePage-1]?.paper;
     const mapping=readbackMappings.get(page);
     const actual=restored.pages[page-1]?.paper;
+    const plannedBytes=pdfResources?.get(resource);
     let reason;
     if (!Number.isInteger(page) || page<1 || page>model.pageOrder.length || mappedPages.has(page)) {
       reason='导出计划中的 PDF 底图页码无效或重复';
@@ -71,6 +73,14 @@ function verifyPdfBackgroundMappings(model,restored,backgrounds,readbackMappings
         if (!matches.get(actual.originalBytes)) reason='导出回读的 PDF 底图字节与源文件不一致';
       }
     }
+    if (!reason && plannedBytes) {
+      if (!comparedResources.has(plannedBytes)) comparedResources.set(plannedBytes,new Map());
+      const matches=comparedResources.get(plannedBytes);
+      const actualBytes=actual?.originalBytes;
+      if (!matches.has(actualBytes)) matches.set(actualBytes,Boolean(actualBytes && sameBytes(plannedBytes,actualBytes)));
+      if (!matches.get(actualBytes)) reason='导出回读的 PDF 底图内容与打包前生成的内容不一致';
+      else packagedPdfVerifiedPages.push(page);
+    }
     if (Number.isInteger(page)) mappedPages.add(page);
     if (reason) objectIssues.push({page:Number.isInteger(page)?page:null,sourcePage:sourcePage??null,type:'PDF 底图',reason});
     else if (method==='original-bytes') originalPdfVerifiedPages.push(page);
@@ -80,7 +90,7 @@ function verifyPdfBackgroundMappings(model,restored,backgrounds,readbackMappings
       reason:'导出计划缺少 PDF 底图的资源和页码映射'});
   }
   if (objectIssues.length) throw Object.assign(Error(objectIssues[0].reason),{objectIssues});
-  return originalPdfVerifiedPages;
+  return {originalPdfVerifiedPages,packagedPdfVerifiedPages};
 }
 
 const isInPdfBackground = ({method}) =>
@@ -166,7 +176,7 @@ function isNativeTape(target,item) {
   return ['goodnotes','freenotes'].includes(target) && item.brush==='tape';
 }
 
-export async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds,attachments=[],recordingEncoding=[],widthChanges=[]) {
+export async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds,attachments=[],recordingEncoding=[],widthChanges=[],pdfResources) {
   const cardRecords=target==='marginpkg' ? new Map() : undefined;
   const restored=await readExportedModel(bytes,target,name,cardRecords);
   const byPath=new Map(restored.embeddedFiles?.map(file=>[file.archivePath,file]));
@@ -231,8 +241,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     }
   }
   if (missingBackgrounds.length) throw Object.assign(Error('导出回读缺少 PDF 底图'),{objectIssues:missingBackgrounds});
-  const originalPdfVerifiedPages=verifyPdfBackgroundMappings(
-    model,restored,pdfBackgrounds,verifiedPdfBackgroundPages,target,objectEncoding);
+  const {originalPdfVerifiedPages,packagedPdfVerifiedPages}=verifyPdfBackgroundMappings(
+    model,restored,pdfBackgrounds,verifiedPdfBackgroundPages,target,objectEncoding,pdfResources);
   const blankBackgrounds=restored.pages.flatMap((page,index)=>{
     const sourcePage=model.pageOrder?.[index]??index+1;
     const source=model.pages[sourcePage-1];
@@ -247,7 +257,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     return [{page:index+1,sourcePage,type:'PDF 底图',reason}];
   });
   if (blankBackgrounds.length) throw Object.assign(Error(blankBackgrounds[0].reason),{objectIssues:blankBackgrounds});
-  const brushCodeField={freenotes:'freeNotesToolCode',note:'notabilityCurveStyle',goodnotes:'goodnotesBrushCode'}[target];
+  const brushCodeField={freenotes:'freeNotesToolCode',note:'notabilityCurveStyle',goodnotes:'goodnotesBrushCode',starnote:'sourceType'}[target];
   const checkBrushCode=(record,actual)=>{
     if (!brushCodeField || record.expectedBrushCode===undefined || record.expectedBrushCode===actual[brushCodeField]) return;
     objectIssues.push({...record,actualBrushCode:actual[brushCodeField]??null,
@@ -510,6 +520,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     ...(backgroundPages.length ? {pdfBackgroundReferencePages:backgroundPages} : {}),
     ...(verifiedPdfBackgroundPages.size ? {pdfBackgroundMappings:[...verifiedPdfBackgroundPages.values()]} : {}),
     ...(originalPdfVerifiedPages.length ? {originalPdfVerifiedPages} : {}),
+    ...(packagedPdfVerifiedPages.length ? {packagedPdfVerifiedPages} : {}),
     ...(trackedStrokes.some(item=>item.kind==='stroke') ? {strokeComparison} : {}),
     ...(trackedStrokes.some(item=>item.kind==='shape') ? {shapeComparison} : {}),
     ...(trackedObjects.some(item=>['text','image'].includes(item.kind)) ? {nativeObjectComparison} : {}),
@@ -611,9 +622,8 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
           (comparisonPage!==originalPage && await sameNotebookPaper(originalPage,pdf,index,compareOptions))) {
         throw Error('提供的 PDF 对应页与原底图相同');
       }
-      const blank=isBlankPdfContent(reference);
       const foldedAnnotationCount=foldPdfAnnotationAppearances(reference,undefined,{preserveLinks:true});
-      if (blank && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
+      if (isBlankPdfContent(reference)) throw Error('提供的 PDF 对应页没有绘制内容');
       let retained=0;
       const labels=originalPapers ? page.annotations.filter(item=>item.marginNoteCardLabel) : [];
       if (expand) {
@@ -698,14 +708,16 @@ async function runConversion(file,target,options,state) {
     if(retained) model.warnings.push(retained+' 条留白笔迹保留为独立笔迹，目标格式的编辑能力以实际软件为准');
   }
   if (model.erasureRecovery) state.erasureRecovery=model.erasureRecovery;
+  let goodNotesSourcePages;
   if (source==='goodnotes') {
     const issues=[...(model.objectIssues??[])];
     if (issues.length) state.unidentifiedObjects=issues.length;
     // StarNote already handles tape and text when it owns the entire fallback.
     if (target!=='starnote' || (issues.length && options?.appearancePdf)) {
       for (const [index,page] of model.pages.entries()) {
-        for (const tape of page.annotations.filter(item=>item.brush==='tape')) {
-          issues.push({page:index+1,type:'Goodnotes 胶带',sourceObjectId:tape.sourceId,alreadyCounted:true,
+        for (const [object,tape] of page.annotations.entries()) {
+          if (tape.brush!=='tape') continue;
+          issues.push({page:index+1,object:object+1,type:'Goodnotes 胶带',sourceObjectId:tape.sourceId,alreadyCounted:true,
             reason:'无法从原档确认胶带图案及遮盖状态'});
         }
       }
@@ -719,6 +731,7 @@ async function runConversion(file,target,options,state) {
       throw Object.assign(objectFailure(page,type,reason+'。请添加同一本 Goodnotes 笔记导出的配套 PDF'),{objectIssues:issues});
     }
     if (issues.length) {
+      goodNotesSourcePages=model.pages.slice();
       try { await preserveAppearancePages(model,options.appearancePdf,issues,'Goodnotes 配套 PDF'); }
       catch (error) {
         error.objectIssues=[...issues,...(error.objectIssue ? [error.objectIssue] : [])];
@@ -826,9 +839,13 @@ async function runConversion(file,target,options,state) {
   else if(['hinote','starnote','goodnotes'].includes(target) ||
     (target==='freenotes' && ['goodnotes','starnote'].includes(source))) exportOptions=options;
   const output=target==='pdf' ? await makePdfWithLinkReport(model) : await adapters[target][1](model,exportOptions);
+  const appearancePages=output.appearancePages??model.appearancePages;
+  const replacedPages=new Set(appearancePages?.map(({page})=>page));
+  const traceModel=goodNotesSourcePages ? {...model,pages:model.pages.map((page,index)=>
+    replacedPages.has(index+1) ? {...page,annotations:goodNotesSourcePages[index].annotations} : page)} : model;
   const modelObjects={stroke:0,text:0,image:0,shape:0};
   let total=0;
-  for (const page of model.pages) for (const item of page.annotations) {
+  for (const page of traceModel.pages) for (const item of page.annotations) {
     if (Object.hasOwn(modelObjects,item.kind)) modelObjects[item.kind]++;
     total++;
   }
@@ -839,7 +856,6 @@ async function runConversion(file,target,options,state) {
     ...(target==='starnote' && output.nativeTapes ? {tape:output.nativeTapes} : {})};
   const nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
   state.nativeObjects={...native,total:nativeTotal};
-  const appearancePages=output.appearancePages??model.appearancePages;
   const appearanceObjectCountKnown=appearancePages?.every(page=>page.objectCountKnown!==false &&
     Number.isFinite(page.flattenedObjects))??true;
   if (source==='freenotes') {
@@ -892,19 +908,18 @@ async function runConversion(file,target,options,state) {
   state.visibilityAdjustedStrokeObjects=countWidthObjects(visibilityChanges);
   const widthQuantization=output.widthQuantization??[];
   const brushChanges=output.brushChanges??[];
-  const backgroundTrace=(page,sourcePage)=>model.pages[sourcePage-1].annotations.map((item,object)=>({
+  const backgroundTrace=(page,sourcePage)=>traceModel.pages[sourcePage-1].annotations.map((item,object)=>({
     page,sourcePage,modelObject:object+1,sourceObjectId:item.sourceId,
     modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested',
   }));
   let objectEncoding=target==='pdf' ? model.pageOrder.flatMap((sourcePage,index)=>backgroundTrace(index+1,sourcePage))
     : output.objectEncoding??null;
-  if (output.appearancePages?.length && objectEncoding) {
-    const replacedPages=new Set(output.appearancePages.map(({page})=>page));
+  if ((output.appearancePages?.length || goodNotesSourcePages) && objectEncoding) {
     objectEncoding=objectEncoding.filter(item=>!replacedPages.has(item.page));
-    const replaced=output.appearancePages.flatMap(({page})=>backgroundTrace(page,model.pageOrder[page-1]));
+    const replaced=appearancePages.flatMap(({page})=>backgroundTrace(page,model.pageOrder[page-1]));
     objectEncoding=[...objectEncoding,...replaced].sort((a,b)=>a.page-b.page || a.modelObject-b.modelObject);
   }
-  const objectTraceCoverage=auditObjectTraceCoverage(model,objectEncoding);
+  const objectTraceCoverage=auditObjectTraceCoverage(traceModel,objectEncoding);
   state.objectTraceCoverage=objectTraceCoverage;
   if (objectTraceCoverage.status==='incomplete') warnings.push('对象追踪覆盖未完整：预期 '+objectTraceCoverage.expectedModelObjects+
     ' 个页内模型对象，追踪 '+objectTraceCoverage.tracedModelObjects+' 个，缺失 '+objectTraceCoverage.missing.length+
@@ -916,19 +931,22 @@ async function runConversion(file,target,options,state) {
   const flattened=tracedPdfObjects===undefined
     ? (output.flattenedObjects==null || appearanceObjects===null ? null : output.flattenedObjects+appearanceObjects)
     : appearanceObjects===null ? null :
-      tracedPdfObjects+(output.appearancePages?.length ? 0 : appearanceObjects);
+      tracedPdfObjects+(goodNotesSourcePages ?
+        appearanceObjects-appearancePages.reduce((count,{page})=>count+goodNotesSourcePages[page-1].annotations.length,0) :
+        output.appearancePages?.length ? 0 : appearanceObjects);
   state.encodedObjects=encodedObjects;
   state.partlyFlattenedObjects=partlyFlattenedObjects;
   state.pdfBackgroundObjects=flattened;
   state.approximateObjects=output.approximateObjects??null;
+  state.modelObjects={...modelObjects,total};
   state.objectEncoding=objectEncoding;
   state.widthQuantization=widthQuantization;
   state.omittedRecordings=omittedRecordings;
   state.omittedAttachments=pendingAttachments;
   state.omittedLinks=output.omittedLinks??null;
   state.readbackVerification='failed';
-  const readback=await verifyExportReadback(output.bytes??output,target,name,model,objectEncoding,pdfBackgrounds,
-    output.embeddedFileEncoding,output.recordingEncoding,widthChanges);
+  const readback=await verifyExportReadback(output.bytes??output,target,name,traceModel,objectEncoding,pdfBackgrounds,
+    output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources);
   delete state.readbackVerification;
   const objectEncodingSummary=objectEncoding?.reduce((counts,{modelKind,targetObjects})=>{
     if (targetObjects.length) counts.sourceObjectsWithNativeRecords++;
@@ -1038,7 +1056,7 @@ async function runConversion(file,target,options,state) {
   if (report.fontSubstitutions) details.push(report.fontSubstitutions+' 个对象的字体发生替换，详见报告');
   if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的线宽被调整，调整前后宽度见报告');
   if (report.minimumWidthStrokeObjects) {
-    let count=0, before=Infinity, after=Infinity;
+    let count=0, before=Infinity, beforeMax=-Infinity, after=Infinity, afterMax=-Infinity;
     for (const change of widthChanges) {
       if (!change.minimumAppliedPoints) continue;
       for (const [index,width] of change.before.entries()) {
@@ -1046,11 +1064,17 @@ async function runConversion(file,target,options,state) {
         if (width>=change.minimum-1e-8 || !(Math.abs(encoded-change.minimum)<1e-8)) continue;
         count++;
         before=Math.min(before,width);
+        beforeMax=Math.max(beforeMax,width);
         after=Math.min(after,encoded);
+        afterMax=Math.max(afterMax,encoded);
       }
     }
+    const range=(min,max)=>{
+      const lower=min.toFixed(3), upper=max.toFixed(3);
+      return lower===upper ? lower : lower+'–'+upper;
+    };
     if (count) details.push(report.minimumWidthStrokeObjects+' 个笔迹对象的 '+count+
-      ' 个极细采样点由 '+before.toFixed(3)+' pt 调至 '+after.toFixed(3)+' pt，详见报告');
+      ' 个极细采样点由 '+range(before,beforeMax)+' pt 调至 '+range(after,afterMax)+' pt，详见报告');
   }
   if (report.visibilityAdjustedStrokeObjects) details.push(report.visibilityAdjustedStrokeObjects+
     ' 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告');

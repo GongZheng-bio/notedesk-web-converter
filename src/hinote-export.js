@@ -314,7 +314,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
     page:index+1,resource:'files/'+pdfName,resourcePage:index+1,method,
     flattenedObjects:background.annotations.length,
   }));
-  return {bytes:await zipCompact(files),pdfBackgrounds,pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,
+  return {bytes:await zipCompact(files),pdfBackgrounds,pdfResources:new Map([['files/'+pdfName,pdf]]),pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,
     fontSubstitutions,approximateObjects:objectEncoding.filter(t=>t.approximate).length,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
     warnings:[...warnings,...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
       ...(editableMarkers?[editableMarkers+' 条底层荧光笔以华为原生笔画写入，宽度可能变化，可能覆盖文字和图片']:[]),

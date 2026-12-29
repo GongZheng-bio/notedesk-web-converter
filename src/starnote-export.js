@@ -333,7 +333,19 @@ function canDrawOnPdf(item) {
     (!item.line || ['solid','dashed','dotted'].includes(item.line));
 }
 
+function reusableBroadNib(item,sourceFormat) {
+  const native=item.starBroadNib;
+  return sourceFormat==='starnote' && item.sourceType===47 && native && item.kind==='stroke' &&
+    item.line==='solid' && !item.brush && !item.highlighter && !item.blend && !item.closed && !item.shadow && !item.texture &&
+    !item.behindContent && !item.airbrush && !item.tapePattern && !item.parallelSpacing &&
+    item.displayWidth===undefined && item.width===native.width &&
+    parseInt(item.color.slice(1),16)===(native.color & 0xffffff) && item.opacity===(native.color>>>24)/255 &&
+    item.points.length===native.points.length && item.points.every(([x,y],index)=>
+      x===native.points[index][0] && y===native.points[index][1] && item.widthFactors?.[index]===native.widthFactors[index]);
+}
+
 function canEncodeInk(item, sourceFormat) {
+  if (reusableBroadNib(item,sourceFormat)) return true;
   const nativeUnderlay=sourceFormat==='starnote' && item.sourceType===15 && item.highlighter===true && item.blend===true;
   return item.kind==='stroke' && (!item.blend || item.highlighter===true) && !item.tapePattern && (!item.behindContent || nativeUnderlay) &&
     !item.texture && !item.closed && !item.shadow && !item.airbrush &&
@@ -468,12 +480,11 @@ async function goodNotesAppearance(model, appearancePdf) {
       currentPage=index+1;
       if (await sameNotebookPaper(page,pdf,index,{ignoreLinkAnnotations:true})) throw Error('提供的 PDF 对应页与原底图相同');
       const reference=pdf.getPage(index);
-      const blankContent=isBlankPdfContent(reference);
       // The supplied PDF was loaded for this conversion. Keep its page references
       // intact so the background writer can resolve destinations across pages.
       const foldedAnnotationCount=reference.node.Annots()?.size()
         ? foldPdfAnnotationAppearances(reference,undefined,{preserveLinks:true}) : 0;
-      if (blankContent && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
+      if (isBlankPdfContent(reference)) throw Error('提供的 PDF 对应页没有绘制内容');
       outputPages[index]={...sheet(page.size,{pdf,index}),links:page.links,
         ...(page.paper ? {linkSource:page.paper} : {})};
       appearancePages.push({page:currentPage,objects,foldedAnnotationCount,flattenedObjects:page.annotations.length});
@@ -517,7 +528,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   const virtualPages=[], pdfResources=new Map(), reusablePdfs=reusablePdfResources(outputPages);
   let nativeStrokes=0, nativeImages=0, nativeShapes=0, nativeText=0, nativeTags=0, nativeTapes=0;
   let pdfBackgroundPages=0, flattenedObjects=0;
-  const pdfBackgrounds=[];
+  const pdfBackgrounds=[], packagedPdfs=new Map();
   const recordingEncoding=[], recordingsByPage=new Map();
   const targetPages=new Map(model.pageOrder.map((page,index)=>[page,index+1]));
   for (const [index,recording] of (model.recordings??[]).entries()) {
@@ -618,6 +629,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
           }
           files.push([doc+'/resource/content/'+filename,bytes]);
           pdfResources.set(resourceKey,filename);
+          packagedPdfs.set(filename,bytes);
         }
         const pageIndex=original ? page.paper.index : groupSlots.get(index)??0;
         if (group) linkStats.omitted+=groupedLinkStats.get(group)[pageIndex];
@@ -727,13 +739,29 @@ export async function exportStarNote(model, {appearancePdf}={}) {
           continue;
         }
       }
+      if (reusableBroadNib(ink,model.sourceFormat)) {
+        const native=ink.starBroadNib, targetObjectId=identifier();
+        rows.push(message(1,field(1,targetObjectId),field(2,stamp),field(3,stamp),field(4,nativeArgb(native.color)),
+          field(5,native.diameter,5),...native.fields.map(([key,bytes])=>field(key,bytes)),
+          field(12,47),field(16,key),field(18,id),json(19,[]),json(21,[]),
+          field(23,nativeArgb(native.secondaryColor)),field(27,0xffffffffffffffffn)));
+        strokes.push({id:targetObjectId,pointBytes:native.pointBytes});
+        trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'stroke',brushCode:47,nativeBrushReused:true});
+        objectEncoding.push(trace);
+        continue;
+      }
       const sourceBrush=ink.brush??'standard-ink';
       const penType=ink.highlighter ? 15 : penTypes.get(sourceBrush);
       const segmented=ink.line==='dashed' || ink.line==='dotted';
       if (!canEncodeInk(ink,model.sourceFormat)) {
         throw exportObjectFailure(pageNumber,ink,i,'StarNote 实验导出暂无法保留此对象的外观');
       }
-      if (sourceBrush==='fine-pen') {
+      const remappedBroadNib=model.sourceFormat==='starnote' && ink.sourceType===47;
+      if (remappedBroadNib) {
+        const to=penType===15 ? 'highlighter' : penType===46 ? 'pencil' : 'ballpoint';
+        brushChanges.push({page:pageNumber,object:i+1,sourceObjectId:ink.sourceId,from:'broad-nib',to,
+          targetBrushCode:penType,reason:'修改后的笔迹按目标笔刷重新编码，宽笔尖效果待实测'});
+      } else if (sourceBrush==='fine-pen') {
         brushChanges.push({page:pageNumber,object:i+1,from:sourceBrush,to:'ballpoint',
           reason:'StarNote 使用圆珠笔保留细笔线宽和路径，笔锋待实测'});
       }
@@ -755,7 +783,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       } else if (paths.length>1) {
         trace.reason='双线分为两条可独立编辑的原生笔迹';
       }
-      if (segmented || paths.length>1 || sourceBrush==='fine-pen') approximateObjects++;
+      if (segmented || paths.length>1 || sourceBrush==='fine-pen' || remappedBroadNib) approximateObjects++;
       for (const path of paths) {
         const targetObjectId=identifier();
         trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'stroke'});
@@ -808,6 +836,6 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   }
   return {bytes,appearancePages:suppliedAppearancePages,
     pdfLinkTargetPagesAdded:model.pdfLinkTargetPagesAdded,nativeStrokes:nativeStrokes-nativeTapes,nativeImages,nativeShapes,nativeText,nativeTags,nativeTapes,objectEncoding,widthQuantization,
-    widthChanges,brushChanges,approximateObjects,fontSubstitutions,flattenedObjects,pdfBackgroundPages,pdfBackgrounds,omittedLinks,omittedPageLinks,
+    widthChanges,brushChanges,approximateObjects,fontSubstitutions,flattenedObjects,pdfBackgroundPages,pdfBackgrounds,pdfResources:packagedPdfs,omittedLinks,omittedPageLinks,
     nativeRecordings,recordingEncoding,warnings};
 }

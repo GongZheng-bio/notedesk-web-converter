@@ -103,7 +103,7 @@ function detail(value) {
   if (backgroundReferences) return 'Readback found valid PDF background references on ' + backgroundReferences[1] + ' pages.';
   const comparison = value.match(/^与源笔迹逐点对照 ([0-9]+) 条、([0-9]+) 个采样点，最大坐标偏差 ([<0-9.]+) pt，最大线宽差 ([<0-9.]+) pt（含线宽补偿）$/);
   if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum width difference ' + comparison[4] + ' pt, including width adjustments.';
-  const minimum = value.match(/^(\d+) 个笔迹对象的 (\d+) 个极细采样点由 ([\d.]+) pt 调至 ([\d.]+) pt，详见报告$/);
+  const minimum = value.match(/^(\d+) 个笔迹对象的 (\d+) 个极细采样点由 ([\d.–]+) pt 调至 ([\d.–]+) pt，详见报告$/);
   if (minimum) return minimum[2] + ' very fine sample points across ' + minimum[1] + ' strokes changed from ' + minimum[3] + ' pt to ' + minimum[4] + ' pt.';
   const visibility = value.match(/^([0-9]+) 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告$/);
   if (visibility) return 'Applied gradual thin-ink compensation to '+visibility[1]+' strokes. The report lists the affected samples and their widths before and after conversion.';

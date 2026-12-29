@@ -1,7 +1,7 @@
 import {jpeg2000Size} from './image-size.js';
 import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
 import {canvasTextFont,drawRichText} from './text-render.js';
-import {drawEllipsePath,closePath,fillAndStroke,setFillingColor,setStrokingColor,setLineWidth,setGraphicsState} from './vendor/pdf-lib.mjs';
+import {drawEllipsePath,closePath,fillAndStroke,setFillingColor,setStrokingColor,setLineWidth,setGraphicsState,PDFContentStream} from './vendor/pdf-lib.mjs';
 import {PDFDocument, PDFPage, PDFObjectCopier, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFNumber, PDFNull, PDFOperator, PDFRawStream, PDFRef, rgb, LineCapStyle, degrees, StandardFonts, drawImage, decodePDFRawStream, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject} from './vendor/pdf-lib.mjs';
 
 // The page's resources and the catalog must reference the same layer objects.
@@ -190,12 +190,13 @@ export function isBlankPdfContent(page) {
   let remainingBytes=1024*1024;
   let remainingStreams=512;
   function isBlankStream(stream,resources) {
-    if (!(stream instanceof PDFRawStream)) return false;
+    if (!(stream instanceof PDFRawStream || stream instanceof PDFContentStream)) return false;
     if (active.has(stream) || active.size>=32 || --remainingStreams<0) return false;
     if (stream.getContentsSize()>remainingBytes) return false;
     active.add(stream);
     try {
-      const bytes=decodePDFRawStream(stream).getBytes(remainingBytes+1);
+      const bytes=stream instanceof PDFContentStream ? stream.getUnencodedContents() :
+        decodePDFRawStream(stream).getBytes(remainingBytes+1);
       remainingBytes-=bytes.length;
       if (remainingBytes<0) return false;
       // PDF names and comments may abut operators without whitespace. Stop
@@ -695,12 +696,13 @@ export async function makePdfWithLinkReport(model, pages = model.pageOrder) {
 
 export async function makePdf(model, pages = model.pageOrder, outputScale = 1, linkStats) {
   const original = model.pages[0]?.paper?.pdf;
-  if (outputScale === 1 && model.originalPdf && original && pages.length === original.getPageCount() &&
+  if (outputScale === 1 && model.originalPdf && original &&
+      model.pages[0].paper.originalBytes === model.originalPdf && pages.length === original.getPageCount() &&
       pages.every((number,index)=>{
         const page = model.pages[number-1];
         return page?.paper?.pdf === original && page.paper.index === index &&
           !page.annotations.length && !page.edits.length && !page.links?.length &&
-          !page.paperTemplate && !page.paperBackgroundColor &&
+          !page.paperTemplate && !page.paperBackgroundColor && !page.backgroundImages?.length &&
           pageSize(original.getPage(index)).every((size,axis)=>Math.abs(size-page.size[axis])<1e-7);
       })) return model.originalPdf;
   const pdf = await PDFDocument.create();

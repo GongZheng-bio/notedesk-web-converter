@@ -1366,13 +1366,12 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         let foldedAnnotationCount=0;
         try {
           const reference=appearancePdf.getPage(index);
-          const blankContent=isBlankPdfContent(reference);
           if (reference.node.Annots()?.size()) {
             // Keep all destination references intact while folding on a private copy.
             foldedAppearancePdf ??= await readPdf(appearanceBytes ?? await appearancePdf.save());
             foldedAnnotationCount=foldPdfAnnotationAppearances(foldedAppearancePdf.getPage(index),undefined,{preserveLinks:true});
           }
-          if (blankContent && !foldedAnnotationCount) {
+          if (isBlankPdfContent(foldedAppearancePdf?.getPage(index) ?? reference)) {
             const hasPaperAppearance=page.paperTemplate || page.paperBackgroundColor ||
               (paper && !isBlankPdfContent(paper.pdf.getPage(paper.index)));
             if (needsObjectAppearance || hasPaperAppearance) throw Error('提供的 PDF 对应页没有绘制内容');
@@ -1717,7 +1716,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           !item.fillOpacity && !item.blend && !item.brush && item.opacity>=.99 &&
           item.width>0 && item.width*scale<2.1 && (!item.line || item.line==='solid');
         // Keep the two endpoints for thin Notability lines saved after erasing or moving ink.
-        partial = thinNotabilityLine ? [{...item,kind:'stroke',line:'solid',widthFactors:[1,1]}] : nativePaths(item);
+        partial = thinNotabilityLine ?
+          [{...item,kind:'stroke',line:'solid',widthFactors:[1,1]}] : nativePaths(item);
       }
       const canLift = !forcePdf && (partial?.length || dimensions && (item.opacity??1)===1 ||
         (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && item.line === 'solid'));
@@ -1877,5 +1877,5 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (splitStrokes) warnings.push(splitStrokes + ' 条虚线或点线已拆成笔迹段');
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
-  return {...audio,embeddedFileEncoding,bytes:await zipCompact(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
+  return {...audio,embeddedFileEncoding,bytes:await zipCompact(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources:new Map([[resource,paperPdf]]),pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
 }

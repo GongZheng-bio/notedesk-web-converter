@@ -656,11 +656,29 @@ function keyedArchive(build,key) {
 }
 // Notability stores shape positions in the combined drawing order, but
 // tape indices and sensor arrays count only the remaining freehand curves.
-function starShape(ink,scale,top,pageWidth) {
+function nativeDrawingShape(ink,scale,top,pageWidth) {
   const filled=ink.kind==='shape';
-  if(filled && (!ink.closed || !ink.fillOpacity || ink.path || ink.blend || ink.shadow || ink.behindContent ||
+  if(filled && (!ink.closed || !(ink.fillOpacity>0) || ink.path || ink.blend || ink.shadow || ink.behindContent ||
       (ink.line && ink.line!=='solid'))) return;
-  const primitive=starPrimitive(filled?{...ink,opacity:1}:ink,([x,y])=>[x/scale-pageWidth/38.4,y/scale+top]);
+  if(filled && (!Number.isFinite(ink.width) || ink.width<0 || !/^#[0-9a-f]{6}$/i.test(ink.color) ||
+      !Number.isFinite(ink.opacity) || ink.opacity<0 || ink.opacity>1 ||
+      (ink.fillOpacity>0 && (ink.fillOpacity>1 || !/^#[0-9a-f]{6}$/i.test(ink.fill))))) return;
+  const transform=([x,y])=>[x/scale-pageWidth/38.4,y/scale+top];
+  let primitive=starPrimitive(filled?{...ink,opacity:1}:ink,transform);
+  if(!primitive && filled && ink.points.length<=256 && !ink.widthFactors?.some(n=>n!==1) &&
+      !ink.tapePattern && ink.points.every(p=>p.length===2 && p.every(Number.isFinite))) {
+    const points=ink.points.map(transform).filter(([x,y],i,all)=>!i || Math.hypot(x-all[i-1][0],y-all[i-1][1])>1e-8);
+    if(points.length>2 && Math.hypot(points[0][0]-points.at(-1)[0],points[0][1]-points.at(-1)[1])<=1e-8) points.pop();
+    // Convex boundaries avoid fill-rule differences for crossing or compound paths.
+    const ccw=(a,b,c)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+    const convex=points.length>=3 && [1,-1].some(sign=>points.every((a,i)=>{
+      const b=points[(i+1)%points.length];
+      return points.some(c=>sign*ccw(a,b,c)>1e-8) && points.every(c=>sign*ccw(a,b,c)>=-1e-8);
+    }));
+    if(convex && new Set(points.map(p=>p.join(','))).size===points.length) {
+      primitive={kind:points.length===3?'triangle':'polygon',geometry:{points,isClosed:true},bounds:points};
+    }
+  }
   if(!primitive) return;
   const {kind,geometry,bounds}=primitive;
   if(filled && kind==='line') return;
@@ -677,7 +695,7 @@ function starShape(ink,scale,top,pageWidth) {
   const size=low.map((v,i)=>Math.max(...bounds.map(q=>q[i]))+pen/2-v);
   const paint=(color,opacity)=>({rgba:[...color.slice(1).match(/../g).map(s=>parseInt(s,16)/255),opacity].map(real)});
   const appearance={style:3,strokeWidth:real(pen),strokeColor:paint(ink.color,ink.opacity)};
-  if(filled) appearance.fillColor=paint(ink.fill,ink.fillOpacity);
+  if(filled && ink.fillOpacity>0) appearance.fillColor=paint(ink.fill,ink.fillOpacity);
   const id=uuidBytes();
   return {kind,shape:{...geometry,rect:[pair(low),pair(size)],appearance,options:0,uuid:id}};
 }
@@ -841,9 +859,9 @@ export async function exportNotability(model, {editableText = false, includeReco
         original.signature===shapeAppearance(ink) ? relocateShape(original,top,scale) : null;
       const nativeShape=shapeRecord ? {kind:original.kind,record:shapeRecord} : null;
       const lift=nativeInk && model.sourceFormat==='goodnotes' && !ink.tapePattern && ink.opacity===1;
-      const filledShape=model.sourceFormat==='starnote' && ink.kind==='shape' &&
+      const filledShape=ink.kind==='shape' &&
         ink.points.every(([x,y])=>x>=0 && x<=page.size[0] && y>=0 && y<page.size[1]) &&
-        starShape(ink,scale,top,width);
+        nativeDrawingShape(ink,scale,top,width);
       return {ink,objectIndex,text,pixels,nativeInk,nativeDash,nativeShape,filledShape,lift,
         canLift:text||pixels||nativeInk||!!nativeShape||!!filledShape};
     });
@@ -912,7 +930,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         continue;
       }
       const nativeShape=originalShape ? {kind:originalShape.kind,shape:{...originalShape.record,uuid:uuidBytes()}} :
-        filledShape || (model.sourceFormat==='starnote' && ink.kind==='stroke' && starShape(ink,scale,top,width));
+        filledShape || (model.sourceFormat==='starnote' && ink.kind==='stroke' && nativeDrawingShape(ink,scale,top,width));
       if(nativeShape) {
         shapeTable.indices.push(lengths.length+shapeTable.shapes.length);
         shapeTable.kinds.push(nativeShape.kind);
@@ -1192,5 +1210,5 @@ export async function exportNotability(model, {editableText = false, includeReco
     page:index+1,resource,resourcePage:index+1,method,
     flattenedObjects:base.pages[sourcePage-1].annotations.length,
   }));
-  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,warnings};
+  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,warnings};
 }
