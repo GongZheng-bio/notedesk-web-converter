@@ -9,9 +9,11 @@ import {importMarginNote,exportMarginNote} from '../src/marginnote.js';
 import {concat,unzip,zipStore} from '../src/archive.js';
 import {field} from '../src/wire.js';
 import {convert} from '../src/converter.js';
-import {exportGoodNotes} from '../src/goodnotes.js';
+import {exportGoodNotes,importGoodNotes} from '../src/goodnotes.js';
 import {importStarNote} from '../src/starnote.js';
-import {readPdf,samePdfPage} from '../src/pdf.js';
+import {importFreeNotes} from '../src/freenotes.js';
+import {importNotability} from '../src/notability.js';
+import {makePdf,readPdf,samePdfPage} from '../src/pdf.js';
 
 test('MarginNote reopens exported PDF pages without duplicating unchanged cards',async()=>{
   const text=value=>({kind:'text',text:value,rect:[10,20,110,45],fontSize:14,
@@ -89,6 +91,35 @@ test('MarginNote keeps cropped and annotated source pages intact',async()=>{
     assert.deepEqual(page.paper,{pdf,index});
     assert.deepEqual(page.size,[200,300]);
   }
+});
+
+test('MarginNote conversion keeps original PDF text by default and makes extraction opt-in',async()=>{
+  const original=await PDFDocument.create();
+  const page=original.addPage([200,300]);
+  page.drawText('Original layout',{x:20,y:220});
+  page.drawLine({start:{x:20,y:75},end:{x:170,y:75},thickness:2,lineCap:1});
+  const bytes=await original.save();
+  const pdf=await readPdf(bytes);
+  const input=new File([zipStore([['sample.pdf',bytes]])],'sample.marginpkg');
+  for(const [target,reopen] of Object.entries({goodnotes:importGoodNotes,freenotes:importFreeNotes,note:importNotability})) {
+    const {report,bytes:exported}=await convert(input,target);
+    assert.equal(report.modelObjects.total,0,target);
+    assert.equal(report.readbackVerification.status,'passed',target);
+    const restored=await reopen(await unzip(exported),'sample');
+    const {paper}=restored.pages[0];
+    const expected=target==='goodnotes'
+      ? await readPdf(await makePdf(documentModel('sample',[sheet([200,300],{pdf,index:0})]),[1],6/11))
+      : pdf;
+    assert.ok(await samePdfPage({pdf:expected,index:0},paper.pdf,paper.index),target);
+  }
+  const editable=await convert(input,'freenotes',{editablePdf:true});
+  assert.equal(editable.report.modelObjects.text,1);
+  assert.equal(editable.report.modelObjects.stroke,1);
+  assert.equal(editable.report.readbackVerification.status,'passed');
+  const keepText=await convert(input,'freenotes',{editablePdf:true,preservePdfText:true});
+  assert.equal(keepText.report.modelObjects.text,0);
+  assert.equal(keepText.report.modelObjects.stroke,1);
+  assert.equal(keepText.report.readbackVerification.status,'passed');
 });
 
 test('anchored siblings respect vertical order while style-only siblings keep their slot',async()=>{
@@ -205,9 +236,10 @@ test('MarginNote keeps the saved blank excerpt and its original ink together',as
   // A nonblank base page with the expected expanded size still lacks the markings.
   files.set('notes.marginnotes',db.export());
   const expandedSource=await importMarginNote(files,'sample',{linkedPdf:true,collectAppearanceIssues:true});
-  const expandedPaper=expandedSource.pages[0].paper.pdf;
-  await assert.rejects(convert(source,'pdf',{appearancePdf:new Blob([await expandedPaper.save()])}),error=>
+  const expandedBytes=await expandedSource.pages[0].paper.pdf.save();
+  await assert.rejects(convert(source,'pdf',{appearancePdf:new Blob([expandedBytes])}),error=>
     error.objectIssue?.page===1 && /与原底图相同/.test(error.message));
+  const expandedPaper=await readPdf(expandedBytes);
   expandedPaper.getPage(0).drawRectangle({x:20,y:240,width:75,height:12});
   await assert.rejects(convert(source,'goodnotes',{appearancePdf:new Blob([await expandedPaper.save()])}),error=>
     error.objectIssue?.page===1 && /无法确认.*是否包含留白笔迹/.test(error.message));
@@ -220,7 +252,7 @@ test('MarginNote keeps the saved blank excerpt and its original ink together',as
   assert.equal(report.readbackVerification.status,'passed');
   assert.equal(report.objectTraceCoverage.status,'complete');
   assert.equal(report.readbackVerification.matchedStrokeRecords,1);
-  assert.equal(report.pdfBackgroundObjects,2);
+  assert.equal(report.pdfBackgroundObjects,1);
   const [strokeTrace]=report.objectEncoding.filter(trace=>trace.page===1 && trace.modelKind==='stroke');
   assert.equal(strokeTrace.archiveReadback,'native-records-matched');
   db.run('DELETE FROM ZBOOKNOTE WHERE ZNOTEID=?',['drawing']);
@@ -276,6 +308,13 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   db.run("DELETE FROM ZBOOKNOTE WHERE ZNOTEID='selection'");
   db.run('UPDATE ZBOOKNOTE SET ZHIGHLIGHTS=?',[textSelection]);
   const textOnlyFile=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
+  const nativeTextSelection=rect=>writePlist({$objects:['$null',{'NS.objects':[new UID(2)]},
+    {'NS.keys':['textSelLst'],'NS.objects':[new UID(3)]},{'NS.objects':[new UID(4)]},
+    {'NS.keys':['pageNo','rect'],'NS.objects':[1,new UID(5)]},{'NS.special':3,'NS.rectval':rect}],$top:{root:new UID(1)}});
+  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZHIGHLIGHT_STYLE) VALUES (7,'text-mirror','doc',1,2,'Excerpt',?,'same-style'),(7,'text-distinct','doc',1,2,'Excerpt',?,'same-style')",
+    [nativeTextSelection('{{10, 20}, {100, 12}}'),nativeTextSelection('{{10, 40}, {100, 12}}')]);
+  const mirroredText=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
+  db.run('DELETE FROM ZBOOKNOTE WHERE ZTYPE=7');
   db.run('CREATE TABLE ZMEDIA(ZMD5,ZDATA)');
   db.run('UPDATE ZBOOKNOTE SET ZHIGHLIGHTS=?',[highlights]);
   const coords=new TextEncoder().encode(JSON.stringify([{},
@@ -283,6 +322,12 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   db.run('INSERT INTO ZMEDIA VALUES (?,?)',[key,writePlist({$objects:['$null',{'NS.data':coords}],$top:{root:new UID(1)}})]);
   const coordinateRecords=db.export();
   const coordinateFile=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',coordinateRecords]])],'sample.marginpkg');
+  const maskedSelection=mask=>writePlist({$objects:['$null',{'NS.objects':[new UID(2)]},
+    {'NS.keys':['coords_hash','maskList'],'NS.objects':[key,new UID(3)]},
+    {'NS.objects':[mask]}],$top:{root:new UID(1)}});
+  db.run('UPDATE ZBOOKNOTE SET ZHIGHLIGHTS=?',[maskedSelection('0,0')]);
+  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST,ZHIGHLIGHT_STYLE) VALUES (7,'different-mask','doc',1,2,'Excerpt',?,?,'same-style')",[maskedSelection('1,1'),key+'-']);
+  const differentMasks=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
   db.close();
   const sameSize=await PDFDocument.load(originalBytes);
   const otherPage=sameSize.getPage(1);
@@ -303,9 +348,19 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
     assert.deepEqual(error.report.failureObjects.map(({page})=>page),[1]);
     return true;
   });
+  await assert.rejects(convert(differentMasks,'goodnotes'),error=>{
+    assert.deepEqual(error.report.failureObjects.map(({page,sourceObjectId})=>[page,sourceObjectId]),
+      [[1,'card'],[1,'different-mask']]);
+    return true;
+  });
   await assert.rejects(convert(textOnlyFile,'goodnotes'),error=>{
     assert.deepEqual(error.report.failureObjects.map(({page,type,sourceObjectId})=>[page,type,sourceObjectId]),
       [[1,'MarginNote 原文标记','card']]);
+    return true;
+  });
+  await assert.rejects(convert(mirroredText,'goodnotes'),error=>{
+    assert.deepEqual(error.report.failureObjects.map(({page,sourceObjectId,relatedSourceObjectIds})=>
+      [page,sourceObjectId,relatedSourceObjectIds]),[[1,'card',['text-mirror']],[1,'text-distinct',undefined]]);
     return true;
   });
   await assert.rejects(convert(file,'pdf'),error=>{

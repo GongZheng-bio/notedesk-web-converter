@@ -92,27 +92,45 @@ function linkedExcerpts(raw,note) {
 function selectionMedia(raw) {
   const keys=new Set();
   const textPages=new Set();
-  if(!raw) return {keys,textPages};
+  const selections=[];
+  if(!raw) return {keys,textPages,selections};
   const {root,value}=keyedValues(raw);
   const entries=value(root?.['NS.objects']);
   if(!Array.isArray(entries)) throw Error();
   for(const entry of entries) {
     const fields=archiveDictionary(value(entry),value);
+    if (!fields.has('coords_hash') && !fields.has('textSelLst')) {
+      if (Number.isInteger(fields.get('blankPageNo')) && fields.get('blankPageNo')>0 &&
+          fields.get('blankHeight')>0 && fields.get('blankHeight')<10000 &&
+          [...fields.keys()].every(key=>['blankPageNo','blankHeight','blankOffset'].includes(key))) continue;
+      throw Error();
+    }
+    const textSelection=[];
     if(fields.has('textSelLst')) {
       const list=value(fields.get('textSelLst')?.['NS.objects']);
-      if(!Array.isArray(list)) throw Error();
+      if(!Array.isArray(list) || !list.length) throw Error();
       for (const item of list) {
-        const page=archiveDictionary(value(item),value).get('pageNo');
+        const selection=archiveDictionary(value(item),value);
+        const page=selection.get('pageNo');
         if (!Number.isInteger(page) || page<1) throw Error();
         textPages.add(page);
+        const rect=selection.get('rect');
+        const encodedRect=typeof rect==='string' ? rect : rect?.['NS.special']===3 ? value(rect['NS.rectval']) : null;
+        textSelection.push(selection.size===2 && typeof encodedRect==='string' ? [page,encodedRect] : null);
       }
     }
-    if(!fields.has('coords_hash')) continue;
     const key=fields.get('coords_hash');
-    if(!mediaKey(key)) throw Error();
-    keys.add(key);
+    if(fields.has('coords_hash')) {
+      if(!mediaKey(key)) throw Error();
+      keys.add(key);
+    }
+    const maskEntries=fields.has('maskList') ? value(fields.get('maskList')?.['NS.objects']) : [];
+    const masks=Array.isArray(maskEntries) ? maskEntries.map(value) : null;
+    const knownFields=[...fields.keys()].every(field=>['coords_hash','textSelLst','clipDirty','highlight_text','maskList'].includes(field));
+    selections.push(knownFields && masks?.every(mask=>typeof mask==='string') && textSelection.every(Boolean)
+      ? [key??null,textSelection,masks] : null);
   }
-  return {keys,textPages};
+  return {keys,textPages,selections};
 }
 
 function coordinateSelectionPages(db,keys,start,end) {
@@ -250,9 +268,9 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
     }
     const parts=[...new Set([title,quote,note].map(s=>s?.trim()).filter(Boolean))];
     const problems=[];
-    let selectionKeys=new Set(), textPages=new Set();
+    let selectionKeys=new Set(), textPages=new Set(), selections=[];
     let unreadableSelection=false;
-    try {({keys:selectionKeys,textPages}=selectionMedia(highlights));}
+    try {({keys:selectionKeys,textPages,selections}=selectionMedia(highlights));}
     catch {unreadableSelection=true;}
     let paint,mask,blankPage,rotation;
     const excerpts=excerptsByRow.get(row)??[];
@@ -292,7 +310,8 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
           const page=document.start+local;
           // Source markings and their cards can reference the same selection.
           // A different style or page range may represent a distinct marking.
-          const selection=selectionKeys.size && highlightStyle && JSON.stringify([page,no,last,highlightStyle,[...selectionKeys].sort()]);
+          const selection=selections.length && selections.every(Boolean) && highlightStyle &&
+            JSON.stringify([page,no,last,highlightStyle,selections]);
           const candidates=selection ? reportedSelections.get(selection) : undefined;
           const shared=type===7 && candidates?.at(-1);
           if(shared) {
@@ -477,7 +496,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
   return skippedCards;
 }
 
-export async function importMarginNote(files,name,{editable=false,linkedPdf=false,cardRecords,collectAppearanceIssues=false}={}) {
+export async function importMarginNote(files,name,{editable=false,preservePdfText=false,linkedPdf=false,cardRecords,collectAppearanceIssues=false}={}) {
   const pdfs=[...files].filter(([path])=>path.toLowerCase().endsWith('.pdf')).sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}));
   const type='MarginNote PDF 底图';
   if(!pdfs.length) throw objectFailure(null,type,'备份中缺少 PDF 文档');
@@ -498,7 +517,7 @@ export async function importMarginNote(files,name,{editable=false,linkedPdf=fals
     });
     if(editable) {
       const extracted={pages:local};
-      await liftPdfObjects(extracted,pdf,{trimFonts:true});
+      await liftPdfObjects(extracted,pdf,{trimFonts:true,preservePdfText});
       pdfInkFallbacks.push(...extracted.pdfInkFallbacks.map(entry=>({...entry,page:entry.page+pages.length})));
     }
     for(const p of local) p.originalHeight=p.size[1];
@@ -508,7 +527,7 @@ export async function importMarginNote(files,name,{editable=false,linkedPdf=fals
   const sourcePages=pages.length;
   let cardsAlreadyInPdf=0;
   if(editable||linkedPdf) {
-    if(editable) warnings.push('未能提取的正文保留在底图，字体和排版可能变化');
+    if(editable && !preservePdfText) warnings.push('未能提取的正文保留在底图，提取的文字可能改变字体和排版');
     const SQL=globalThis.process?.versions?.node
       ? await (await import('./vendor/sql-wasm-node.js')).default()
       : await (await import('./vendor/sql-wasm-inline.js')).default();

@@ -2,6 +2,9 @@ export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', 
 export const experimentalFormats = {onenote:'OneNote（实验）'};
 export const inputFormats = {...formats, ...experimentalFormats};
 export const inputExtensions = [...Object.keys(formats),'one','onepkg','wellnote'];
+export const supportsPdfObjectExtraction = (kind,target) => kind==='pdf'
+  ? Boolean(target && target!=='starnote')
+  : kind==='marginpkg' && ['goodnotes','freenotes','note'].includes(target);
 export const supportsNoteAudio = (kind,target='note') => target==='note'
   ? ['freenotes','hinote','starnote','onenote'].includes(kind)
   : target==='freenotes' && ['note','hinote','starnote','onenote'].includes(kind);

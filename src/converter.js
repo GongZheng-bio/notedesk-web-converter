@@ -17,7 +17,7 @@ import {importOneNote,importOneNotePackage} from './onenote.js';
 import {analyzeOneNoteExport,exportOneNoteSectionCandidate} from './onenote-export.js';
 export {exportOneNote,exportOneNoteInPlace,exportOneNotePackage,exportOneNotePackageInPlace,appendOneNoteText,appendOneNoteTexts,appendOneNoteStrokes,appendOneNoteModelObjects,analyzeOneNoteExport,inspectOneNotePageTrees,inspectOneNoteWritePlan,inspectOneNoteRevisionWritePlan,inspectOneNoteStorageLayout,inspectOneNoteTextEdit,reviseOneNoteText,verifyPreservedOneNote,verifyPreservedOneNotePackage} from './onenote-export.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
-import {sourceKind, targets, supportsNoteAudio} from './formats.js';
+import {sourceKind, targets, supportsNoteAudio, supportsPdfObjectExtraction} from './formats.js';
 
 const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes, restampMaskedInk], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote], starnote: [importStarNote, exportStarNote]};
 export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName, formatCapabilities} from './formats.js';
@@ -954,8 +954,14 @@ async function runConversion(file,target,options,state) {
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});
     } else if (source==='goodnotes') {
       model=await importGoodNotes(archive,name,{collectObjectFailures:true});
+    } else if (source==='starnote') {
+      model=await importStarNote(archive,name,{collectObjectFailures:true,collectPaperFailures:!!options?.appearancePdf});
+    } else if (source==='marginpkg') {
+      model=await importMarginNote(archive,name,{linkedPdf:true,
+        editable:options?.editablePdf===true && supportsPdfObjectExtraction(source,target),
+        preservePdfText:options?.preservePdfText,collectAppearanceIssues:!!options?.appearancePdf});
     } else {
-      model = source==='starnote' ? await importStarNote(archive,name,{collectObjectFailures:true,collectPaperFailures:!!options?.appearancePdf}) : source==='marginpkg' ? await importMarginNote(archive, name, {linkedPdf:true,editable:['freenotes','note','goodnotes'].includes(target),collectAppearanceIssues:!!options?.appearancePdf}) : await adapters[source][0](archive, name);
+      model = await adapters[source][0](archive, name);
     }
   }
   if(source==='onenote' && model.sections) state.sections=model.sections;
