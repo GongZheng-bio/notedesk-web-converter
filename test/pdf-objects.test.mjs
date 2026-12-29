@@ -395,3 +395,39 @@ test('coincident ink remains in the PDF while independent annotations remain edi
     }
   }
 });
+
+test('PDF keeps dashed strokes on paper while lifting independent solid ink',async()=>{
+  const pdf=await PDFDocument.create();
+  const page=pdf.addPage([200,200]);
+  const dashed='[6 3] 2 d 1 0 0 RG 2 w 20 150 m 90 150 l S';
+  const commands='q '+dashed+' Q 0 0 1 RG 3 w 30 70 m 120 70 l S';
+  page.node.addContentStream(pdf.context.register(pdf.context.flateStream(commands)));
+  const source=new File([await pdf.save()],'mixed-ink.pdf');
+  const result=await convert(source,'note',{editablePdf:true});
+  const {pages:[restored]}=await importNotability(await unzip(result.bytes),'mixed ink');
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.equal(restored.annotations.length,1);
+  const [ink]=restored.annotations;
+  assert.equal(ink.color,'#0000ff');
+  assert.ok(Math.abs(ink.width-3)<0.001);
+  assert.deepEqual(ink.points.map(point=>point.map(Math.round)),[[30,130],[120,130]]);
+  const paper=streamText(restored.paper);
+  assert.ok(paper.includes(dashed));
+  assert.match(paper,/30 70 m 120 70 l n/);
+});
+
+test('full-page rectangle clipping permits ink extraction while local and compound clips preserve it',async()=>{
+  const pdf=await PDFDocument.create();
+  for(const clip of ['0 0 200 200 re W n','0 0 90 200 re W* n','0 0 200 200 re 10 60 80 60 re W* n']) {
+    const page=pdf.addPage([200,200]);
+    page.node.addContentStream(pdf.context.register(pdf.context.flateStream('q '+clip+' 0 0 1 RG 3 w 30 70 m 120 70 l S Q')));
+  }
+  const source=new File([await pdf.save()],'clipped-ink.pdf');
+  const result=await convert(source,'note',{editablePdf:true});
+  const {pages}=await importNotability(await unzip(result.bytes),'clipped ink');
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.deepEqual(pages.map(page=>page.annotations.length),[1,0,0]);
+  assert.deepEqual(pages[0].annotations[0].points.map(point=>point.map(Math.round)),[[30,130],[120,130]]);
+  assert.match(streamText(pages[0].paper),/30 70 m 120 70 l n/);
+  for(const page of pages.slice(1)) assert.match(streamText(page.paper),/30 70 m 120 70 l S/);
+});

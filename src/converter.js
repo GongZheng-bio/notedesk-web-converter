@@ -412,9 +412,9 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     }
     if (actual.kind==='stroke' && original?.kind==='stroke') {
       const sourceAttributes={color:original.color??'#000000',opacity:original.opacity??1,blend:!!original.blend,
-        brush:original.brush??'standard-ink',line:original.line??'solid'};
+        brush:original.brush??'standard-ink',line:original.line??'solid',highlighter:!!original.highlighter};
       const targetAttributes={color:actual.color??'#000000',opacity:actual.opacity??1,blend:!!actual.blend,
-        brush:actual.brush??'standard-ink',line:actual.line??'solid'};
+        brush:actual.brush??'standard-ink',line:actual.line??'solid',highlighter:!!actual.highlighter};
       for (const key of Object.keys(sourceAttributes)) {
         if (sourceAttributes[key]!==targetAttributes[key]) strokeComparison.attributeDifferences.push({
           page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,targetObjectId:record.targetObjectId,
@@ -599,7 +599,12 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
       const original=originalPapers?.get(number);
       const originalPage=original ? {size:pageSize(original.pdf.getPage(original.index)),paper:original} : page;
       // Navigation links do not recover the missing notebook objects.
-      if (await sameNotebookPaper(originalPage,pdf,index,{ignoreLinkAnnotations:true})) {
+      const compareOptions={ignoreLinkAnnotations:true};
+      // Reload reconstructed pages so their generated content streams can be compared.
+      const comparisonPage=original && page.marginNoteGaps?.length && !expand
+        ? {...page,paper:{...page.paper,pdf:await readPdf(await page.paper.pdf.save())}} : originalPage;
+      if (await sameNotebookPaper(comparisonPage,pdf,index,compareOptions) ||
+          (comparisonPage!==originalPage && await sameNotebookPaper(originalPage,pdf,index,compareOptions))) {
         throw Error('提供的 PDF 对应页与原底图相同');
       }
       const blank=isBlankPdfContent(reference);

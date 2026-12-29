@@ -1352,15 +1352,14 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           if (match) {
             throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 与原笔记的'+match+'完全相同，请选择包含手写内容的导出 PDF');
           }
-          if (await sameNotebookPaper({size,paper},appearancePdf,index)) {
+          if (await sameNotebookPaper({size,paper},appearancePdf,index,{ignoreLinkAnnotations:true})) {
             throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 对应页与原底图相同，请选择包含该页对象外观的导出 PDF');
           }
         }
-        if (!paper && (page.paperTemplate || page.paperBackgroundColor) &&
-            ((preserveAllPdfPages && needsObjectAppearance) || objects.some(issue=>issue.detail==='character-highlight'))) {
+        if (!paper && needsObjectAppearance && (page.paperTemplate || page.paperBackgroundColor)) {
           const blankPage={...page,annotations:[]};
           const blankPaper=await readPdf((await makePdfWithLinkReport(documentModel(name,[blankPage]))).bytes);
-          if (await samePdfPage({pdf:blankPaper,index:0},appearancePdf,index)) {
+          if (await samePdfPage({pdf:blankPaper,index:0},appearancePdf,index,{ignoreLinkAnnotations:true})) {
             throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 对应页与原底图相同，请选择包含该页对象外观的导出 PDF');
           }
         }

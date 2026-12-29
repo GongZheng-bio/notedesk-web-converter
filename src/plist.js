@@ -75,7 +75,7 @@ export function readPlist(bytes, {preserveReals = false, lazyObjects = false} = 
   const number=(at,n)=>{const value=Number(read(at,n));if(!Number.isSafeInteger(value))throw invalid();return value;};
   const ow=bytes[trailer+6],rw=bytes[trailer+7];
   const count=number(trailer+8,8),root=number(trailer+16,8),table=number(trailer+24,8);
-  if(!ow||ow>8||!rw||rw>8||root>=count||count>1200000||table<8||table+count*ow>trailer)throw invalid();
+  if(!ow||ow>8||!rw||rw>8||root>=count||count>1500000||table<8||table+count*ow>trailer)throw invalid();
   const cache=new Array(count),visiting=new Uint8Array(count);
   let links=0;
   function parse(index,depth=0,defer=false) {

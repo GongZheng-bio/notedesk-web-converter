@@ -1355,6 +1355,19 @@ test('FreeNotes to Notability uses the companion PDF for legacy glyphs and retai
   const reopened=await importNotability(await unzip(result.bytes), 'legacy');
   assert.equal(reopened.pages[0].annotations.length,0);
   assert.equal(reopened.pages[1].annotations[0].color,pen.color);
+  const gridFiles=new Map(files);
+  const manifestPath=[...gridFiles.keys()].find(path=>path.endsWith('.frnote/document.dat'));
+  const [first,...rest]=new Wire(gridFiles.get(manifestPath)).sub(4).all(1);
+  const gridStyle=field(5,field(3,concat([field(1,2),real(2,5)])));
+  const entry=new Wire(first);
+  const gridEntry=concat([field(1,entry.text(1)),gridStyle,...entry.all(6).map(raw=>field(6,raw))]);
+  gridFiles.set(manifestPath,field(4,concat([gridEntry,...rest].map(raw=>field(1,raw)))));
+  const gridModel=await importFreeNotes(gridFiles,'Legacy glyph');
+  assert.equal(gridModel.pages[0].paperTemplate,'freenotes-grid');
+  const gridPdf=await makePdf({...gridModel,pages:gridModel.pages.map(page=>({...page,annotations:[]}))});
+  await assert.rejects(convert(new File([zipStore([...gridFiles])],'legacy-grid.freenotes'),'note',
+    {appearancePdf:new Blob([gridPdf])}),error=>/对应页与原底图相同/.test(error.message) &&
+      error.report.failureObjects.some(item=>item.page===1 && item.fontKey==='CustomFace'));
   files.set(layer,concat([files.get(layer),field(6,Uint8Array.of(0xff))]));
   const mixedInput=new File([zipStore([...files])],'legacy.freenotes');
   const mixed=await convert(mixedInput,'note',{appearancePdf:new File([await pdf.save()],'companion.pdf')});
@@ -2536,6 +2549,9 @@ test('Notability reports FreeNotes highlighter display width per sample',async()
     output.objectEncoding,output.pdfBackgrounds,[],[],output.widthChanges);
   assert.ok(Math.abs(verified.strokeComparison.maxWidthDeltaPt-2)<1e-6);
   assert.ok(verified.strokeComparison.maxEncodedWidthDeltaPt<1e-6);
+  const highlighterDifference=verified.strokeComparison.attributeDifferences.find(item=>item.property==='highlighter');
+  assert.equal(highlighterDifference?.before,true);
+  assert.equal(highlighterDifference?.after,false);
 });
 
 test('Notability separates both rails of a FreeNotes double line',async()=>{
@@ -4350,4 +4366,23 @@ test('Goodnotes scales PDF highlight and ink geometry in the exported paper atta
   const savedInk=marks.lookup(1);
   assert.deepEqual(savedInk.lookup(PDFName.of('InkList')).asArray().map(values),[[18,18,30,60],[36,60,60,18]]);
   assert.equal(savedInk.lookup(PDFName.of('BS')).lookup(PDFName.of('W')).asNumber(),6);
+});
+
+test('Notability round trip retains native dash records at their output curve indices',async()=>{
+  const pen=stroke([[20,30],[80,30]],[2,3],'#336699',1);
+  const marker={...stroke([[20,60],[80,62]],[5,7],'#ffcc00',.42,true),
+    line:'dashed',notabilityBlendedCurve:true,notabilityDashPattern:1};
+  const dotted={...pen,points:[[20,90],[80,90]],line:'dotted',notabilityDashPattern:2};
+  const custom={...dotted,points:[[20,125],[80,125]],dashPattern:[2,7]};
+  const input=documentModel('Native dash styles',[sheet([200,200],null,[pen,marker,dotted,custom])]);
+  input.sourceFormat='note';
+  const output=await exportNotability(input);
+  const reopened=await importNotability(await unzip(output.bytes),input.name);
+  assert.deepEqual(reopened.pages[0].annotations.map(ink=>[ink.line,ink.notabilityDashPattern,ink.notabilityCurveStyle]),
+    [['solid',undefined,3],['dashed',1,4],['dotted',2,3]]);
+  assert.equal(output.objectEncoding[3].method,'pdf-background');
+  const verification=await verifyExportReadback(output.bytes,'note',input.name,input,output.objectEncoding,output.pdfBackgrounds);
+  assert.equal(verification.status,'passed');
+  assert.ok(verification.strokeComparison.maxPositionDeltaPt<0.001);
+  assert.ok(verification.strokeComparison.maxWidthDeltaPt<0.001);
 });

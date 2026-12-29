@@ -190,7 +190,7 @@ test('MarginNote keeps the saved blank excerpt and its original ink together',as
   const picture=archive(dictionary({paint,mask,selLst:new UID(2)}),{'NS.objects':[new UID(3)]},dictionary({pageNo:blankPage,rotation:0}));
   db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZSTARTPOS,ZHIGHLIGHTS,ZHIGHLIGHT_PIC,ZMEDIA_LIST) VALUES (7,'excerpt','doc',1,'0,200',?,?,?)",[highlights,picture,paint+'-'+mask+'-']);
   db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZMEDIA_LIST) VALUES (3,'drawing','doc',?,?)",[blankPage,drawing+'-']);
-  const pdf=await PDFDocument.create();pdf.addPage([200,300]);
+  const pdf=await PDFDocument.create();pdf.addPage([200,300]).drawText('Original text',{x:20,y:220});
   const files=new Map([['sample.pdf',await pdf.save()],['notes.marginnotes',db.export()]]);
   const result=await importMarginNote(files,'sample',{linkedPdf:true});
   assert.deepEqual(result.pages[0].size,[200,350]);
@@ -200,8 +200,14 @@ test('MarginNote keeps the saved blank excerpt and its original ink together',as
   const selectionArchive=archive({'NS.objects':[new UID(2)]},dictionary({coords_hash:selection}));
   db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST) VALUES (7,'selection','doc',1,'Excerpt',?,?)",[selectionArchive,selection+'-']);
   const source=new File([zipStore([['sample.pdf',files.get('sample.pdf')],['notes.marginnotes',db.export()]])],'sample.marginpkg');
-  const companion=await PDFDocument.create();
-  companion.addPage([200,300]).drawRectangle({x:20,y:30,width:75,height:12});
+  // A nonblank base page with the expected expanded size still lacks the markings.
+  files.set('notes.marginnotes',db.export());
+  const expandedSource=await importMarginNote(files,'sample',{linkedPdf:true,collectAppearanceIssues:true});
+  const expandedPaper=expandedSource.pages[0].paper.pdf;
+  await assert.rejects(convert(source,'pdf',{appearancePdf:new Blob([await expandedPaper.save()])}),error=>
+    error.objectIssue?.page===1 && /与原底图相同/.test(error.message));
+  const companion=await PDFDocument.load(files.get('sample.pdf'));
+  companion.getPage(0).drawRectangle({x:20,y:30,width:75,height:12});
   const appearancePdf=new Blob([await companion.save()]);
   const {report}=await convert(source,'goodnotes',{appearancePdf});
   assert.equal(report.appearancePages[0].retainedBlankInk,1);
@@ -248,7 +254,7 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   const highlights=writePlist({$objects:['$null',{'NS.objects':[new UID(2)]},{'NS.keys':['coords_hash'],'NS.objects':[key]}],$top:{root:new UID(1)}});
   db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST) VALUES (7,'selection','doc',1,2,'Excerpt',?,?)",[highlights,key+'-']);
   db.run("UPDATE ZBOOKNOTE SET ZHIGHLIGHT_STYLE='same-style'");
-  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST,ZHIGHLIGHT_STYLE) VALUES (256,'card','doc',1,2,'Excerpt',?,?,'same-style')",[highlights,key+'-']);
+  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST,ZHIGHLIGHT_STYLE) VALUES (256,'card','doc',1,2,'Excerpt',?,?,'same-style')",[highlights,null]);
   const original=await PDFDocument.create();
   original.addPage([200,300]).drawText('Excerpt');original.addPage([300,200]).drawText('Other page');
   const originalBytes=await original.save();
@@ -258,7 +264,9 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
     assert.match(error.message,/原文标记的外观尚未恢复.*完整批注 PDF/);
     assert.deepEqual(error.report.failureObjects.map(({page,type,sourceObjectId})=>[page,type,sourceObjectId]),
       [[1,'MarginNote 原文标记','card'],[2,'MarginNote 原文标记','card']]);
-    assert.ok(error.report.failureObjects.every(issue=>issue.relatedSourceObjectIds?.[0]==='selection'));
+    assert.ok(error.report.failureObjects.every(issue=>issue.relatedSourceObjectIds?.[0]==='selection' && issue.sourceStyle==='same-style'));
+    assert.deepEqual(error.report.failureObjects.map(({sourceDocument,sourceDocumentPage})=>
+      [sourceDocument,sourceDocumentPage]),[['sample',1],['sample',2]]);
     return true;
   });
   await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([originalBytes])}),/与原底图相同/);

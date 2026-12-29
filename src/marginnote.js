@@ -89,13 +89,20 @@ function linkedExcerpts(raw,note) {
   return [{target,paint}];
 }
 
-function selectionMedia(raw,key) {
-  if(!raw) return false;
-  try {
-    const {root,value}=keyedValues(raw);
-    const entries=value(root?.['NS.objects']);
-    return Array.isArray(entries)&&entries.some(entry=>archiveDictionary(value(entry),value).get('coords_hash')===key);
-  } catch {return false;}
+function selectionMedia(raw) {
+  const keys=new Set();
+  if(!raw) return keys;
+  const {root,value}=keyedValues(raw);
+  const entries=value(root?.['NS.objects']);
+  if(!Array.isArray(entries)) throw Error();
+  for(const entry of entries) {
+    const fields=archiveDictionary(value(entry),value);
+    if(!fields.has('coords_hash')) continue;
+    const key=fields.get('coords_hash');
+    if(!mediaKey(key)) throw Error();
+    keys.add(key);
+  }
+  return keys;
 }
 
 function picture(raw) {
@@ -205,7 +212,10 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
     }
     const parts=[...new Set([title,quote,note].map(s=>s?.trim()).filter(Boolean))];
     const problems=[];
-    const selectionKeys=new Set();
+    let selectionKeys=new Set();
+    let unreadableSelection=false;
+    try {selectionKeys=selectionMedia(highlights);}
+    catch {unreadableSelection=true;}
     let paint,mask,blankPage,rotation;
     const excerpts=excerptsByRow.get(row)??[];
     if(pic) {
@@ -220,13 +230,12 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
       try {
         for(const key of mediaKeys(media)) {
           if(key===paint||key===mask||excerpts.some(excerpt=>excerpt.paint===key)) continue;
-          if(selectionMedia(highlights,key)) selectionKeys.add(key);
-          else problems.push('包含暂未解析的媒体附件');
+          if(!selectionKeys.has(key)) problems.push('包含暂未解析的媒体附件');
         }
       } catch {problems.push('无法读取媒体附件索引');}
     }
-    if(selectionKeys.size) {
-      const reason='原文标记的外观尚未恢复';
+    if(selectionKeys.size || unreadableSelection) {
+      const reason=unreadableSelection ? '无法读取原文标记索引' : '原文标记的外观尚未恢复';
       const last=end||no;
       if(!problems.length && (quote?.trim() || excerpts.length) &&
           Number.isInteger(no) && Number.isInteger(last) && no>=1 && last>=no && last<=document?.pages.length) {
@@ -235,7 +244,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
           const page=document.start+local;
           // Source markings and their cards can reference the same selection.
           // A different style or page range may represent a distinct marking.
-          const selection=highlightStyle && JSON.stringify([page,no,last,highlightStyle,[...selectionKeys].sort()]);
+          const selection=selectionKeys.size && highlightStyle && JSON.stringify([page,no,last,highlightStyle,[...selectionKeys].sort()]);
           const candidates=selection ? reportedSelections.get(selection) : undefined;
           const shared=type===7 && candidates?.at(-1);
           if(shared) {
@@ -244,6 +253,8 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
             continue;
           }
           const issue={page,type:'MarginNote 原文标记',sourceObjectId:id??null,
+            sourceDocument:document.name,sourceDocumentPage:local,
+            ...(highlightStyle ? {sourceStyle:highlightStyle} : {}),
             reason:appearanceIssues ? reason : reason+'，请添加同一学习集按原文档顺序导出的完整批注 PDF'};
           issues.push(issue);
           if(selection && type===256) {

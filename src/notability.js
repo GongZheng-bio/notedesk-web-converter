@@ -520,7 +520,9 @@ export async function importNotability(files, name) {
         item.reviewPattern = review[i] ?? 1;
         tapeCount++;
       }
-      item.line=dashTable[i]?.pattern===1?'dashed':dashTable[i]?.pattern===2?'dotted':'solid';
+      const dash=dashTable[i];
+      item.line=dash?.pattern===1?'dashed':dash?.pattern===2?'dotted':'solid';
+      if (item.line!=='solid' && Object.keys(dash).length===1) item.notabilityDashPattern=dash.pattern;
       pages[page].annotations.push(item);
     }
     for (const index of [...new Set([...slots.keys(),...groups.keys()])].sort((a,b)=>a-b)) flushShapes(index);
@@ -741,6 +743,7 @@ export async function exportNotability(model, {editableText = false, includeReco
     model.notabilityPageWidth<=10000 ? model.notabilityPageWidth : 610;
   const points=[], lengths=[], colors=[], widths=[], styles=[], pressures=[];
   const reviewPattern={};
+  const objectPatterns={};
   const shapeTable={indices:[],kinds:[],shapes:[]};
   const pictures=[], objects=[], widthChanges=[], brushChanges=[], objectEncoding=[], curveIds=[];
   let nativeText=0;
@@ -767,7 +770,9 @@ export async function exportNotability(model, {editableText = false, includeReco
       const pixels=ink.kind==='image' && (ink.opacity??1)===1 &&
         ink.rect[1]>=safeImageTop && ink.rect[1]<page.size[1] && imageSize(ink.bytes);
       const outsidePage=([x,y])=>x<0 || x>page.size[0] || y<0 || y>=page.size[1];
-      const nativeInk=ink.kind==='stroke' && ink.line==='solid' && !ink.airbrush && !ink.behindContent &&
+      const nativeDash=model.sourceFormat==='note' && !ink.dashPattern && !ink.dashPhase && !ink.parallelSpacing && !ink.tapePattern &&
+        ((ink.line==='dashed' && ink.notabilityDashPattern===1) || (ink.line==='dotted' && ink.notabilityDashPattern===2));
+      const nativeInk=ink.kind==='stroke' && (ink.line==='solid' || nativeDash) && !ink.airbrush && !ink.behindContent &&
         ink.notabilityUnknownStyle===undefined &&
         (!ink.blend || ink.notabilityBlendedCurve===true || ink.highlighter===true) &&
         (nativeTape || !ink.tapeRect || ink.tapePattern!=='TAPE_FILL_STYLE_PURE_COLOR') &&
@@ -781,7 +786,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       const filledShape=model.sourceFormat==='starnote' && ink.kind==='shape' &&
         ink.points.every(([x,y])=>x>=0 && x<=page.size[0] && y>=0 && y<page.size[1]) &&
         starShape(ink,scale,top,width);
-      return {ink,objectIndex,text,pixels,nativeInk,nativeShape,filledShape,lift,
+      return {ink,objectIndex,text,pixels,nativeInk,nativeDash,nativeShape,filledShape,lift,
         canLift:text||pixels||nativeInk||!!nativeShape||!!filledShape};
     });
     // Source archive order can put under-content ink after the foreground.
@@ -807,7 +812,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       base.pages[n-1].annotations=planned.filter(entry=>entry.pdf).map(entry=>entry.ink);
       preparedBackgrounds.add(n);
     }
-    for(const {ink,objectIndex,text,pixels,pdf,canLift,lift,filledShape,nativeShape:originalShape} of planned) {
+    for(const {ink,objectIndex,text,pixels,pdf,canLift,lift,nativeDash,filledShape,nativeShape:originalShape} of planned) {
       const trace={page:pageIndex+1,sourcePage:n,modelObject:objectIndex+1,sourceObjectId:ink.sourceId,
         modelKind:ink.kind,method:pdf?'pdf-background':'native-layer',targetObjects:[],appVerification:'not-tested'};
       objectEncoding.push(trace);
@@ -930,6 +935,9 @@ export async function exportNotability(model, {editableText = false, includeReco
         const color=path.color??ink.color, alpha=Math.round((path.opacity??ink.opacity)*255);
         colors.push(...color.slice(1).match(/../g).map(hex=>parseInt(hex,16)),alpha);
         if(review) reviewPattern[styles.length]=1;
+        if(nativeDash && !review) {
+          objectPatterns[styles.length]={pattern:path.notabilityDashPattern};
+        }
         styles.push(curveStyle);
         if (reuseCurve) {
           for (const fraction of nativeCurve.fractions) pressures.push(fraction);
@@ -1055,6 +1063,7 @@ export async function exportNotability(model, {editableText = false, includeReco
     for(let i=0;i<azimuth.length;i+=2) azimuth[i]=1;
     const ink=add({$class:hashClass,
       ...(shapeTable.shapes.length ? {shapes:add(writePlist(shapeTable))} : {}),
+      ...(Object.keys(objectPatterns).length ? {dashStyles:add(writePlist({objectPatterns}))} : {}),
       ...(Object.keys(reviewPattern).length ? {reviewPattern:add(writePlist({reviewPattern}))} : {}),groupsArrays:group([]),bezierPathsDataDictionary:dict({}),
       curvespoints:words(points,true),curvesnumpoints:words(lengths),curvescolors:Uint8Array.from(colors),
       curveswidth:words(widths,true),curvesstyles:Uint8Array.from(styles),curveUUIDs:ids,

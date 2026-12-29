@@ -172,7 +172,7 @@ async function picture(obj) {
 // Only accept a small graphics language. Any unknown command aborts the page
 // before replacing Contents. Each token's byte offset maps to the original stream.
 function* tokens(s) {
-  const token=/%[^\r\n]*|[\x00\t\n\f\r ]+|<([0-9a-fA-F\s]*)>|\((?:[^()\\]|\\[()\\])*\)|\[(?:\s*<[0-9a-fA-F\s]*>(?:[+-]?[0-9.]+)?)*\s*\]|\/?[a-zA-Z0-9_.+*-]+/y;
+  const token=/%[^\r\n]*|[\x00\t\n\f\r ]+|<([0-9a-fA-F\s]*)>|\((?:[^()\\]|\\[()\\])*\)|\[(?:\s*<[0-9a-fA-F\s]*>(?:[+-]?[0-9.]+)?)*\s*\]|\[(?:[\s0-9.+-])*\]|\/?[a-zA-Z0-9_.+*-]+/y;
   let pos=0,count=0;
   while(pos<s.length) {
     const match=token.exec(s);
@@ -284,18 +284,15 @@ async function lift(pdf,page,cache,contentInk) {
     parts.push(bytes,Uint8Array.of(10));
   }
   const bytes=concat(parts),resources=page.node.Resources();
-  // A clipping path changes visibility and object bounds. Keep such pages as
-  // a faithful background until clipping-aware reconstruction is available.
   const commands=new TextDecoder('latin1').decode(bytes);
-  const preserveContent=/(?:^|\s)W(?:\s|$)/.test(commands);
   const annotationCount=page.node.Annots()?.size()??0;
   const scanInk=annotationCount>0&&annotationCount<=5000;
-  if(preserveContent&&!scanInk) return null;
   const resource=(type,key)=>get(get(resources,type),key.slice(1));
   const stack=[],items=[],shows=[],fontOps=[];
 
-  let g={sx:1,sy:1,b:0,c:0,x:0,y:0,alpha:1,fillAlpha:1,ink:'#000000',fill:'#000000',width:1};
-  let args=[],start,textStart=null,shown=false,tm,path=[],simple=true,blocked=false;
+  let g={sx:1,sy:1,b:0,c:0,x:0,y:0,alpha:1,fillAlpha:1,ink:'#000000',fill:'#000000',width:1,dashed:false};
+  let args=[],start,textStart=null,shown=false,tm,path=[],simple=true;
+  let localClip=false,clipPending=false,rectangularPath=false;
   const point=(x,y)=>[g.x+x*g.sx+y*g.c,box.height-g.y-y*g.sy-x*g.b];
   const inside=([x,y])=>x>=0 && y>=0 && x<=box.width && y<box.height;
   // PDF /Rotate turns the entire sheet clockwise. Native frames rotate about
@@ -307,7 +304,7 @@ async function lift(pdf,page,cache,contentInk) {
     return [x,y];
   };
   const add=(item,from,to)=>{
-    if(preserveContent || blocked || (cache.preservePdfText && item.kind==='text')) return;
+    if(localClip || (cache.preservePdfText && item.kind==='text')) return;
     check(items.length<20000);
     if(rotation && item.rect) {
       const [l,t,r,b]=item.rect, w=(r-l)/2,h=(b-t)/2;
@@ -329,11 +326,12 @@ async function lift(pdf,page,cache,contentInk) {
       check(args.length<6); args.push(op); continue;
     }
     const a=args;args=[];
+    if(clipPending && op!=='n') localClip=true;
     const nums=n=>check(a.length===n && a.every(x=>Number.isFinite(x)&&Math.abs(x)<1e7));
     const [x,y,z,t,u,v]=a;
     switch(op) {
-      case 'q': nums(0);check(stack.length<100);stack.push({...g,blocked});break;
-      case 'Q': nums(0);check(stack.length);g=stack.pop();blocked=g.blocked;break;
+      case 'q': nums(0);check(stack.length<100);stack.push({...g});break;
+      case 'Q': nums(0);check(stack.length);g=stack.pop();break;
       case 'cm':
         nums(6);check(!path.length);
         g={...g,x:g.x+g.sx*u+g.c*v,y:g.y+g.b*u+g.sy*v,
@@ -351,12 +349,20 @@ async function lift(pdf,page,cache,contentInk) {
         nums(op.length===1?1:3);check(a.every(n=>n>=0&&n<=1));
         g[op===op.toLowerCase()?'fill':'ink']=hex(a.length===1?[x,x,x]:a);break;
       case 'w': nums(1);g.width=x;break;
-      case 'd': check(a.length===2 && typeof x==='string' && x.startsWith('[') && y===0);break;
+      case 'd': {
+        check(a.length===2 && typeof x==='string' && x.startsWith('[') && Number.isFinite(y));
+        const pattern=x.slice(1,-1).trim();
+        const lengths=pattern ? pattern.split(/\s+/).map(Number) : [];
+        check(lengths.every(n=>Number.isFinite(n)&&n>=0) && (!lengths.length || lengths.some(n=>n>0)));
+        g.dashed=lengths.length>0;
+        break;
+      }
       case 'J': case 'j': case 'M': nums(1);break;
-      case 'm': nums(2);if(path.length>1) simple=false;if(simple) path=[];path.push(point(x,y));break;
+      case 'm': nums(2);rectangularPath=false;if(path.length>1) simple=false;if(simple) path=[];path.push(point(x,y));break;
       case 'l': nums(2);check(path.length);path.push(point(x,y));break;
       case 're':
         nums(4);
+        rectangularPath=!path.length && !!z && !!t && !g.b && !g.c;
         if(path.length) simple=false;
         path.push(point(x,y),point(x+z,y),point(x+z,y+t),point(x,y+t),point(x,y));
         break;
@@ -367,8 +373,17 @@ async function lift(pdf,page,cache,contentInk) {
         break;
       }
       case 'h': nums(0);check(path.length);path.push(path[0]);break;
-      case 'n': nums(0);path=[];simple=true;break;
-      case 'W': case 'W*': nums(0);path=[];simple=true;blocked=true;break;
+      case 'n': nums(0);path=[];simple=true;rectangularPath=false;clipPending=false;break;
+      case 'W': case 'W*': {
+        nums(0);check(path.length && !clipPending);
+        const fullPage=rectangularPath && path.length===5 &&
+          Math.min(path[0][0],path[2][0])<=0 && Math.max(path[0][0],path[2][0])>=box.width &&
+          Math.min(path[0][1],path[2][1])<=0 && Math.max(path[0][1],path[2][1])>=box.height;
+        if(!fullPage && !scanInk) return null;
+        localClip ||= !fullPage;
+        clipPending=true;
+        break;
+      }
       case 'S': case 'B': case 'f': case 'F': case 'b': case 's': case 'f*': case 'B*': case 'b*': {
         nums(0);check(path.length);
         const scale=Math.hypot(g.sx,g.b),width=g.width*scale;
@@ -380,9 +395,9 @@ async function lift(pdf,page,cache,contentInk) {
             check(contentInk.size<20000);
             contentInk.add(pathKey(path.map(display)));
           }
-          if(!preserveContent) add(stroke(path,path.map(()=>width),g.ink,g.alpha),at,end);
+          if(!g.dashed) add(stroke(path,path.map(()=>width),g.ink,g.alpha),at,end);
         }
-        path=[];simple=true;break;
+        path=[];simple=true;rectangularPath=false;clipPending=false;break;
       }
       case 'BT': nums(0);check(textStart===null);textStart=at;shown=false;tm=null;break;
       case 'Tf': check(a.length===2&&x.startsWith('/')&&y>0);g.font=resource('Font',x);g.fontOp={key:x,start,end};fontOps.push(g.fontOp);g.size=y;break;
@@ -455,7 +470,8 @@ async function lift(pdf,page,cache,contentInk) {
     }
   }
   check(!stack.length && !args.length && textStart===null);
-  return {items,bytes,resources,shows,fontOps,annotationCount};
+  // A local clip can change what would be visible after moving content above the paper.
+  return localClip || clipPending ? null : {items,bytes,resources,shows,fontOps,annotationCount};
 }
 
 function applyContentLift(pdf,page,cache,plan,coincident) {
