@@ -91,18 +91,28 @@ function linkedExcerpts(raw,note) {
 
 function selectionMedia(raw) {
   const keys=new Set();
-  if(!raw) return keys;
+  const textPages=new Set();
+  if(!raw) return {keys,textPages};
   const {root,value}=keyedValues(raw);
   const entries=value(root?.['NS.objects']);
   if(!Array.isArray(entries)) throw Error();
   for(const entry of entries) {
     const fields=archiveDictionary(value(entry),value);
+    if(fields.has('textSelLst')) {
+      const list=value(fields.get('textSelLst')?.['NS.objects']);
+      if(!Array.isArray(list)) throw Error();
+      for (const item of list) {
+        const page=archiveDictionary(value(item),value).get('pageNo');
+        if (!Number.isInteger(page) || page<1) throw Error();
+        textPages.add(page);
+      }
+    }
     if(!fields.has('coords_hash')) continue;
     const key=fields.get('coords_hash');
     if(!mediaKey(key)) throw Error();
     keys.add(key);
   }
-  return keys;
+  return {keys,textPages};
 }
 
 function picture(raw) {
@@ -212,9 +222,9 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
     }
     const parts=[...new Set([title,quote,note].map(s=>s?.trim()).filter(Boolean))];
     const problems=[];
-    let selectionKeys=new Set();
+    let selectionKeys=new Set(), textPages=new Set();
     let unreadableSelection=false;
-    try {selectionKeys=selectionMedia(highlights);}
+    try {({keys:selectionKeys,textPages}=selectionMedia(highlights));}
     catch {unreadableSelection=true;}
     let paint,mask,blankPage,rotation;
     const excerpts=excerptsByRow.get(row)??[];
@@ -234,13 +244,20 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
         }
       } catch {problems.push('无法读取媒体附件索引');}
     }
-    if(selectionKeys.size || unreadableSelection) {
+    if(selectionKeys.size || textPages.size || unreadableSelection) {
       const reason=unreadableSelection ? '无法读取原文标记索引' : '原文标记的外观尚未恢复';
       const last=end||no;
-      if(!problems.length && (quote?.trim() || excerpts.length) &&
+      const textOnly=textPages.size>0 && !selectionKeys.size;
+      if(!problems.length && (quote?.trim() || excerpts.length || textOnly) &&
           Number.isInteger(no) && Number.isInteger(last) && no>=1 && last>=no && last<=document?.pages.length) {
+        if (textOnly && [...textPages].some(page=>page<no || page>last)) {
+          unresolvedCards.push({page:sourcePage(book,no),type:'MarginNote 原文标记',sourceObjectId:id??null,
+            reason:'文字选区页码超出卡片记录的原文页范围，无法确认对应的 PDF 页'});
+          continue;
+        }
         const issues=appearanceIssues??unresolvedCards;
         for(let local=no;local<=last;local++) {
+          if (textOnly && !textPages.has(local)) continue;
           const page=document.start+local;
           // Source markings and their cards can reference the same selection.
           // A different style or page range may represent a distinct marking.

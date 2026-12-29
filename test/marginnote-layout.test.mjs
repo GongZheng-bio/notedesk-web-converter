@@ -10,6 +10,8 @@ import {concat,unzip,zipStore} from '../src/archive.js';
 import {field} from '../src/wire.js';
 import {convert} from '../src/converter.js';
 import {exportGoodNotes} from '../src/goodnotes.js';
+import {importStarNote} from '../src/starnote.js';
+import {readPdf,samePdfPage} from '../src/pdf.js';
 
 test('MarginNote reopens exported PDF pages without duplicating unchanged cards',async()=>{
   const text=value=>({kind:'text',text:value,rect:[10,20,110,45],fontSize:14,
@@ -206,6 +208,9 @@ test('MarginNote keeps the saved blank excerpt and its original ink together',as
   const expandedPaper=expandedSource.pages[0].paper.pdf;
   await assert.rejects(convert(source,'pdf',{appearancePdf:new Blob([await expandedPaper.save()])}),error=>
     error.objectIssue?.page===1 && /与原底图相同/.test(error.message));
+  expandedPaper.getPage(0).drawRectangle({x:20,y:240,width:75,height:12});
+  await assert.rejects(convert(source,'goodnotes',{appearancePdf:new Blob([await expandedPaper.save()])}),error=>
+    error.objectIssue?.page===1 && /无法确认.*是否包含留白笔迹/.test(error.message));
   const companion=await PDFDocument.load(files.get('sample.pdf'));
   companion.getPage(0).drawRectangle({x:20,y:30,width:75,height:12});
   const appearancePdf=new Blob([await companion.save()]);
@@ -213,6 +218,11 @@ test('MarginNote keeps the saved blank excerpt and its original ink together',as
   assert.equal(report.appearancePages[0].retainedBlankInk,1);
   assert.equal(report.nativeObjects.stroke,1);
   assert.equal(report.readbackVerification.status,'passed');
+  assert.equal(report.objectTraceCoverage.status,'complete');
+  assert.equal(report.readbackVerification.matchedStrokeRecords,1);
+  assert.equal(report.pdfBackgroundObjects,2);
+  const [strokeTrace]=report.objectEncoding.filter(trace=>trace.page===1 && trace.modelKind==='stroke');
+  assert.equal(strokeTrace.archiveReadback,'native-records-matched');
   db.run('DELETE FROM ZBOOKNOTE WHERE ZNOTEID=?',['drawing']);
   db.run('DELETE FROM ZBOOKNOTE WHERE ZNOTEID=?',['selection']);
   files.set('notes.marginnotes',db.export());db.close();
@@ -259,7 +269,19 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   original.addPage([200,300]).drawText('Excerpt');original.addPage([300,200]).drawText('Other page');
   const originalBytes=await original.save();
   const file=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
+  const textSelection=writePlist({$objects:['$null',{'NS.objects':[new UID(2)]},
+    {'NS.keys':['textSelLst'],'NS.objects':[new UID(3)]},
+    {'NS.objects':[new UID(4)]},{'NS.keys':['pageNo','rect'],'NS.objects':[1,'{{10, 20}, {100, 12}}']}],
+    $top:{root:new UID(1)}});
+  db.run("DELETE FROM ZBOOKNOTE WHERE ZNOTEID='selection'");
+  db.run('UPDATE ZBOOKNOTE SET ZHIGHLIGHTS=?',[textSelection]);
+  const textOnlyFile=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
   db.close();
+  await assert.rejects(convert(textOnlyFile,'goodnotes'),error=>{
+    assert.deepEqual(error.report.failureObjects.map(({page,type,sourceObjectId})=>[page,type,sourceObjectId]),
+      [[1,'MarginNote 原文标记','card']]);
+    return true;
+  });
   await assert.rejects(convert(file,'pdf'),error=>{
     assert.match(error.message,/原文标记的外观尚未恢复.*完整批注 PDF/);
     assert.deepEqual(error.report.failureObjects.map(({page,type,sourceObjectId})=>[page,type,sourceObjectId]),
@@ -279,6 +301,12 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([await companion.save()])}),error=>
     error.objectIssue?.page===1 && /与原底图相同/.test(error.message));
   companion.getPage(0).drawRectangle({x:10,y:20,width:100,height:12,opacity:0.25});
+  const textOnly=await convert(textOnlyFile,'starnote',{appearancePdf:new Blob([await companion.save()])});
+  assert.equal(textOnly.report.readbackVerification.status,'passed');
+  assert.deepEqual(textOnly.report.appearancePages.map(page=>page.page),[1]);
+  const restored=await importStarNote(await unzip(textOnly.bytes),'sample');
+  const {paper}=restored.pages[1];
+  assert.ok(await samePdfPage({pdf:await readPdf(originalBytes),index:1},paper.pdf,paper.index));
   await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([await companion.save()])}),error=>
     error.objectIssue?.page===2 && /与原底图相同/.test(error.message));
   companion.getPage(1).drawRectangle({x:15,y:30,width:75,height:12,opacity:0.25});

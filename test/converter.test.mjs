@@ -11,7 +11,7 @@ import {exportFreeNotes,importFreeNotes} from '../src/freenotes.js';
 import {exportGoodNotes,importGoodNotes} from '../src/goodnotes.js';
 import {exportNotability,importNotability} from '../src/notability.js';
 import {PlistReal, readPlist, writePlist, UID} from '../src/plist.js';
-import {field,packet,pairs,real,Wire} from '../src/wire.js';
+import {field,packet,pairs,real,records,Wire} from '../src/wire.js';
 import {gzipSync,gunzipSync,inflateSync} from 'node:zlib';
 import {exportMarginNote,importMarginNote} from '../src/marginnote.js';
 import {importStarNote} from '../src/starnote.js';
@@ -283,6 +283,34 @@ test('Goodnotes rejects a paper-only companion scaled from a full-size template'
       assert.equal(error.report.failureObjects[0].type,'Goodnotes 胶带');
       return true;
     },target);
+  }
+});
+
+test('Goodnotes rejects an adjacent original PDF page substituted for a tape page',async()=>{
+  const paper=await PDFDocument.create();
+  paper.addPage([200,300]).drawText('First page');
+  paper.addPage([200,300]).drawText('Second page');
+  const tape={...stroke([[20,60],[100,60]],[18,18],'#ff9f49',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const model=documentModel('Distinct backgrounds',[
+    sheet([200,300],{pdf:paper,index:0},[tape]),sheet([200,300],{pdf:paper,index:1}),
+  ]);
+  const {bytes}=await exportGoodNotes(model,{nativeTape:true});
+  const source=new File([bytes],'Distinct backgrounds.goodnotes');
+  const reopened=await importGoodNotes(await unzip(bytes),model.name);
+  const backgrounds={...reopened,pages:reopened.pages.map(page=>({...page,annotations:[]}))};
+  const swapped=await makePdf(backgrounds,[2,1],6/11);
+  const companion=await readPdf(await makePdf(backgrounds,[1,2],6/11));
+  companion.getPage(0).drawRectangle({x:12,y:18,width:60,height:12});
+  const appearancePdf=new Blob([await companion.save()]);
+  for (const target of ['note','starnote']) {
+    await assert.rejects(convert(source,target,{appearancePdf:new Blob([swapped])}),error=>{
+      assert.equal(error.objectIssue?.page,1);
+      assert.match(error.message,/第 2 页的底图相同，请核对页序/);
+      return true;
+    });
+    const {report}=await convert(source,target,{appearancePdf});
+    assert.deepEqual(report.appearancePages.map(page=>page.page),[1]);
+    assert.equal(report.readbackVerification.status,'passed');
   }
 });
 
@@ -942,11 +970,91 @@ for(const a of Object.keys(formats)) {
 const writers={marginpkg:exportMarginNote,hinote:exportHiNote,freenotes:exportFreeNotes,
   goodnotes:exportGoodNotes,note:exportNotability,starnote:exportStarNote};
 
-for(const [kind,write] of Object.entries(writers)) test(kind+' same-format PDF background round trip',async()=>{
+test('Goodnotes same-format round trip retains native tape with its original path and fields',async()=>{
+  const tape={...stroke([[20,30],[100,35]],[12,12],'#885533',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const fixture=await exportGoodNotes(documentModel('Tape',[sheet([200,300],null,[tape])]),{nativeTape:true});
+  const file=new File([fixture.bytes],'Tape.goodnotes');
+  const [before]=(await importGoodNotes(await unzip(fixture.bytes),'Tape')).pages[0].annotations;
+  const {bytes,report}=await convert(file,'goodnotes',{roundTrip:true});
+  const [after]=(await importGoodNotes(await unzip(bytes),'Tape')).pages[0].annotations;
+  assert.equal(report.readbackVerification.matchedNativeObjectKinds.tape,1);
+  assert.equal(report.objectEncoding[0].targetObjects[0].nativeBrushReused,true);
+  assert.deepEqual(after.goodnotesTapeFields,before.goodnotesTapeFields);
+  assert.deepEqual(after.points,before.points);
+  assert.equal(after.width,before.width);
+  await assert.rejects(convert(file,'note'),/Goodnotes 胶带.*配套 PDF/);
+  const files=await unzip(fixture.bytes);
+  const pagePath=[...files.keys()].find(path=>path.startsWith('notes/'));
+  const [header,record]=records(files.get(pagePath));
+  const native=new Wire(record).sub(7);
+  // A tape marker must take precedence over an inconsistent pencil tool code.
+  const mixed=concat([field(1,native.text(1)),field(3,5),
+    ...[2,4,6,7,9,15,20].flatMap(key=>native.all(key).map(data=>field(key,data))),field(21,24)]);
+  files.set(pagePath,concat([packet(header),packet(field(7,mixed))]));
+  const mixedFile=new File([zipStore([...files])],'Mixed brush.goodnotes');
+  await assert.rejects(convert(mixedFile,'note'),error=>{
+    assert.equal(error.report.failureObjects[0].page,1);
+    assert.equal(error.report.failureObjects[0].type,'Goodnotes 胶带');
+    assert.equal(error.report.failureObjects[0].sourceObjectId,before.sourceId);
+    return true;
+  });
+});
+
+test('Goodnotes retains a translucent native fill above overlapping tape',async()=>{
+  const tape={...stroke([[20,30],[100,35]],[12,12],'#885533',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const fixture=await exportGoodNotes(documentModel('Fill and tape',[sheet([200,300],null,[tape])]),{nativeTape:true});
+  const files=await unzip(fixture.bytes);
+  const pagePath=[...files.keys()].find(path=>path.startsWith('notes/'));
+  const rows=records(files.get(pagePath));
+  const id='00000000-0000-4000-8000-000000000009';
+  const point=([x,y])=>pairs(x,y);
+  const vertices=[[24,20],[80,20],[80,50],[24,50]];
+  const geometry=field(1,concat(vertices.map(xy=>field(1,point(xy)))));
+  const box=concat([field(1,point(vertices[0])),field(2,point([56,30]))]);
+  const fill=concat([real(1,.2),real(2,.4),real(3,.8),real(4,.25)]);
+  rows.push(field(1,id),field(9,concat([field(1,id),field(2,box),field(4,geometry),field(7,fill),field(18,24)])));
+  files.set(pagePath,concat(rows.map(packet)));
+  const {bytes,report}=await convert(new File([zipStore([...files])],'Fill and tape.goodnotes'),'goodnotes',{roundTrip:true});
+  const [page]=(await importGoodNotes(await unzip(bytes),'Fill and tape')).pages;
+  assert.deepEqual(page.annotations.map(item=>item.brush??item.kind),['tape','shape']);
+  assert.deepEqual(page.annotations[1].points,vertices);
+  assert.equal(page.annotations[1].fillOpacity,.25);
+  assert.equal(report.nativeObjects.shape,1);
+  assert.equal(report.nativeObjects.tape,1);
+  assert.equal(report.pdfBackgroundObjects,0);
+  const source=await importGoodNotes(files,'Fill and tape');
+  const exported=await unzip(bytes);
+  const exportedPath=[...exported.keys()].find(path=>path.startsWith('notes/'));
+  const exportedRows=records(exported.get(exportedPath));
+  const shapeRecord=exportedRows.findIndex((row,index)=>index%2===1 && new Wire(row).data(9).length);
+  assert.notEqual(shapeRecord,-1);
+  const shape=new Wire(exportedRows[shapeRecord]).sub(9);
+  const tampered=concat([field(1,shape.text(1)),...shape.all(2).map(data=>field(2,data)),
+    field(4,shape.data(4)),field(7,concat([real(1,.2),real(2,.4),real(3,.8),real(4,.5)])),
+    field(15,shape.data(15)),field(18,24)]);
+  exportedRows[shapeRecord]=field(9,tampered);
+  exported.set(exportedPath,concat(exportedRows.map(packet)));
+  await assert.rejects(verifyExportReadback(zipStore([...exported]),'goodnotes',source.name,source,
+    report.objectEncoding,report.pdfBackgrounds),error=>{
+    assert.equal(error.objectIssues.length,1);
+    const [issue]=error.objectIssues;
+    assert.equal(issue.page,1);
+    assert.equal(issue.sourceObjectId,id);
+    assert.equal(issue.targetObjectId,shape.text(1));
+    assert.match(issue.reason,/填色图形的原生字段与源记录不一致/);
+    return true;
+  });
+});
+
+for(const kind of Object.keys(writers)) test(kind+' same-format PDF background round trip',async()=>{
   const source=await convert(new File([await matrixPdf],'round-trip.pdf'),kind);
-  const model=await readers[kind](await unzip(source.bytes),'round-trip');
-  const result=await write(model);
-  await checkMatrixPaper(kind,result.bytes??result);
+  const file=new File([source.bytes],outputName('round-trip.pdf',kind,new Set()));
+  assert.ok(!targets(kind).includes(kind));
+  const result=await convert(file,kind,{roundTrip:true});
+  assert.equal(result.report.source,kind);
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.equal(result.report.objectTraceCoverage.status,'complete');
+  await checkMatrixPaper(kind,result.bytes);
 });
 
 for(const [kind,write] of Object.entries({...writers,pdf:model=>makePdf(model)})) {
@@ -990,11 +1098,12 @@ test('original PDF reuse requires every original page in its original position',
 
 test('PDF same-format PDF background round trip',async()=>{
   const source=await matrixPdf;
-  const pdf=await readPdf(source);
-  const model=documentModel('round-trip',pdf.getPages().map((page,index)=>sheet(pageSize(page),{pdf,index,originalBytes:source})),source);
-  const result=await makePdf(model);
-  await checkMatrixPaper('pdf',result);
-  assert.deepEqual(result,source);
+  const file=new File([source],'round-trip.pdf');
+  await assert.rejects(convert(file,'pdf'),/暂不支持此转换方向/);
+  const {bytes,report}=await convert(file,'pdf',{roundTrip:true});
+  assert.equal(report.readbackVerification.status,'passed');
+  await checkMatrixPaper('pdf',bytes);
+  assert.deepEqual(bytes,source);
 });
 
 test('readback fails when an exported source PDF background has no mapping',async()=>{
@@ -1529,6 +1638,25 @@ test('FreeNotes uses the supplied PDF for highlighted text without flattening ot
       return true;
     },target);
   }
+});
+
+test('FreeNotes rejects an adjacent original PDF page substituted for a text page',async()=>{
+  const size=[321,456];
+  const original=await PDFDocument.create();
+  original.addPage(size).drawText('First page');
+  original.addPage(size).drawText('Second page');
+  const text={kind:'text',text:'Page header',fontSize:18,fontKey:'Helvetica',rect:[20,1,175,40]};
+  const model=documentModel('Distinct FreeNotes backgrounds',[
+    sheet(size,{pdf:original,index:0},[text]),sheet(size,{pdf:original,index:1}),
+  ]);
+  const {bytes}=await exportFreeNotes(model);
+  const source=new File([bytes],'Distinct backgrounds.freenotes');
+  const swapped=await makePdf({...model,pages:model.pages.map(page=>({...page,annotations:[]}))},[2,1]);
+  await assert.rejects(convert(source,'note',{appearancePdf:new Blob([swapped])}),error=>{
+    assert.equal(error.objectIssue?.page,1);
+    assert.match(error.message,/第 2 页的底图相同，请核对页序/);
+    return true;
+  });
 });
 
 test('FreeNotes to Notability keeps safe text native when other pages need their original PDF appearance',async()=>{

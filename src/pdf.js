@@ -101,6 +101,21 @@ export async function sameNotebookPaper(page, right, rightIndex, options) {
   return samePdfPage({pdf:normalized,index:0},right,rightIndex,options);
 }
 
+export async function rejectAdjacentCompanionPaper(pdf,index,pageCount,paperAt) {
+  for (const neighbor of [index-1,index+1]) {
+    if (neighbor<0 || neighbor>=pageCount) continue;
+    const page=paperAt(neighbor);
+    const paper=page?.paper;
+    if (!paper?.pdf || isBlankPdfContent(paper.pdf.getPage(paper.index))) continue;
+    // Some in-memory pages cannot be isolated for comparison until saved.
+    // An inconclusive neighbor comparison is not evidence of a page swap.
+    const matches=await sameNotebookPaper(page,pdf,index,{ignoreLinkAnnotations:true}).catch(()=>false);
+    if (matches) {
+      throw Error('提供的 PDF 对应页与原笔记第 '+(neighbor+1)+' 页的底图相同，请核对页序');
+    }
+  }
+}
+
 export async function samePdfPage(left, right, rightIndex, {ignoreLinkAnnotations=false}={}) {
   const isolate = async (source, index) => {
     let pdf = await PDFDocument.create();

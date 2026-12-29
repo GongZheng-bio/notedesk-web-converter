@@ -10,7 +10,7 @@ import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipCompact} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
 import {dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
-import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, sameBytes, samePdfApartFromInfo, sameNotebookPaper, samePdfPage} from './pdf.js';
+import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, rejectAdjacentCompanionPaper, sameBytes, samePdfApartFromInfo, sameNotebookPaper, samePdfPage} from './pdf.js';
 
 function templateBytes() {
   const raw=atob(freeNotesTextTemplate), bytes=new Uint8Array(raw.length);
@@ -960,6 +960,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   const appearanceIssues = [];
   const appearancePages = [];
   const appearanceSourceAnnotations = new Map();
+  const originalAppearancePapers = new Map();
   const warnings = new Set();
   const erasureRecovery=[];
   let foldedAppearancePdf;
@@ -1386,6 +1387,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         }
         appearanceIssues.splice(firstIssue);
         appearanceSourceAnnotations.set(pageNumber,page.annotations);
+        originalAppearancePapers.set(index,{size,paper});
         appearancePages.push({page:pageNumber,objects,foldedAnnotations:foldedAnnotationCount>0,
           parsedObjects:annotations.map(({item},index)=>({object:index+1,kind:item.kind,
             sourceObjectId:item.sourceId??null})),
@@ -1399,6 +1401,14 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   }
   try {
     for (const raw of entries) await readPage(raw);
+    for (const {page} of appearancePages) {
+      try {
+        await rejectAdjacentCompanionPaper(appearancePdf,page-1,pages.length,index=>
+          originalAppearancePapers.get(index)??pages[index]);
+      } catch (error) {
+        throw objectFailure(page,'FreeNotes 手写 PDF',error.message);
+      }
+    }
   } catch (error) {
     const issues = [...appearancePages.flatMap(page => page.objects), ...appearanceIssues];
     if (issues.length) error.objectIssues = error.objectIssue ? [...issues, error.objectIssue] : issues;
