@@ -998,6 +998,39 @@ test('StarNote keeps transparent geometry fill with or without an outline', asyn
   assert.equal((operators.match(/0\.12549019607843137 0\.5019607843137255 0\.8784313725490196 rg/g)??[]).length,2);
 });
 
+test('StarNote round trip keeps a filled dashed rounded rectangle as one native object',async()=>{
+  const box={left:40,top:50,right:240,bottom:170};
+  const info=field(1,concat([field(12,jsonBytes({pageInfoMap:{p:{width:400,height:400}}})),
+    field(20,jsonBytes({pageNameList:['p']}))]));
+  const collection={version:4,universalShapeType:'round_rectangle',features:[{
+    geometry:{type:'MultiPoint',coordinates:[[40,50],[240,170]]},
+    properties:{subType:'RoundRectangle',strokeAttr:{enableColor:true,width:4,color:0xff102030},
+      fillAttr:{enableColor:true,color:0x804080a0},lineStyle:{dashLineIntervals:[12,12],phase:0}},
+  }]};
+  const row=field(1,concat([field(1,'dashed-box'),field(12,40),field(7,jsonBytes(box)),
+    field(20,jsonBytes({featureCollection:JSON.stringify(collection)}))]));
+  const bytes=zipStore([['doc/note/pb/note_info',info],['doc/shape/p#r#1.zip',zipStore([['rows',row]])]]);
+  const original=await importStarNote(await unzip(bytes),'Dashed box');
+  const output=await convert(new File([bytes],'Dashed box.note'),'starnote',{roundTrip:true});
+  const reopened=await importStarNote(await unzip(output.bytes),'Dashed box');
+  assert.equal(output.report.readbackVerification.status,'passed');
+  assert.equal(output.report.nativeObjects.shape,1);
+  assert.equal(output.report.pdfLayerObjects,0);
+  assert.equal(reopened.sourceObjects.filter(item=>item.sourceType===40).length,1);
+  const before=original.pages[0].annotations, after=reopened.pages[0].annotations;
+  assert.ok(before.length>1);
+  assert.deepEqual(after.map(item=>item.points),before.map(item=>item.points));
+  assert.equal(after[0].fillOpacity,128/255);
+  const traces=output.report.objectEncoding;
+  const components=traces.filter(item=>item.method==='native-shape-component');
+  assert.equal(components.length,before.length-1);
+  assert.ok(components.every(item=>item.archiveReadback==='native-parent-record-matched'));
+  const changed=traces.map(item=>item===components[0] ? {...item,partOfTargetObjectId:'wrong-shape'} : item);
+  const {verifyExportReadback}=await import('../src/converter.js');
+  await assert.rejects(verifyExportReadback(output.bytes,'starnote',original.name,original,changed,output.report.pdfBackgrounds),
+    error=>error.objectIssues?.some(issue=>issue.kind==='shape-component' && issue.targetObjectId==='wrong-shape'));
+});
+
 test('StarNote writes a filled triangle and an outlined rectangle as independent geometry records', async () => {
   const {exportStarNote}=await import('../src/starnote-export.js');
   const {stroke}=await import('../src/model.js');
@@ -1047,7 +1080,30 @@ test('StarNote writes a filled triangle and an outlined rectangle as independent
   assert.equal((operators.match(/0\.12549019607843137 0\.25098039215686274 0\.5019607843137255 rg/g)??[]).length,2);
   const pencil={...rectangle,brush:'pencil',starGeometry:undefined,closed:false};
   await assert.rejects(exportStarNote(documentModel('unsafe',[sheet([100,100],null,[pencil,unsupported])])),
-    {objectIssue:{page:1,type:'stroke',object:1,sourceObjectId:pencil.id,reason:'无法在合入 PDF 底图时保留此对象的外观或层级'}});
+    {objectIssue:{page:1,type:'stroke',object:1,sourceObjectId:pencil.id,overlappingModelObject:2,
+      reason:'无法在合入 PDF 底图时保留此对象的外观或层级'}});
+});
+
+test('StarNote writes circles and axis-aligned ellipses as native shapes and retains rotated ellipses in PDF',async()=>{
+  const {verifyExportReadback}=await import('../src/converter.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const points=(cx,rx,ry,rotation=0)=>Array.from({length:48},(_,i)=>{
+    const angle=i*Math.PI/24;
+    const x=rx*Math.cos(angle), y=ry*Math.sin(angle);
+    return [cx+x*Math.cos(rotation)-y*Math.sin(rotation),40+x*Math.sin(rotation)+y*Math.cos(rotation)];
+  });
+  const circle={kind:'shape',shapeType:'circle',closed:true,points:points(24,10,10),width:0.2,color:'#102030',opacity:1};
+  const oval={...circle,shapeType:'ellipse',points:points(65,14,8),fill:'#405060',fillOpacity:128/255};
+  const rotated={...oval,points:points(110,14,8,Math.PI/6)};
+  const model=documentModel('Ellipse calibration',[sheet([140,90],null,[circle,oval,rotated])]);
+  const out=await exportStarNote(model);
+  assert.deepEqual(out.objectEncoding.map(item=>item.method),['native-layer','native-layer','pdf-layer']);
+  const [page]=(await importStarNote(await unzip(out.bytes),model.name)).pages;
+  assert.deepEqual(page.annotations.map(item=>item.starGeometry),['circle','oval']);
+  const {shapeComparison}=await verifyExportReadback(out.bytes,'starnote',model.name,model,out.objectEncoding,out.pdfBackgrounds);
+  assert.equal(shapeComparison.comparedRecords,2);
+  assert.equal(shapeComparison.geometryMismatches,0);
+  assert.equal(shapeComparison.attributeMismatches,0);
 });
 
 test('StarNote reads back an unfilled native line as type 40 geometry',async()=>{
@@ -1068,6 +1124,9 @@ test('StarNote reads back an unfilled native line as type 40 geometry',async()=>
   assert.equal(comparison.comparedRecords,1);
   assert.equal(comparison.geometryMismatches,0);
   assert.equal(comparison.attributeMismatches,0);
+  const roundTrip=await convert(new File([out.bytes],'Line.note'),'starnote',{roundTrip:true});
+  const reread=await importStarNote(await unzip(roundTrip.bytes),model.name);
+  assert.deepEqual(reread.pages[0].annotations[0].starNativeGeometry.fields,actual.starNativeGeometry.fields);
 });
 
 test('StarNote to Notability preserves native polygon fill, border and layer order',async()=>{
@@ -1275,7 +1334,7 @@ test('StarNote keeps a distant editable text box above a PDF fallback without ch
   const overlapping={...text,rect:[15,84,120,108]};
   await assert.rejects(exportStarNote(documentModel('Overlapping text',[
     sheet([200,200],null,[overlapping,highlight]),
-  ])),{objectIssue:{page:1,type:'text',object:1,sourceObjectId:null,
+  ])),{objectIssue:{page:1,type:'text',object:1,sourceObjectId:null,overlappingModelObject:2,
     reason:'无法在合入 PDF 底图时保留此对象的外观或层级'}});
   const wrapped={...text,rect:[15,84,55,108],wrappingWidth:120};
   const nearWrap=stroke([[110,100],[150,100]],[2,2],'#ffff00',.5,true);
@@ -1405,11 +1464,27 @@ test('StarNote re-encodes its own tags and tape as single native records',async(
   assert.equal(tagRead.sourceId,plateRead.sourceId);
   const verify=traces=>verifyExportReadback(out.bytes,'starnote','Native objects',original,traces,out.pdfBackgrounds);
   const readback=await verify(out.objectEncoding);
+  assert.equal(readback.verifiedNativeTapePaths,1);
   assert.equal(readback.matchedNativeObjectKinds.tape,1);
   assert.equal(readback.matchedNativeObjectKinds.tag,1);
   assert.equal(readback.matchedNativeObjectKinds.total,2);
   await assert.rejects(verify([tapeTrace,{...plateTrace,partOfTargetObjectId:tapeRead.sourceId},tagTrace]),
     error=>error.objectIssues?.some(issue=>issue.page===1 && issue.kind==='tag-component'));
+  const changed=await unzip(out.bytes);
+  const changedPath=[...changed.keys()].find(path=>path.includes('/shape/'));
+  const [[changedEntry,changedRaw]]=await unzip(changed.get(changedPath));
+  const changedRows=new Wire(changedRaw).all(1).map(bytes=>{
+    const row=new Wire(bytes);
+    if (row.num(12)!==39) return field(1,bytes);
+    const movedBox=jsonBytes({left:55,top:100,right:365,bottom:190});
+    const style=jsonBytes({repo:{KEY_NEW_SUB_SHAPE_TYPE:1,KEY_TAPE_FILL_STYLE:'TAPE_FILL_STYLE_BIAS'}});
+    // The reader uses the first occurrence of each of these fields.
+    return field(1,concat([field(7,movedBox),field(24,style),bytes]));
+  });
+  changed.set(changedPath,zipStore([[changedEntry,concat(changedRows)]]));
+  await assert.rejects(verifyExportReadback(zipStore([...changed]),'starnote',original.name,original,out.objectEncoding,out.pdfBackgrounds),
+    error=>error.objectIssues?.some(issue=>issue.page===1 && issue.kind==='tape' &&
+      issue.changedFields?.includes('box') && issue.changedFields.includes('properties')));
 });
 
 test('Goodnotes to StarNote reports a tape whose appearance cannot be recovered',async()=>{
@@ -1908,6 +1983,21 @@ test('StarNote recognition uses glyph color and strips device paths from font na
   const items=model.pages[0].annotations;
   assert.deepEqual(items.map(a=>a.color),['#b33333','#2b4faf','#000000']);
   assert.ok(items.every(a=>a.fontKey==='测试楷体' && a.opacity===1));
+  const source=new File([zipStore([...new Map([
+    ['doc/note/pb/note_info',info],
+    ['doc/shape/p#key#1.zip',zipStore([['p',concat([glyph('red',0xffb33333),glyph('blue',0xff2b4faf),glyph('default',0)])]])],
+  ])])],'Recognition.note');
+  const output=await convert(source,'starnote',{roundTrip:true});
+  const reopened=await importStarNote(await unzip(output.bytes),'Recognition');
+  assert.equal(output.report.readbackVerification.status,'passed');
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.sourceType),[48,48,48]);
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.starRecognition),items.map(item=>item.starRecognition));
+  assert.equal(output.report.readbackVerification.verifiedNativeRecognitionRecords,3);
+  assert.deepEqual(output.report.recognitionText.items.map(item=>item.method),Array(3).fill('native-recognition'));
+  assert.ok(!output.report.warnings.some(message=>message.includes('转为普通文本')));
+  const notes=await convert(source,'goodnotes');
+  assert.equal(notes.report.recognitionText.ordinaryText,3);
+  assert.ok(notes.report.warnings.some(message=>message.includes('3 个手写识别文字对象转为普通文本')));
 });
 
 test('StarNote scaled text decodes spaces and uses the local font scale only once',async()=>{

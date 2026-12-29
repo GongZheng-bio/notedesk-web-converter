@@ -546,6 +546,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       sourceObjectId:trace.sourceObjectId,targetObjectId:item.targetObjectId,
       ...(expectedBrushCode===undefined ? {} : {expectedBrushCode}),
       ...(item.nativeBrushReused ? {nativeBrushReused:true} : {}),
+      ...(item.starGeometryParts ? {starGeometryParts:item.starGeometryParts} : {}),
+      ...(item.nativeRecognitionReused ? {nativeRecognitionReused:true} : {}),
       ...(item.nativeFillReused ? {nativeFillReused:true} : {}),
       ...(item.nativeErasureReused ? {nativeErasureReused:true} : {}),
       ...(item.nativeTapeStyleReused ? {nativeTapeStyleReused:true} : {}),
@@ -560,6 +562,13 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   if (invalidRecords.length) throw Object.assign(Error('导出记录缺少目标对象 ID'),{objectIssues:invalidRecords});
   const trackedStrokes=trackedObjects.filter(item=>['stroke','shape'].includes(item.kind));
   const tagComponents=objectEncoding?.filter(trace=>trace.method==='native-tag-component')??[];
+  const shapeComponents=new Map();
+  for (const trace of objectEncoding??[]) {
+    if (trace.method!=='native-shape-component') continue;
+    const key=JSON.stringify([trace.page,trace.partOfTargetObjectId]);
+    if (!shapeComponents.has(key)) shapeComponents.set(key,[]);
+    shapeComponents.get(key).push(trace);
+  }
   const objectsByPage=trackedObjects.length ? restored.pages.map(page=>{
     const byId=new Map();
     for (const item of page.annotations) {
@@ -586,6 +595,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   const matchedTags=new Map();
   const nativeObjectComparison={compared:0,attributeDifferences:[],textStyleEncodingDifferences:[],textContainerPadding:[],textFramePrecision:[],plannedTextFrameChanges:[]};
   let verifiedNativeTapePaths=0;
+  let verifiedNativeRecognitionRecords=0;
   let verifiedFreeNotesFullPageTexts=0;
   for (const record of trackedObjects) {
     if (['stroke','shape','card'].includes(record.kind)) continue;
@@ -619,6 +629,16 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     matchedTargetObjects[record.kind]=(matchedTargetObjects[record.kind]??0)+1;
     const sourcePage=model.pageOrder?.[record.page-1]??record.page;
     const original=model.pages[sourcePage-1]?.annotations[record.modelObject-1];
+    if (record.nativeRecognitionReused) {
+      const before=original?.starRecognition, after=actual.starRecognition;
+      if (!before || !after || (before.color>>>0)!==(after.color>>>0) || (before.inkColor>>>0)!==(after.inkColor>>>0) ||
+          before.fields.length!==after.fields.length || before.fields.some(([key,bytes],index)=>
+            key!==after.fields[index][0] || !sameBytes(bytes,after.fields[index][1]))) {
+        objectIssues.push({...record,sourcePage,reason:'StarNote 手写识别文字的原生字形字段与源记录不一致'});
+        continue;
+      }
+      verifiedNativeRecognitionRecords++;
+    }
     if (record.fullPageText) {
       if (!matchesFreeFullPageText(original?.freeNotesFullPageText,actual.freeNotesFullPageText,record.targetObjectId) ||
           !sameObjectRect(original.rect,actual.rect)) {
@@ -628,6 +648,18 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       verifiedFreeNotesFullPageTexts++;
     }
     checkErasure(record,original,actual);
+    if (target==='starnote' && record.kind==='tape' && model.sourceFormat==='starnote') {
+      const before=original?.starTape, after=actual.starTape;
+      const changed=before ? [
+        ...['pointBytes','box','matrix','brush','line','properties'].filter(key=>!sameBytes(before[key],after[key])),
+        ...['diameter','color','secondaryColor'].filter(key=>before[key]!==after[key]),
+      ] : ['sourceTape'];
+      if (changed.length) {
+        objectIssues.push({...record,sourcePage,changedFields:changed,reason:'StarNote 胶带的原生位置、路径或外观字段与源记录不一致'});
+        continue;
+      }
+      verifiedNativeTapePaths++;
+    }
     if (record.nativeTapeStyleReused && (!original?.freeNotesTapeStyle || !actual.freeNotesTapeStyle ||
         !sameBytes(original.freeNotesTapeStyle,actual.freeNotesTapeStyle))) {
       objectIssues.push({...record,reason:'FreeNotes 胶带样式与源记录不一致'});
@@ -751,6 +783,36 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     attributeMismatches:0,uncomparedAttributeMismatches:0,attributeDifferences:[],uncomparedRecordsDetails:[]};
   for (const {direct, ...record} of trackedStrokes) {
     const candidates=objectsByPage[record.page-1]?.get(record.targetObjectId)??[];
+    if (target==='starnote' && record.starGeometryParts) {
+      const sourcePage=model.pageOrder?.[record.page-1]??record.page;
+      const before=model.pages[sourcePage-1]?.annotations[record.modelObject-1]?.starGeometryPart?.native;
+      const after=candidates[0]?.starGeometryPart?.native;
+      const key=JSON.stringify([record.page,record.targetObjectId]);
+      const components=shapeComponents.get(key)??[];
+      shapeComponents.delete(key);
+      const componentIndices=new Set(components.map(trace=>trace.modelObject??trace.object));
+      if (components.length!==record.starGeometryParts-1 || componentIndices.size!==components.length ||
+          components.some(trace=>{
+            const index=(trace.modelObject??trace.object)-record.modelObject;
+            const item=model.pages[sourcePage-1]?.annotations[record.modelObject+index-1];
+            return index<1 || index>=record.starGeometryParts || trace.sourceObjectId!==record.sourceObjectId ||
+              item?.starGeometryPart?.native!==before || item?.starGeometryPart?.index!==index;
+          })) {
+        objectIssues.push({...record,sourcePage,reason:'StarNote 虚线部件未完整关联到同一页的原生图形'});
+        continue;
+      }
+      if (!before || !after || candidates.length!==record.starGeometryParts ||
+          candidates.some((item,index)=>item.starGeometryPart?.native!==after || item.starGeometryPart.index!==index || matchedObjects.has(item)) ||
+          (before.color>>>0)!==(after.color>>>0) || before.diameter!==after.diameter || before.fields.length!==after.fields.length ||
+          before.fields.some(([key,bytes],index)=>key!==after.fields[index][0] || !sameBytes(bytes,after.fields[index][1]))) {
+        objectIssues.push({...record,sourcePage,reason:'StarNote 回读的原生填充图形或虚线轮廓与源记录不一致'});
+        continue;
+      }
+      for (const item of candidates) matchedObjects.add(item);
+      shapeComparison.matchedRecords++;
+      shapeComparison.comparedRecords++;
+      continue;
+    }
     const paired=target==='goodnotes' && record.kind==='shape' && candidates.length===2 &&
       candidates.some(item=>item.kind==='text' && item.goodnotesCaption);
     const actual=candidates.length===1 ? candidates[0] : paired ? candidates.find(item=>item.kind==='shape') : undefined;
@@ -805,7 +867,9 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       const sameVertices=sourcePoints && targetPoints && sourcePoints.length===targetPoints.length &&
         sourcePoints.every((point,index)=>point.length===targetPoints[index].length &&
           point.every((value,axis)=>numericClose(value,targetPoints[index][axis])));
-      const ellipseType=snappedShape ? {2002:'ellipse',2003:'circle'}[actual.freeNotesCurveType] : undefined;
+      const starEllipse=target==='starnote' && actual.sourceType===40 && ['circle','oval'].includes(actual.starGeometry);
+      const ellipseType=snappedShape ? {2002:'ellipse',2003:'circle'}[actual.freeNotesCurveType] :
+        starEllipse ? (actual.starGeometry==='oval'?'ellipse':'circle') : undefined;
       const sourceEllipse=ellipseType && sourcePoints ? sampledEllipse(sourcePoints) : null;
       const targetEllipse=ellipseType && targetPoints ? sampledEllipse(targetPoints) : null;
       const sameEllipse=sourceEllipse && targetEllipse &&
@@ -821,8 +885,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         ['width',original?.width,actual.width]];
       const mappedShapeType=original?.shapeType??original?.starGeometry;
       if (mappedShapeType!==undefined && !original?.oneNoteNativePolygon)
-        shapeProperties.push(['shapeType',mappedShapeType,actual.shapeType??actual.starGeometry??actual.freeNotesPolygon??
-          ellipseType??(actual.freeNotesStraightGeometry ? 'line' : undefined)]);
+        shapeProperties.push(['shapeType',mappedShapeType,starEllipse && sameEllipse && mappedShapeType==='ellipse' ? 'ellipse' :
+          actual.shapeType??ellipseType??actual.starGeometry??actual.freeNotesPolygon??(actual.freeNotesStraightGeometry ? 'line' : undefined)]);
       const differences=shapeProperties.flatMap(([property,before,after])=>{
         const equal=typeof before==='number' && typeof after==='number'?numericClose(before,after):before===after;
         return equal?[]:[{property,before,after}];
@@ -969,6 +1033,10 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       }
     }
   }
+  for (const components of shapeComponents.values()) for (const trace of components) {
+    objectIssues.push({page:trace.page,kind:'shape-component',sourceObjectId:trace.sourceObjectId,
+      targetObjectId:trace.partOfTargetObjectId,reason:'StarNote 虚线部件关联的原生图形未通过回读'});
+  }
   if (Array.isArray(objectEncoding) && target!=='pdf' && target!=='marginpkg') {
     for (const [index,page] of restored.pages.entries()) for (const item of page.annotations) {
       if (matchedObjects.has(item)) continue;
@@ -1025,6 +1093,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     ...(verifiedCompanionPageAttachments.length?{verifiedCompanionPageAttachments}:{}),
     ...(verifiedNativeErasureRecords?{verifiedNativeErasureRecords}:{}),
     ...(verifiedNativeTapePaths?{verifiedNativeTapePaths}:{}),
+    ...(verifiedNativeRecognitionRecords?{verifiedNativeRecognitionRecords}:{}),
     ...(verifiedFreeNotesFullPageTexts?{verifiedFreeNotesFullPageTexts}:{}),
     ...(verifiedRecordings?{verifiedRecordings}:{}),
     ...(verifiedNativeRecordingFiles?{verifiedNativeRecordingFiles}:{}),
@@ -1213,7 +1282,7 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     if (marginPageErrors.length>1) first.message+='（另有 '+(marginPageErrors.length-1)+' 页待核对，详见转换报告）';
     throw Object.assign(first,{objectIssues:marginPageErrors.map(error=>error.objectIssue)});
   }
-  const marginRenderChecks=[];
+  const renderChecks=[];
   let inkEvidence=new Map();
   if (inkChecks.length) {
     try { inkEvidence=await checkMarginBlankInk(referenceBytes,inkChecks); }
@@ -1259,8 +1328,9 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
         throw Error('提供的 PDF 对应页与原底图相同');
       }
       if (isBlankPdfContent(reference)) throw Error('提供的 PDF 对应页没有绘制内容');
-      if (original?.originalBytes && !foldedAnnotationCount && (expand || !page.marginNoteGaps?.length)) {
-        marginRenderChecks.push({number,paper:original});
+      const renderPaper=original??(model.sourceFormat==='goodnotes' ? page.paper : null);
+      if (renderPaper?.originalBytes && !foldedAnnotationCount && (expand || !page.marginNoteGaps?.length)) {
+        renderChecks.push({number,paper:renderPaper});
       }
       let retained=0;
       const labels=originalPapers ? page.annotations.filter(item=>item.marginNoteCardLabel) : [];
@@ -1309,11 +1379,11 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
       marginPageErrors.push(failure);
     }
   }
-  if (referenceBytes && marginRenderChecks.length && typeof OffscreenCanvas!=='undefined') {
+  if (referenceBytes && renderChecks.length && typeof OffscreenCanvas!=='undefined') {
     let unchanged;
     try {
       const {unchangedCompanionPages}=await import('./margin-paper-match.js');
-      unchanged=await unchangedCompanionPages(referenceBytes,marginRenderChecks);
+      unchanged=await unchangedCompanionPages(referenceBytes,renderChecks,{allowGoodNotesScale:model.sourceFormat==='goodnotes'});
     } catch {
       // Structural checks still apply when a PDF cannot be rendered for comparison.
     }
@@ -1473,7 +1543,7 @@ async function runConversion(file,target,options,state) {
     if (issues.length) {
       try { await preserveAppearancePages(model,options.appearancePdf,issues,'Goodnotes 配套 PDF'); }
       catch (error) {
-        error.objectIssues=[...issues,...(error.objectIssue ? [error.objectIssue] : [])];
+        error.objectIssues=[...issues,...(error.objectIssues??(error.objectIssue ? [error.objectIssue] : []))];
         throw error;
       }
       model.warnings.push('第 '+model.appearancePages.map(page=>page.page).join('、')+' 页改用提供的 Goodnotes 整页 PDF，页内对象不可单独编辑，尚未逐对象核对外观');
@@ -1849,6 +1919,25 @@ async function runConversion(file,target,options,state) {
     }
   }
   delete state.readbackVerification;
+  let recognitionText;
+  if (source==='starnote') {
+    const items=(objectEncoding??[]).flatMap(trace=>{
+      const sourcePage=trace.sourcePage??model.pageOrder[trace.page-1];
+      const modelObject=trace.modelObject??trace.object;
+      if (traceModel.pages[sourcePage-1]?.annotations[modelObject-1]?.sourceType!==48) return [];
+      const method=trace.targetObjects.some(item=>item.nativeRecognitionReused) ? 'native-recognition' :
+        isInPdfBackground(trace) ? 'pdf-appearance' :
+          trace.targetObjects.some(item=>item.kind==='text') ? 'ordinary-text' : 'other';
+      return [{page:trace.page,sourcePage,modelObject,sourceObjectId:trace.sourceObjectId,method}];
+    });
+    if (items.length) {
+      const count=method=>items.filter(item=>item.method===method).length;
+      recognitionText={native:readback.verifiedNativeRecognitionRecords??0,ordinaryText:count('ordinary-text'),
+        pdfAppearance:count('pdf-appearance'),other:count('other'),items};
+      if (recognitionText.ordinaryText) warnings.push(recognitionText.ordinaryText+' 个手写识别文字对象转为普通文本，字体和间距可能有差异');
+      if (recognitionText.pdfAppearance) warnings.push(recognitionText.pdfAppearance+' 个手写识别文字对象保留在 PDF 页面中，无法单独编辑');
+    }
+  }
   if (output.oneNoteEncoding) {
     Object.assign(native,readback.readbackObjectKinds);
     nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
@@ -1864,6 +1953,7 @@ async function runConversion(file,target,options,state) {
     const conversionMethod=isInPdfBackground(trace) ? 'pdf-visual-background' :
       isPartlyInPdfBackground(trace) ? 'native-card-with-pdf-background' : 'native-archive-object';
     const archiveReadback=trace.targetObjects?.length ? 'native-records-matched' :
+      trace.method==='native-shape-component' ? 'native-parent-record-matched' :
       isInPdfBackground(trace) && target!=='pdf' ? 'pdf-background-reference-matched' :
         target==='pdf' && isInPdfBackground(trace) ? 'pdf-page-structure-only' : 'not-individually-checked';
     const annotation=traceModel.pages[(trace.sourcePage??model.pageOrder[trace.page-1])-1]?.annotations[(trace.modelObject??trace.object)-1];
@@ -1955,6 +2045,7 @@ async function runConversion(file,target,options,state) {
   const uncheckedPageOrder=(appearancePages??[]).filter(page=>!hasPageOrderEvidence(page)).map(({page})=>page);
   const verifiedMarginInkPages=(appearancePages??[]).filter(page=>page.verifiedBlankInk>0);
   const report={version:1,status:'exported',...state,
+    ...(recognitionText ? {recognitionText} : {}),
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
     ...(output.nativeCards===undefined?{}:{nativeCards:output.nativeCards}),
     ...(output.oneNoteEncoding?{oneNoteEncoding:output.oneNoteEncoding}:{}),
@@ -2070,6 +2161,7 @@ async function runConversion(file,target,options,state) {
   }
   if (comparison?.uncomparedRecords) details.push(comparison.uncomparedRecords+' 条已回读的笔迹未逐点对照，原因见报告');
   details.push(...readbackDifferenceDetails(readback));
+  if (recognitionText?.native) details.push(recognitionText.native+' 个原生手写识别文字对象通过字段回读');
   if (readback.shapeComparison) {
     details.push('图形回读：找到 '+readback.shapeComparison.matchedRecords+' 个，比较 '+readback.shapeComparison.comparedRecords+
       ' 个，几何差异 '+readback.shapeComparison.geometryMismatches+' 项，属性差异 '+

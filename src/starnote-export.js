@@ -1,6 +1,6 @@
 import {concat,jsonBytes,zipCompact,zipStore} from './archive.js';
 import {field,uuid} from './wire.js';
-import {styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sheet} from './model.js';
+import {styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sampledEllipse,sheet} from './model.js';
 import {hasCompletePictureData,imageSize,jpeg2000Size} from './image-size.js';
 import {hasCharacterHighlight} from './text-render.js';
 import {foldPdfAnnotationAppearances,isBlankPdfContent,matchesGoodNotesAppearanceSize,makePdf,pageSize,pdfLinkTargetPages,readPdf,createCompanionPaperOrderCheck,sameNotebookPaper} from './pdf.js';
@@ -51,11 +51,21 @@ function canEncodeText(item) {
   const opacity=item.opacity??1, inkColor=item.color??'#000000';
   return Boolean(text && rect?.length===4 && rect.every(v=>Number.isFinite(v) && Math.abs(v*units)<1e7) &&
     rect[0]<rect[2] && rect[1]<rect[3] && Number.isFinite(fontSize) && fontSize>0 &&
-    fontKey && /^[\p{L}\p{N} _.-]+$/u.test(fontKey) &&
+    (fontKey==='' && item.sourceType===16 || fontKey && /^[\p{L}\p{N} _.-]+$/u.test(fontKey)) &&
     /^#[0-9a-f]{6}$/i.test(inkColor) && opacity>0 && opacity<=1 &&
-    (!item.align || item.align==='left') && !item.rotation && (!item.runs?.length || item.runs.every(run=>
+    (!item.align || item.align==='left' || item.align==='center') && !item.rotation && (!item.runs?.length || item.runs.every(run=>
       canEncodeText({...item,...run,runs:null}))) &&
     !item.backgroundColor && !item.glyphBounds && !item.lineHeight && !item.letterSpacing);
+}
+
+function recognitionRecord(item,id,page,key,time) {
+  const native=item.starRecognition;
+  if (!native || item.rotation || item.backgroundColor || item.runs?.length || item.align!=='left' ||
+      item.color!==native.glyphColor || !item.rect?.every((value,index)=>value===native.rect[index]) ||
+      ['text','fontKey','fontSize','opacity','bold','italic','underline'].some(property=>item[property]!==native[property])) return;
+  return message(1,field(1,id),field(2,time),field(3,time),field(4,nativeArgb(native.color)),
+    ...native.fields.map(([number,bytes])=>field(number,bytes)),field(12,48),field(16,key),
+    field(18,page),json(19,[]),json(21,[]),field(23,nativeArgb(native.inkColor)),field(27,0xffffffffffffffffn));
 }
 
 function textRecord(item,id,page,key,time) {
@@ -72,16 +82,19 @@ function textRecord(item,id,page,key,time) {
   for(const [value,part] of styledSpans(item)) {
     const size=part.fontSize*units, face=part.fontKey;
     const tint=argb(part.color??inkColor,part.opacity??opacity);
-    const css=['font-size:'+size+'px','font-family:'+face,'color:#'+tint.toString(16).padStart(8,'0').toUpperCase()];
+    const css=['font-size:'+size+'px',...(face?['font-family:'+face]:[]),'color:#'+tint.toString(16).padStart(8,'0').toUpperCase()];
     if(part.bold) css.push('font-weight:bold');
     if(part.italic) css.push('font-style:italic');
     const decoration=[part.underline&&'underline',part.strikethrough&&'line-through'].filter(Boolean);
     if(decoration.length) css.push('text-decoration:'+decoration.join(' '));
     if(part.highlightColor) css.push('background-color:'+part.highlightColor);
-    spans.push('<font face="'+escapeText(face)+'" data-size="'+size+'px" style="'+escapeText(css.join(';'))+';">'+
+    const faceAttribute=face ? ' face="'+escapeText(face)+'"' : '';
+    spans.push('<font'+faceAttribute+' data-size="'+size+'px" style="'+escapeText(css.join(';'))+';">'+
       escapeText(value).replaceAll('\n','<br>')+'</font>');
   }
-  const html='<version data-client="iOS" data-version="3"></version><div align="left">'+spans.join('')+'</div>';
+  // Native centered text records carry paragraph alignment in the rich-text wrapper.
+  const align=item.align==='center' ? 'center' : 'left';
+  const html='<version data-client="iOS" data-version="3"></version><div align="'+align+'">'+spans.join('')+'</div>';
   return message(1,field(1,id),field(2,time),field(3,time),field(4,color),json(7,{left,top,right,bottom}),
     json(8,{values:identity}),json(9,style),field(10,text+'\n'),field(12,16),field(16,key),json(17,solidLine),
     field(18,page),json(19,[]),json(20,{audioMarkList:[],textSize:0,audioDataSetList:[],textContent:'',audioInfoList:[]}),
@@ -162,6 +175,40 @@ function geometryRecord(collection,width,color,box,id,page,time,repo={}) {
     json(21,[]),json(24,{repo}),field(27,0xffffffffffffffffn));
 }
 
+function ellipseRecord(item,id,page,time) {
+  if (!item.closed || item.path || item.blend || item.behindContent || item.texture || item.tapePattern ||
+      item.shadow || item.airbrush || item.brush || item.widthFactors || (item.line && item.line!=='solid')) return;
+  const points=item.points??[];
+  const last=points.at(-1);
+  const open=last && Math.hypot(last[0]-points[0][0],last[1]-points[0][1])<1e-7 ? points.slice(0,-1) : points;
+  const ellipse=sampledEllipse(open);
+  if (!ellipse || Math.abs(ellipse.axes[1])>1e-8*Math.sqrt(ellipse.axes[0]*ellipse.axes[2])) return;
+  const [x,y]=ellipse.center.map(value=>value*units);
+  const rx=Math.sqrt(ellipse.axes[0])*units, ry=Math.sqrt(ellipse.axes[2])*units;
+  const box={left:x-rx,top:y-ry,right:x+rx,bottom:y+ry};
+  if (!Object.values(box).every(value=>Number.isFinite(value) && Math.abs(value)<1e7)) return;
+  const {width,color,opacity=1,fill,fillOpacity=fill?1:0}=item;
+  if (!Number.isFinite(width) || width<0 || !/^#[0-9a-f]{6}$/i.test(color) ||
+      (fill && !/^#[0-9a-f]{6}$/i.test(fill)) || ![opacity,fillOpacity].every(a=>a>=0 && a<=1)) return;
+  const hasStroke=width>0 && opacity>0, hasFill=!!fill && fillOpacity>0;
+  if (!hasStroke && !hasFill) return;
+  // Keep faint paint in PDF if StarNote's byte alpha would erase it.
+  if ((hasStroke && Math.round(opacity*255)===0) || (hasFill && Math.round(fillOpacity*255)===0)) return;
+  const circle=Math.abs(rx-ry)<1e-7;
+  if (item.shapeType==='circle' && !circle) return;
+  const rgba=argb(color,opacity);
+  const attributes={drawOrigin:'LEFT_TOP',underContent:false,ignoreFirstColumn:false,ignoreFirstRow:false,forceFullFit:false};
+  const geometry={type:'MultiPoint',fromShapeType:circle?-1:5,coordinates:[[0,0],[2*rx,2*ry]]};
+  const collection={type:'FeatureCollection',version:2,fromShapeType:-1,universalShapeType:circle?'circle':'oval',
+    properties:{...attributes,subType:'',radius:0,selectionPointType:'DRAG',useFixedRatio:circle,
+      createAttr:{selectionPointIndex:1,selectionPointType:'SCALE'}},
+    features:[{type:'Feature',geometry,multiPoint:geometry,properties:{...attributes,subType:circle?'Circle':'Oval',
+      radius:circle?1:0,selectionPointType:'SCALE',useFixedRatio:false,
+      strokeAttr:{enableColor:hasStroke,color:rgba|0,roundCorner:true,width:width*units,colorTransformMode:0},
+      fillAttr:{enableColor:hasFill,color:hasFill?argb(fill,fillOpacity)|0:0}}}]};
+  return geometryRecord(collection,width,rgba,box,id,page,time,circle?{}:{KEY_NEW_SUB_SHAPE_TYPE:5,KEY_SHAPE_VERSION:2});
+}
+
 function shapeRecord(item,id,page,time,sourceFormat,key) {
   if (sourceFormat==='starnote' && item.starNativeGeometry) {
     const {color,diameter,fields}=item.starNativeGeometry;
@@ -169,6 +216,7 @@ function shapeRecord(item,id,page,time,sourceFormat,key) {
       field(12,40),field(16,key),field(18,page),json(19,[]),json(21,[]),
       ...fields.map(([number,bytes])=>field(number,bytes)),field(27,0xffffffffffffffffn));
   }
+  if (item.kind==='shape' && ['ellipse','circle'].includes(item.shapeType)) return ellipseRecord(item,id,page,time);
   if (item.kind!=='shape' || item.shapeType!=='line') return polygonRecord(item,id,page,time);
   const {points,width,color,opacity=1}=item;
   if (points?.length!==2 || !points.every(point=>point.length===2 && point.every(n=>Number.isFinite(n) && Math.abs(n*units)<1e7)) ||
@@ -402,7 +450,6 @@ function textAppearanceReason(item) {
   if (item.letterSpacing) return 'StarNote 暂无法可靠保留此文本的字距';
   if (item.glyphBounds) return 'StarNote 暂无法可靠保留此文本的字形边界';
   if (item.backgroundColor) return 'StarNote 暂无法可靠保留此文本框的背景色';
-  if (item.align==='center') return 'StarNote 暂无法可靠保留此文本的居中对齐';
   if (item.align==='right') return 'StarNote 暂无法可靠保留此文本的右对齐';
   if (item.rotation) return 'StarNote 暂无法可靠保留此文本框的旋转';
   return 'StarNote 实验导出暂无法保留此文本的字体、样式或布局';
@@ -423,9 +470,19 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
     (item.behindContent ? underlay : foreground).push(i);
   }
   const paintingOrder=[...underlay,...foreground];
+  const geometryGroups=new Map();
+  if (sourceFormat==='starnote') for (const [i,item] of page.annotations.entries()) {
+    const part=item.starGeometryPart;
+    if (part?.index!==0) continue;
+    const members=page.annotations.slice(i,i+part.count);
+    if (members.length===part.count && members.every((member,index)=>
+      member.starGeometryPart?.native===part.native && member.starGeometryPart.index===index)) {
+      for (const [index] of members.entries()) geometryGroups.set(i+index,i);
+    }
+  }
   const requiresPdf=new Set();
   for (const [i,item] of page.annotations.entries()) {
-    if (!canDrawOnPdf(item) || canEncodeInk(item,sourceFormat) || (item.kind==='text' && canEncodeText(item)) ||
+    if (geometryGroups.has(i) || !canDrawOnPdf(item) || canEncodeInk(item,sourceFormat) || (item.kind==='text' && canEncodeText(item)) ||
         (item.kind==='image' && pictureExtension(item) && canEncodePicture(item))) continue;
     if (!shapeRecord(item,'','',0,sourceFormat,'')) {
       requiresPdf.add(i);
@@ -446,12 +503,19 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
       layerFallbacks.set(i,comparisons>100000 ? {comparisonLimitReached:true} : {overlappingModelObject:later.index+1});
     }
     if (!canDrawOnPdf(item)) {
-      throw exportObjectFailure(pageNumber,item,i,'无法在合入 PDF 底图时保留此对象的外观或层级');
+      const failure=exportObjectFailure(pageNumber,item,i,'无法在合入 PDF 底图时保留此对象的外观或层级');
+      Object.assign(failure.objectIssue,layerFallbacks.get(i));
+      throw failure;
     }
     pdfIndices.add(i);
     pdfBounds.push({index:i,bounds});
   }
-  return {order:[...pdfIndices].reverse(), indices:pdfIndices, required:requiresPdf,layerFallbacks};
+  for (const [index,start] of geometryGroups) {
+    if (pdfIndices.has(index)!==pdfIndices.has(start)) {
+      throw exportObjectFailure(pageNumber,page.annotations[start],start,'无法在保留层级的同时完整导出原生填充和虚线轮廓');
+    }
+  }
+  return {order:[...pdfIndices].reverse(), indices:pdfIndices, required:requiresPdf,layerFallbacks,geometryGroups};
 }
 
 async function goodNotesAppearance(model, appearancePdf) {
@@ -520,7 +584,7 @@ async function goodNotesAppearance(model, appearancePdf) {
     if (renderChecks.length && typeof OffscreenCanvas!=='undefined') {
       try {
         const {unchangedCompanionPages}=await import('./margin-paper-match.js');
-        unchanged=await unchangedCompanionPages(referenceBytes,renderChecks);
+        unchanged=await unchangedCompanionPages(referenceBytes,renderChecks,{allowGoodNotesScale:true});
       } catch {
         // Structural checks still apply when rendering is unavailable.
       }
@@ -709,7 +773,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     virtualPages.push(message(1,field(1,id),field(2,time),field(3,time),field(4,pageNumber,5),
       json(6,rect),json(7,rect),json(8,rect),field(9,contentType),field(10,contentPath),field(11,contentPageId),
       ...(contentType==='geo_layout' ? [field(12,id)] : []),field(15,0xffffffffffffffffn)));
-    const strokes=[], rows=[];
+    const strokes=[], rows=[], geometryIds=new Map();
     const tagIds=new Map();
     for (const [i,item] of page.annotations.entries()) {
       if (model.sourceFormat==='starnote' && item.kind==='text' &&
@@ -733,6 +797,21 @@ export async function exportStarNote(model, {appearancePdf}={}) {
         }
         objectEncoding.push(trace);
         flattenedObjects++;
+        continue;
+      }
+      const geometryStart=pdfPlans[index].geometryGroups.get(i);
+      if (geometryStart!==undefined) {
+        if (geometryStart===i) {
+          const targetObjectId=identifier();
+          geometryIds.set(i,targetObjectId);
+          rows.push(shapeRecord({...ink,starNativeGeometry:ink.starGeometryPart.native},targetObjectId,id,stamp,model.sourceFormat,key));
+          trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'shape',starGeometryParts:ink.starGeometryPart.count});
+          nativeShapes++;
+        } else {
+          trace.method='native-shape-component';
+          trace.partOfTargetObjectId=geometryIds.get(geometryStart);
+        }
+        objectEncoding.push(trace);
         continue;
       }
       if (ink.kind==='image') {
@@ -759,10 +838,12 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       if (ink.kind==='text') {
         const tagId=tagIds.get(i-1);
         const targetObjectId=tagId??identifier();
-        const row=tagId ? tagRecord(ink,targetObjectId,id,key,stamp) : textRecord(ink,targetObjectId,id,key,stamp);
+        const recognition=model.sourceFormat==='starnote' && recognitionRecord(ink,targetObjectId,id,key,stamp);
+        const row=tagId ? tagRecord(ink,targetObjectId,id,key,stamp) : recognition || textRecord(ink,targetObjectId,id,key,stamp);
         if (!row) throw exportObjectFailure(pageNumber,ink,i,textAppearanceReason(ink));
         rows.push(row);
-        trace.targetObjects.push({page:pageNumber,targetObjectId,kind:tagId?'tag':'text'});
+        trace.targetObjects.push({page:pageNumber,targetObjectId,kind:tagId?'tag':'text',
+          ...(recognition ? {nativeRecognitionReused:true} : {})});
         objectEncoding.push(trace);
         if (tagId) nativeTags++;
         else nativeText++;

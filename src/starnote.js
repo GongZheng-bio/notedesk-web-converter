@@ -26,7 +26,7 @@ function readTextSpans(html,item,textScale) {
   const unescape=value=>value.replace(/&(?:amp|lt|gt|quot|nbsp);/g,entity=>entities[entity]);
   const body=wrapper?.[2]??android[1];
   const spans=/(<b>)?<font(?: face="([^"]+)")?(?: data-size="([\d.e+-]+)px")? style="([^"]+)">((?:[^<]|<br\s*\/?>)*)<\/font>(<\/b>)?|([^<]+|<br\s*\/?>)/gy;
-  const baseFace=android ? item.fontKey?.split(/[/\\]/).pop().replace(/\.(ttf|otf|ttc)$/i,'') : item.fontKey;
+  const baseFace=item.fontKey?.split(/[/\\]/).pop().replace(/\.(ttf|otf|ttc)$/i,'');
   const runs=[];
   let offset=0, content='';
   while (spans.lastIndex<body.length) {
@@ -270,11 +270,30 @@ async function addObject(row,page,files,root,points,warnings) {
           props.KEY_NEW_SUB_SHAPE_TYPE===15 && props.KEY_SHAPE_VERSION===2;
       const roundedRectangle=collection.version===4 && collection.universalShapeType==='round_rectangle' &&
           feature.geometry?.type==='MultiPoint';
-      if ((snappedMarker || roundedRectangle) && !row.text(13) && !row.data(14).length &&
+      const curve=collection.universalShapeType==='curve' &&
+          (feature.properties?.subType || feature.geometry?.type)==='Curve' &&
+          feature.geometry?.coordinates?.length===3 && target[start].points.length===65;
+      const straightLine=collection.universalShapeType==='line' &&
+          feature.geometry?.type==='LineString' && target[start].points.length===2;
+      const oval=['oval','circle'].includes(collection.universalShapeType) && feature.geometry?.type==='MultiPoint' &&
+          ['Oval','Circle'].includes(feature.properties?.subType) && target[start].points.length===73;
+      if ((snappedMarker || roundedRectangle || curve || straightLine || oval) && !row.text(13) && !row.data(14).length &&
           ['audioMarkList','audioDataSetList','audioInfoList','textContent'].every(key=>!data[key]?.length)) {
         target[start].starNativeGeometry={color,diameter:row.num(5,1),
           fields:[7,8,9,11,17,20,24].flatMap(key=>row.data(key).length ? [[key,row.data(key)]] : [])};
       }
+    }
+    // The fill and sampled dashes belong to one native rounded rectangle.
+    const feature=collection.features[0];
+    if (collection.version===4 && collection.universalShapeType==='round_rectangle' &&
+        collection.features.length===1 && feature.geometry?.type==='MultiPoint' &&
+        feature.properties?.subType==='RoundRectangle' && feature.properties.lineStyle?.dashLineIntervals?.length &&
+        target.length>start+1 && target[start].kind==='shape' && !row.text(13) && !row.data(14).length &&
+        ['audioMarkList','audioDataSetList','audioInfoList','textContent'].every(key=>!data[key]?.length)) {
+      const native={color,diameter:row.num(5,1),
+        fields:[7,8,9,11,17,20,24].flatMap(key=>row.data(key).length ? [[key,row.data(key)]] : [])};
+      const members=target.slice(start);
+      for (const [index,item] of members.entries()) item.starGeometryPart={native,index,count:members.length};
     }
     warnings.add('部分几何图形按笔迹路径重建，曲线、箭头和虚线可能有差异');
   } else if ([2,5,15,39,46,47,49].includes(type)) {
@@ -368,7 +387,7 @@ async function addObject(row,page,files,root,points,warnings) {
         throw Error('StarNote 识别文字或笔记链接的尺寸无效');
       }
       fontSize=Math.min(fontSize??Infinity,v-y,(u-x)/Array.from(text).length);
-      warnings.add(link?'笔记链接转为标题文字，未保留跳转':'手写识别文字转为普通文字，字体和间距可能有差异');
+      if (link) warnings.add('笔记链接转为标题文字，未保留跳转');
     }
     const item={kind:'text',text,rect:rect.map(v=>v*scale),fontSize:fontSize*scale,
       fontKey:face || (tag || type===48 || link?'PingFangSC-Regular':style.fontFace),
@@ -377,6 +396,12 @@ async function addObject(row,page,files,root,points,warnings) {
       ...(scaled || encodedSpaces ? {starFixedText:true} : {}),
       ...(tag?{starTag:{data:tagData,style,matrix:[a,b,c,d,e,f],color}}:{})};
     if (html) readTextSpans(html,item,scale*(scaled?zoom:1));
+    if (type===48 && !row.text(13) && !row.data(14).length && !row.data(20).length && !row.data(26).length) {
+      item.starRecognition={color,inkColor:row.num(23),
+        fields:[7,8,9,10,11,24].flatMap(key=>row.data(key).length ? [[key,row.data(key)]] : []),
+        text:item.text,rect:item.rect.slice(),fontKey:item.fontKey,fontSize:item.fontSize,
+        glyphColor:item.color,opacity:item.opacity,bold:item.bold,italic:item.italic,underline:item.underline};
+    }
     target.push(item);
   } else if (type===298997141) {
     const grouped=json(row,24).repo?.KEY_SHAPE_GROUP_TYPE==='2';

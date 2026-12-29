@@ -287,7 +287,7 @@ export async function matchCompanionVisualPages(sourcePages,bytes,indices) {
   },true);
 }
 
-export async function unchangedCompanionPages(bytes, papers) {
+export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScale=false}={}) {
   if (typeof OffscreenCanvas==='undefined' || !papers.length) return new Set();
   const unchanged=new Set();
   const groups=new Map();
@@ -304,15 +304,22 @@ export async function unchangedCompanionPages(bytes, papers) {
           const target=await reference.getPage(number);
           const sourceView=source.getViewport({scale:inkRenderScale});
           const targetView=target.getViewport({scale:inkRenderScale});
-          if (Math.abs(sourceView.width-targetView.width)>0.01 ||
-              Math.abs(sourceView.height-targetView.height)>0.01) continue;
+          const sameSize=Math.abs(sourceView.width-targetView.width)<=0.01 &&
+            Math.abs(sourceView.height-targetView.height)<=0.01;
+          // Goodnotes can export at 11/6 of the embedded PDF size or the inverse.
+          const compatibleScale=allowGoodNotesScale && [11/6,6/11].some(scale=>
+            Math.abs(sourceView.width*scale-targetView.width)<=0.01 &&
+            Math.abs(sourceView.height*scale-targetView.height)<=0.01);
+          if (!sameSize && !compatibleScale) continue;
           const width=Math.ceil(sourceView.width), height=Math.ceil(sourceView.height);
           if (width*height>4_000_000) continue;
           const canvas=new OffscreenCanvas(width,height), context=canvas.getContext('2d');
           try {
             await source.render({canvas,canvasContext:context,viewport:sourceView,annotationMode:0}).promise;
             const before=context.getImageData(0,0,width,height).data;
-            await target.render({canvas,canvasContext:context,viewport:targetView,annotationMode:0}).promise;
+            const transform=compatibleScale ? [sourceView.width/targetView.width,0,0,
+              sourceView.height/targetView.height,0,0] : undefined;
+            await target.render({canvas,canvasContext:context,viewport:targetView,transform,annotationMode:0}).promise;
             const after=context.getImageData(0,0,width,height).data;
             if (before.every((value,index)=>value===after[index])) unchanged.add(number);
           } finally {

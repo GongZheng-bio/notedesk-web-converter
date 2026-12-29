@@ -517,12 +517,12 @@ test('StarNote renders fixed-line-height text while retaining independent ink',{
   assert.deepEqual(companion.appearancePages.map(page=>page.page),[1]);
 });
 
-test('Goodnotes to StarNote uses companion PDF for unsupported text while preserving ink on the other page',async()=>{
+test('Goodnotes to StarNote keeps centered text and ink native while using the companion for rotated text',async()=>{
   const ink=stroke([[20,30],[100,45]],[2,3],'#2357ab',1);
-  const text={kind:'text',text:'Sample',fontKey:'Helvetica',fontSize:14,rect:[20,30,150,70],
+  const text={kind:'text',text:'Sample',fontKey:'Helvetica Neue',fontSize:14,rect:[20,30,150,70],
     color:'#213547',opacity:1,rotation:15};
   const source=await exportGoodNotes(documentModel('Text QA',[
-    sheet([200,300],null,[ink]),sheet([300,200],null,[text]),
+    sheet([200,300],null,[ink,{...text,align:'center',rotation:0}]),sheet([300,200],null,[text]),
   ]));
   const file=new File([source.bytes],'Text QA.goodnotes');
   await assert.rejects(convert(file,'starnote'),/配套 PDF/);
@@ -531,26 +531,47 @@ test('Goodnotes to StarNote uses companion PDF for unsupported text while preser
   pdf.addPage([300,200]).drawText('Sample',{x:20,y:130,rotate:degrees(15)});
   const result=await convert(file,'starnote',{appearancePdf:new Blob([await pdf.save()])});
   const reopened=await importStarNote(await unzip(result.bytes),'Text QA');
-  assert.deepEqual(reopened.pages.map(page=>page.annotations.length),[1,0]);
+  assert.deepEqual(reopened.pages.map(page=>page.annotations.length),[2,0]);
+  const [reopenedInk,caption]=reopened.pages[0].annotations;
+  assert.equal(reopenedInk.kind,'stroke');
+  assert.equal(caption.align,'center');
+  assert.equal(caption.text,text.text);
+  assert.equal(result.report.readbackVerification.status,'passed');
   assert.deepEqual(result.report.appearancePages.map(item=>[item.page,item.objects[0].type]),[[2,'text']]);
   assert.match(result.report.appearancePages[0].objects[0].reason,/文本框的旋转/);
   assert.equal(result.report.pdfBackgroundObjects,1);
 });
 
-test('Goodnotes to StarNote rejects an altered companion with no visible changes to the source paper',async t=>{
+test('Goodnotes rejects a tape companion with no visible changes to the source paper across targets',async t=>{
   if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
   const size=[300,220];
   const pdf=await PDFDocument.create();
   pdf.addPage(size).drawRectangle({x:20,y:140,width:60,height:10,color:rgb(0,.2,.7)});
-  const text={kind:'text',text:'Rotated text',fontKey:'Helvetica',fontSize:14,
-    rect:[20,30,150,70],color:'#213547',opacity:1,rotation:15};
-  const source=await exportGoodNotes(documentModel('Invisible changes',[sheet(size,{pdf,index:0},[text])]));
+  const tape={...stroke([[20,60],[100,60]],[18,18],'#ff9f49',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const source=await exportGoodNotes(documentModel('Invisible changes',[sheet(size,{pdf,index:0},[tape])]),{nativeTape:true});
   const file=new File([source.bytes],'Invisible changes.goodnotes');
   const reopened=await importGoodNotes(await unzip(source.bytes),'Invisible changes');
   const companion=await readPdf(reopened.pages[0].paper.originalBytes);
   companion.getPage(0).drawRectangle({x:500,y:500,width:20,height:20});
-  await assert.rejects(convert(file,'starnote',{appearancePdf:new Blob([await companion.save()])}), error=>
-    error.objectIssue?.page===1 && /渲染后与原底图相同/.test(error.message));
+  const invisible=new Blob([await companion.save()]);
+  const resized=await PDFDocument.create();
+  resized.addPage(size).drawRectangle({x:20,y:140,width:60,height:10,color:rgb(0,.2,.7)});
+  resized.getPage(0).drawRectangle({x:500,y:500,width:20,height:20});
+  const resizedInvisible=new Blob([await resized.save()]);
+  const annotated=await readPdf(reopened.pages[0].paper.originalBytes);
+  const scale=annotated.getPage(0).getWidth()/size[0];
+  annotated.getPage(0).drawRectangle({x:20*scale,y:151*scale,width:80*scale,height:18*scale,color:rgb(1,.62,.29)});
+  const visible=new Blob([await annotated.save()]);
+  for (const target of ['goodnotes',...targets('goodnotes')]) {
+    const options={roundTrip:target==='goodnotes'};
+    await assert.rejects(convert(file,target,{...options,appearancePdf:invisible}),error=>
+      error.objectIssue?.page===1 && /渲染后与原底图相同/.test(error.message),target);
+    await assert.rejects(convert(file,target,{...options,appearancePdf:resizedInvisible}),error=>
+      error.objectIssue?.page===1 && /渲染后与原底图相同/.test(error.message),target);
+    const result=await convert(file,target,{...options,appearancePdf:visible});
+    assert.deepEqual(result.report.appearancePages.map(page=>page.page),[1],target);
+    assert.equal(result.report.pdfBackgroundObjects,1,target);
+  }
 });
 
 for (const withOriginalPaper of [false,true]) test('Goodnotes to StarNote retains the tape PDF and linked '+(withOriginalPaper?'original paper':'blank paper'), async()=>{
