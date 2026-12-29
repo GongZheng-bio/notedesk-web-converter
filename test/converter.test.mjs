@@ -1030,9 +1030,11 @@ test('Notability readback rejects a replaced rebuilt PDF at the same resource an
   source.addPage([200,300]).drawRectangle({x:20,y:30,width:40,height:50});
   const model=documentModel('Rebuilt background',[sheet([200,300],{pdf:source,index:0})]);
   const output=await exportNotability(model);
-  const verify=bytes=>verifyExportReadback(bytes,'note',model.name,model,
-    output.objectEncoding,output.pdfBackgrounds,[],[],[],output.pdfResources);
+  const verify=(bytes,pdfResources=output.pdfResources)=>verifyExportReadback(bytes,'note',model.name,model,
+    output.objectEncoding,output.pdfBackgrounds,[],[],[],pdfResources);
   assert.deepEqual((await verify(output.bytes)).packagedPdfVerifiedPages,[1]);
+  await assert.rejects(verify(output.bytes,new Map()),error=>
+    error.objectIssues?.[0].page===1 && /缺少 PDF 底图打包前的资源字节/.test(error.message));
   const files=await unzip(output.bytes);
   const replacement=await PDFDocument.create();
   replacement.addPage([200,300]).drawRectangle({x:90,y:100,width:20,height:30});
@@ -1151,10 +1153,23 @@ test('export readback fails with page and object identity when a tracked native 
   const model=documentModel('Missing image',[sheet([100,100],null,[image])]);
   const output=await exportGoodNotes(model);
   const trace=output.objectEncoding[0];
-  await assert.rejects(verifyExportReadback(output.bytes,'goodnotes','Missing image',model,
-    [{...trace,targetObjects:[{...trace.targetObjects[0],targetObjectId:'missing-target-id'}]}],[]),error=>{
+  const target=trace.targetObjects[0];
+  const verify=plan=>verifyExportReadback(output.bytes,'goodnotes','Missing image',model,plan,[]);
+  const unexpected={page:1,kind:'image',targetObjectId:target.targetObjectId,
+    reason:'导出回读发现转换计划中没有的对象'};
+  await assert.rejects(verify([{...trace,targetObjects:[{...target,targetObjectId:'missing-target-id'}]}]),error=>{
     assert.deepEqual(error.objectIssues,[{page:1,kind:'image',type:'图片',sourceObjectId:'image-source-id',
-      targetObjectId:'missing-target-id',modelObject:1,direct:true,reason:'未在导出笔记的对应页回读到此对象'}]);
+      targetObjectId:'missing-target-id',modelObject:1,direct:true,reason:'未在导出笔记的对应页回读到此对象'},unexpected]);
+    return true;
+  });
+  await assert.rejects(verify([]),error=>{
+    assert.deepEqual(error.objectIssues,[unexpected]);
+    return true;
+  });
+  await assert.rejects(verify([trace,trace]),error=>{
+    assert.equal(error.objectIssues.length,1);
+    assert.equal(error.objectIssues[0].targetObjectId,target.targetObjectId);
+    assert.match(error.objectIssues[0].reason,/多个导出记录指向同一个回读对象/);
     return true;
   });
 });
@@ -1514,6 +1529,59 @@ test('FreeNotes uses the supplied PDF for highlighted text without flattening ot
       return true;
     },target);
   }
+});
+
+test('FreeNotes to Notability keeps safe text native when other pages need their original PDF appearance',async()=>{
+  const size=[321,456];
+  const text={kind:'text',text:'Editable text',fontSize:18,fontKey:'Helvetica',rect:[20,25,175,65]};
+  const header={...text,text:'Page header',rect:[20,1,175,40]};
+  const tinted={...text,text:'Tinted text',backgroundColor:'#ffee66'};
+  const pen=stroke([[20,80],[65,80]],[3,3],'#123456',1);
+  const source=await exportFreeNotes(documentModel('Mixed text',[
+    sheet(size,null,[header,pen]),sheet(size,null,[text,pen]),sheet(size,null,[tinted]),
+  ]));
+  const companion=await PDFDocument.create();
+  const headerPage=companion.addPage(size);
+  headerPage.drawText(header.text,{x:20,y:435,size:18});
+  const textPage=companion.addPage(size);
+  textPage.drawText(text.text,{x:20,y:410,size:18});
+  for (const page of [headerPage,textPage]) {
+    page.drawLine({start:{x:20,y:376},end:{x:65,y:376},thickness:3,color:rgb(18/255,52/255,86/255)});
+  }
+  const tintedPage=companion.addPage(size);
+  tintedPage.drawRectangle({x:20,y:391,width:155,height:40,color:rgb(1,.93,.4)});
+  tintedPage.drawText(tinted.text,{x:20,y:410,size:18});
+  const pdfBytes=await companion.save();
+  const appearancePdf=new Blob([pdfBytes]);
+  const {bytes,report}=await convert(new File([source.bytes],'mixed.freenotes'),'note',{appearancePdf,editableText:true});
+  assert.deepEqual(report.appearancePages.map(page=>[page.page,page.objects[0].detail]),
+    [[1,'text-page-origin'],[3,'text-background']]);
+  assert.deepEqual(report.modelObjects,{text:3,stroke:2,image:0,shape:0,total:5});
+  assert.equal(report.objectTraceCoverage.tracedModelObjects,5);
+  assert.equal(report.objectTraceCoverage.status,'complete');
+  assert.equal(report.pdfBackgroundObjects,3);
+  for (const page of report.appearancePages) {
+    const traces=report.objectEncoding.filter(trace=>trace.page===page.page);
+    assert.deepEqual(traces.map(trace=>[trace.modelObject,trace.modelKind,trace.sourceObjectId]),
+      page.parsedObjects.map(item=>[item.object,item.kind,item.sourceObjectId]));
+    assert.ok(traces.every(trace=>trace.method==='pdf-background' && !trace.targetObjects.length));
+  }
+  assert.equal(report.nativeObjects.text,1);
+  assert.equal(report.nativeObjects.stroke,1);
+  assert.deepEqual(report.readbackVerification.packagedPdfVerifiedPages,[1,2,3]);
+  const expected=await readPdf(pdfBytes);
+  const restored=await importNotability(await unzip(bytes),'Mixed text');
+  for (const index of [0,2]) {
+    const {paper,annotations}=restored.pages[index];
+    assert.equal(annotations.length,0);
+    assert.ok(await samePdfPage({pdf:expected,index},paper.pdf,paper.index));
+  }
+  const [box]=restored.pages[1].annotations.filter(item=>item.kind==='text');
+  assert.equal(box.text,text.text);
+  assert.equal(box.fontKey,text.fontKey);
+  assert.ok(Math.abs(box.fontSize-text.fontSize)<1e-6);
+  assert.ok(box.rect.every((value,index)=>Math.abs(value-text.rect[index])<1e-6));
+  assert.equal(restored.pages[1].annotations.filter(item=>item.kind==='stroke').length,1);
 });
 
 test('FreeNotes reports a corrupt object layer and retains its PDF page',async()=>{
@@ -2305,7 +2373,7 @@ test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
     const result=await convert(source,target,{appearancePdf});
     assert.deepEqual(result.report.appearancePages.map(row=>row.page),[1]);
     assert.equal(result.report.appearancePages[0].flattenedObjects,2);
-    assert.equal(result.report.modelObjects.stroke,1);
+    assert.equal(result.report.modelObjects.stroke,2);
     assert.equal(result.report.pdfLayerObjects,['pdf','marginpkg'].includes(target)?3:2,target);
     assert.equal(result.report.visualPreservation,'not-compared',target);
     if (target==='starnote') {
@@ -3287,6 +3355,8 @@ test('StarNote Goodnotes tape preserves separate controls without tagging adjace
     assert.notEqual(items[0].brush,'tape');
     const ids=out.objectEncoding.flatMap(trace=>trace.targetObjects.map(item=>item.targetObjectId));
     assert.deepEqual(ids,items.map(item=>item.targetObjectId));
+    assert.equal(out.nativeStrokes,items.filter(item=>item.brush!=='tape').length);
+    assert.equal(out.nativeTapes,nativeTape?2:0);
     assert.equal(out.objectEncoding[1].targetObjects[0].kind,nativeTape?'tape':'stroke');
     if(nativeTape){
       const readback=await verifyExportReadback(out.bytes,'goodnotes',doc.name,doc,out.objectEncoding,out.pdfBackgrounds);

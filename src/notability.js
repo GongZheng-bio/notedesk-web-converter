@@ -786,6 +786,17 @@ function paintBoundsIndex([width,height]) {
   };
 }
 
+const defaultPageWidth=610;
+
+export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth}={}) {
+  if (item.backgroundColor) return 'text-background';
+  if ((item.highlightColor || item.runs?.some(run=>run.highlightColor))) return 'character-highlight';
+  // The native box origin is offset by a rotated five-unit inset.
+  const angle=(item.rotation??0)*Math.PI/180;
+  const originY=item.rect[1]-5*(size[0]/pageWidth)*(Math.sin(angle)+Math.cos(angle));
+  if (!(originY>=0 && originY<size[1])) return 'text-page-origin';
+}
+
 export async function exportNotability(model, {editableText = false, includeRecordings = false, nativeTape = false} = {}) {
   for (const pageNumber of model.pageOrder) {
     const unsupportedDash=model.pages[pageNumber-1].annotations.find(item=>item.notabilityUnknownDashStyle);
@@ -816,7 +827,7 @@ export async function exportNotability(model, {editableText = false, includeReco
     }
   }
   const width=model.sourceFormat==='note' && model.notabilityPageWidth>=100 &&
-    model.notabilityPageWidth<=10000 ? model.notabilityPageWidth : 610;
+    model.notabilityPageWidth<=10000 ? model.notabilityPageWidth : defaultPageWidth;
   const points=[], lengths=[], colors=[], widths=[], styles=[], pressures=[];
   const reviewPattern={};
   const objectPatterns={};
@@ -834,15 +845,8 @@ export async function exportNotability(model, {editableText = false, includeReco
     // The client may reset native images placed at later PDF page boundaries.
     const safeImageTop=pageIndex===0 ? 0 : 4*scale;
     const planned=page.annotations.map((ink,objectIndex)=>{
-      let text=false;
-      const textHighlight=ink.kind==='text' &&
-        (ink.highlightColor || ink.runs?.some(run=>run.highlightColor));
-      if(editableText && ink.kind==='text' && ink.text && !ink.backgroundColor && !textHighlight) {
-        // A text box has a rotated five-unit inset. Do not let its origin fall on the previous page.
-        const angle=(ink.rotation??0)*Math.PI/180;
-        const originY=ink.rect[1]-5*scale*(Math.sin(angle)+Math.cos(angle));
-        text=originY>=0 && originY<page.size[1];
-      }
+      const text=Boolean(editableText && ink.kind==='text' && ink.text &&
+        !notabilityTextFallback(ink,page.size,{pageWidth:width}));
       const pixels=ink.kind==='image' && (ink.opacity??1)===1 &&
         ink.rect[1]>=safeImageTop && ink.rect[1]<page.size[1] && imageSize(ink.bytes);
       const outsidePage=([x,y])=>x<0 || x>page.size[0] || y<0 || y>=page.size[1];

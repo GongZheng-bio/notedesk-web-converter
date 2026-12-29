@@ -180,8 +180,10 @@ export async function samePdfPage(left, right, rightIndex, {ignoreLinkAnnotation
 }
 
 const nonPaintingOperators = new Set(['q','Q','cm','w','J','j','M','m','l','c','v','y','h','re','W','W*','n','g','G','rg','RG','k','K']);
+const fillOperators = new Set(['f','F','f*','B','B*','b','b*']);
+const strokeOperators = new Set(['S','s','B','B*','b','b*']);
 
-// Only report blank when all streams can be decoded and contain no paint operators.
+// Only report blank when every decoded operation is known to paint nothing.
 export function isBlankPdfContent(page) {
   const {context}=page.doc;
   const name=PDFName.of;
@@ -189,7 +191,8 @@ export function isBlankPdfContent(page) {
   const active=new Set();
   let remainingBytes=1024*1024;
   let remainingStreams=512;
-  function isBlankStream(stream,resources) {
+  const initialGraphics=()=>({fill:1,stroke:1,stack:[]});
+  function isBlankStream(stream,resources,graphics) {
     if (!(stream instanceof PDFRawStream || stream instanceof PDFContentStream)) return false;
     if (active.has(stream) || active.size>=32 || --remainingStreams<0) return false;
     if (stream.getContentsSize()>remainingBytes) return false;
@@ -201,18 +204,37 @@ export function isBlankPdfContent(page) {
       if (remainingBytes<0) return false;
       // PDF names and comments may abut operators without whitespace. Stop
       // on any unrecognized syntax, including strings and inline images.
-      const tokens=/[\x00\t\n\f\r ]+|%[^\r\n]*|\/?[^\x00\t\n\f\r ()<>\[\]{}\/%]+|./gs;
+      const tokens=/[\x00\t\n\f\r ]+|%[^\r\n]*|\[[\d.\s+-]*\]\s*[-+]?(?:\d+\.?\d*|\.\d+)\s+d(?=[\s%/]|$)|\/?[^\x00\t\n\f\r ()<>\[\]{}\/%]+|./gs;
       const data=decoder.decode(bytes);
       let objectName;
       for (const [token] of data.matchAll(tokens)) {
         if (/^[\x00\t\n\f\r %]/.test(token)) continue;
         if (objectName) {
-          if (token!=='Do') return false;
-          const xObjects=resources?.lookupMaybe(name('XObject'),PDFDict);
-          const form=xObjects?.lookupMaybe(name(objectName),PDFRawStream);
-          if (!form || form.dict.lookupMaybe(name('Subtype'),PDFName)!==name('Form') ||
-              !isBlankStream(form,form.dict.lookupMaybe(name('Resources'),PDFDict))) return false;
+          if (token==='gs') {
+            const ext=resources?.lookupMaybe(name('ExtGState'),PDFDict);
+            const state=ext?.lookupMaybe(name(objectName),PDFDict);
+            if (!state) return false;
+            graphics.fill=state.lookupMaybe(name('ca'),PDFNumber)?.asNumber()??graphics.fill;
+            graphics.stroke=state.lookupMaybe(name('CA'),PDFNumber)?.asNumber()??graphics.stroke;
+          } else if (token==='Do') {
+            const xObjects=resources?.lookupMaybe(name('XObject'),PDFDict);
+            const form=xObjects?.lookupMaybe(name(objectName),PDFRawStream);
+            // Analyze the form independently. Transparency groups can reset alpha.
+            if (!form || form.dict.lookupMaybe(name('Subtype'),PDFName)!==name('Form') ||
+                !isBlankStream(form,form.dict.lookupMaybe(name('Resources'),PDFDict)??resources,initialGraphics())) return false;
+          } else return false;
           objectName=undefined;
+        } else if (token==='q') {
+          graphics.stack.push([graphics.fill,graphics.stroke]);
+        } else if (token==='Q') {
+          const saved=graphics.stack.pop();
+          if (!saved) return false;
+          [graphics.fill,graphics.stroke]=saved;
+        } else if (fillOperators.has(token) || strokeOperators.has(token)) {
+          if ((fillOperators.has(token) && graphics.fill!==0) ||
+              (strokeOperators.has(token) && graphics.stroke!==0)) return false;
+        } else if (token.startsWith('[') && token.length>1) {
+          continue; // A line dash pattern modifies graphics state without painting.
         } else if (/^\/(?:#[\da-fA-F]{2}|[^#\s()<>\[\]{}\/%])+$/u.test(token)) {
           objectName=token.slice(1);
         } else if (!nonPaintingOperators.has(token) && !/^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(token)) {
@@ -228,7 +250,8 @@ export function isBlankPdfContent(page) {
     const content=page.node.Contents();
     const streams=content instanceof PDFArray ? content.asArray() : content ? [content] : [];
     const resources=page.node.Resources();
-    return streams.every(ref=>isBlankStream(context.lookup(ref),resources));
+    const graphics=initialGraphics();
+    return streams.every(ref=>isBlankStream(context.lookup(ref),resources,graphics)) && !graphics.stack.length;
   } catch { return false; }
 }
 

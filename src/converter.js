@@ -7,7 +7,7 @@ import {sheet, documentModel, objectFailure} from './model.js';
 import {importFreeNotes, exportFreeNotes} from './freenotes.js';
 
 import {importGoodNotes, exportGoodNotes} from './goodnotes.js';
-import {importNotability, exportNotability} from './notability.js';
+import {importNotability, exportNotability, notabilityTextFallback} from './notability.js';
 import {importMarginNote, exportMarginNote} from './marginnote.js';
 import {insertBlanks} from './margin-layout.js';
 import {importStarNote} from './starnote.js';
@@ -73,7 +73,9 @@ function verifyPdfBackgroundMappings(model,restored,backgrounds,readbackMappings
         if (!matches.get(actual.originalBytes)) reason='导出回读的 PDF 底图字节与源文件不一致';
       }
     }
-    if (!reason && plannedBytes) {
+    if (!reason && pdfResources && !plannedBytes?.length) {
+      reason='导出计划缺少 PDF 底图打包前的资源字节';
+    } else if (!reason && plannedBytes) {
       if (!comparedResources.has(plannedBytes)) comparedResources.set(plannedBytes,new Map());
       const matches=comparedResources.get(plannedBytes);
       const actualBytes=actual?.originalBytes;
@@ -270,6 +272,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       item.kind==='text'?'文本':item.kind==='image'?'图片':item.kind==='card'?'MarginNote 卡片':item.kind,
       sourceObjectId:trace.sourceObjectId,targetObjectId:item.targetObjectId,
       ...(expectedBrushCode===undefined ? {} : {expectedBrushCode}),
+      ...(item.nativeBrushReused ? {nativeBrushReused:true} : {}),
       modelObject:trace.modelObject??trace.object,direct:trace.targetObjects.length===1};
     }))??[];
   const invalidRecords=trackedObjects.filter(record=>!record.targetObjectId).map(record=>({
@@ -289,6 +292,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     return byId;
   }) : [];
   const objectIssues=[];
+  const matchedObjects=new Set();
   const matchedTargetObjects={};
   const matchedTags=new Map();
   const nativeObjectComparison={compared:0,attributeDifferences:[]};
@@ -306,6 +310,11 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       continue;
     }
     const [actual]=matches;
+    if (matchedObjects.has(actual)) {
+      objectIssues.push({...record,reason:'多个导出记录指向同一个回读对象'});
+      continue;
+    }
+    matchedObjects.add(actual);
     checkBrushCode(record,actual);
     if (record.kind==='tag') {
       const plates=candidates.filter(item=>item.kind==='image' && item.sourceType===45 && item.starTagPlate===true);
@@ -314,6 +323,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         continue;
       }
       matchedTags.set(JSON.stringify([record.page,record.targetObjectId]),record.sourceObjectId);
+      matchedObjects.add(plates[0]);
     }
     matchedTargetObjects[record.kind]=(matchedTargetObjects[record.kind]??0)+1;
     const sourcePage=model.pageOrder?.[record.page-1]??record.page;
@@ -352,11 +362,12 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   const compareEncodedWidths=target==='note'||target==='freenotes';
   const strokeComparison={comparedRecords:0,comparedPoints:0,uncomparedRecords:0,
     maxPositionDeltaPt:null,maxWidthDeltaPt:null,maxPositionSample:null,maxWidthSample:null,
-    ...(compareEncodedWidths ? {maxEncodedWidthDeltaPt:null,maxEncodedWidthSample:null} : {}),
+    ...(compareEncodedWidths ? {comparedEncodedWidthPoints:0,maxEncodedWidthDeltaPt:null,maxEncodedWidthSample:null} : {}),
     attributeDifferences:[],pressureDifferences:[],uncomparedPointRecords:[]};
   const plannedWidths=new Map(widthChanges.filter(change=>change.targetObjectId)
     .map(change=>[JSON.stringify([change.page,change.targetObjectId]),change.after]));
   const reportedSplitObjects=new Set();
+  let verifiedNativeBrushRecords=0;
   const shapeComparison={matchedRecords:0,comparedRecords:0,uncomparedRecords:0,geometryMismatches:0,
     attributeMismatches:0,uncomparedAttributeMismatches:0,uncomparedRecordsDetails:[]};
   for (const {direct, ...record} of trackedStrokes) {
@@ -376,6 +387,22 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     const sourcePage=model.pageOrder?.[record.page-1]??record.page;
     const original=model.pages[sourcePage-1]?.annotations[record.modelObject-1];
     checkBrushCode(record,actual);
+    if (matchedObjects.has(actual)) {
+      objectIssues.push({...record,reason:'多个导出记录指向同一个回读对象'});
+      continue;
+    }
+    matchedObjects.add(actual);
+    if (target==='starnote' && record.nativeBrushReused) {
+      const before=original?.starBroadNib, after=actual.starBroadNib;
+      if (!before || !after || !sameBytes(before.pointBytes,after.pointBytes) ||
+          before.diameter!==after.diameter || before.color!==after.color || before.secondaryColor!==after.secondaryColor ||
+          before.fields.length!==after.fields.length || !before.fields.every(([key,bytes],index)=>
+            key===after.fields[index][0] && sameBytes(bytes,after.fields[index][1]))) {
+        objectIssues.push({...record,sourcePage,reason:'StarNote 宽笔尖的原生点数据或笔刷参数与源笔迹不一致'});
+        continue;
+      }
+      verifiedNativeBrushRecords++;
+    }
     if (record.kind==='shape') {
       shapeComparison.matchedRecords++;
       const numericClose=(left,right)=>typeof left==='number' && typeof right==='number' && Math.abs(left-right)<1e-5;
@@ -471,6 +498,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     strokeComparison.comparedRecords++;
     strokeComparison.comparedPoints+=targetPoints;
     const planned=plannedWidths.get(JSON.stringify([record.page,record.targetObjectId]));
+    const comparableEncodedWidths=compareEncodedWidths && (!planned || planned.length===targetPoints);
+    if (comparableEncodedWidths) strokeComparison.comparedEncodedWidthPoints+=targetPoints;
     for (const [i,[x,y]] of actual.points.entries()) {
       const [sourceX,sourceY]=original.points[i];
       const width=actual.width*(actual.widthFactors?.[i]??1);
@@ -479,7 +508,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       const widthDelta=Math.abs(width-sourceWidth);
       const expected=planned?.length===targetPoints ? planned[i] : sourceWidth;
       const encodingDelta=Math.abs(width-expected);
-      if (compareEncodedWidths && (!planned || planned.length===targetPoints) &&
+      if (comparableEncodedWidths &&
           (strokeComparison.maxEncodedWidthDeltaPt===null || encodingDelta>strokeComparison.maxEncodedWidthDeltaPt)) {
         strokeComparison.maxEncodedWidthDeltaPt=encodingDelta;
         strokeComparison.maxEncodedWidthSample={...record,sourcePage,sample:i+1,expected,actual:width};
@@ -492,6 +521,13 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         strokeComparison.maxWidthDeltaPt=widthDelta;
         strokeComparison.maxWidthSample={...record,sourcePage,sample:i+1,before:sourceWidth,after:width};
       }
+    }
+  }
+  if (Array.isArray(objectEncoding) && target!=='pdf' && target!=='marginpkg') {
+    for (const [index,page] of restored.pages.entries()) for (const item of page.annotations) {
+      if (matchedObjects.has(item)) continue;
+      objectIssues.push({page:index+1,kind:item.kind,targetObjectId:item.targetObjectId??item.sourceId??null,
+        reason:'导出回读发现转换计划中没有的对象'});
     }
   }
   if (objectIssues.length) throw Object.assign(Error('导出回读发现 '+objectIssues.length+' 个原生对象缺失或与导出记录不符'),{objectIssues});
@@ -517,6 +553,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     if (Object.hasOwn(readbackObjectKinds,item.kind)) readbackObjectKinds[item.kind]++;
   }
   return {status:'passed',format:target,pages:pages.length,pageSizes:pages,matchedStrokeRecords:trackedStrokes.length,
+    ...(verifiedNativeBrushRecords ? {verifiedNativeBrushRecords} : {}),
     ...(backgroundPages.length ? {pdfBackgroundReferencePages:backgroundPages} : {}),
     ...(verifiedPdfBackgroundPages.size ? {pdfBackgroundMappings:[...verifiedPdfBackgroundPages.values()]} : {}),
     ...(originalPdfVerifiedPages.length ? {originalPdfVerifiedPages} : {}),
@@ -684,11 +721,13 @@ async function runConversion(file,target,options,state) {
       }
       model=await importFreeNotes(archive,name,{appearancePdf,appearanceBytes,preserveAllPdfPages,
         recoverErasedInk:options?.recoverErasedInk===true,preserveLegacyGlyphAppearance:target==='note',
+        preserveTextAppearance:target==='note' && options?.editableText!==true,
+        textFallback:target==='note' && options?.editableText===true ? notabilityTextFallback : undefined,
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});
     } else if (source==='goodnotes') {
       model=await importGoodNotes(archive,name,{collectObjectFailures:true});
     } else {
-      model = source==='starnote' ? await importStarNote(archive,name,{collectObjectFailures:true}) : source==='marginpkg' ? await importMarginNote(archive, name, {linkedPdf:true,editable:['freenotes','note','goodnotes'].includes(target),collectAppearanceIssues:!!options?.appearancePdf}) : await adapters[source][0](archive, name);
+      model = source==='starnote' ? await importStarNote(archive,name,{collectObjectFailures:true,collectPaperFailures:!!options?.appearancePdf}) : source==='marginpkg' ? await importMarginNote(archive, name, {linkedPdf:true,editable:['freenotes','note','goodnotes'].includes(target),collectAppearanceIssues:!!options?.appearancePdf}) : await adapters[source][0](archive, name);
     }
   }
   model.sourceFormat ??= source;
@@ -708,7 +747,7 @@ async function runConversion(file,target,options,state) {
     if(retained) model.warnings.push(retained+' 条留白笔迹保留为独立笔迹，目标格式的编辑能力以实际软件为准');
   }
   if (model.erasureRecovery) state.erasureRecovery=model.erasureRecovery;
-  let goodNotesSourcePages;
+  let appearanceSourcePages;
   if (source==='goodnotes') {
     const issues=[...(model.objectIssues??[])];
     if (issues.length) state.unidentifiedObjects=issues.length;
@@ -731,7 +770,7 @@ async function runConversion(file,target,options,state) {
       throw Object.assign(objectFailure(page,type,reason+'。请添加同一本 Goodnotes 笔记导出的配套 PDF'),{objectIssues:issues});
     }
     if (issues.length) {
-      goodNotesSourcePages=model.pages.slice();
+      appearanceSourcePages=model.pages.slice();
       try { await preserveAppearancePages(model,options.appearancePdf,issues,'Goodnotes 配套 PDF'); }
       catch (error) {
         error.objectIssues=[...issues,...(error.objectIssue ? [error.objectIssue] : [])];
@@ -748,6 +787,7 @@ async function runConversion(file,target,options,state) {
         const {page,type,reason}=issues[0];
         throw Object.assign(objectFailure(page,type,reason+'。请添加同一本自由笔记导出的手写 PDF'),{objectIssues:issues});
       }
+      appearanceSourcePages=model.pages.slice();
       try { await preserveAppearancePages(model,options.appearancePdf,issues,'FreeNotes 手写 PDF',{parsedObjects:true}); }
       catch (error) {
         error.objectIssues=[...issues,...(error.objectIssue ? [error.objectIssue] : [])];
@@ -770,9 +810,11 @@ async function runConversion(file,target,options,state) {
     const unresolved=model.sourceObjects.filter(item=>item.status==='unrecognized' || item.status==='failed');
     state.unidentifiedObjects=unresolved.filter(item=>item.status==='unrecognized').length;
     if (unresolved.length) {
-      const issues=unresolved.map(item=>({page:item.page,type:'StarNote 对象 '+item.sourceType,
-        sourceObjectId:item.sourceId,reason:item.reason}));
+      const issues=unresolved.map(item=>item.kind==='paper'
+        ? {page:item.page,type:'StarNote 纸张底图',reason:item.reason,alreadyCounted:true}
+        : {page:item.page,type:'StarNote 对象 '+item.sourceType,sourceObjectId:item.sourceId,reason:item.reason});
       if (source==='starnote' && options?.appearancePdf && issues.every(issue=>model.pages[issue.page-1])) {
+        appearanceSourcePages=model.pages.slice();
         try { await preserveAppearancePages(model,options.appearancePdf,issues,'StarNote 外观 PDF'); }
         catch (error) {
           error.objectIssues=[...issues,...(error.objectIssue ? [error.objectIssue] : [])];
@@ -841,8 +883,12 @@ async function runConversion(file,target,options,state) {
   const output=target==='pdf' ? await makePdfWithLinkReport(model) : await adapters[target][1](model,exportOptions);
   const appearancePages=output.appearancePages??model.appearancePages;
   const replacedPages=new Set(appearancePages?.map(({page})=>page));
-  const traceModel=goodNotesSourcePages ? {...model,pages:model.pages.map((page,index)=>
-    replacedPages.has(index+1) ? {...page,annotations:goodNotesSourcePages[index].annotations} : page)} : model;
+  const sourceAnnotations=new Map(model.appearanceSourceAnnotations);
+  if (appearanceSourcePages) for (const page of replacedPages) {
+    if (!sourceAnnotations.has(page)) sourceAnnotations.set(page,appearanceSourcePages[page-1].annotations);
+  }
+  const traceModel=sourceAnnotations.size ? {...model,pages:model.pages.map((page,index)=>
+    sourceAnnotations.has(index+1) ? {...page,annotations:sourceAnnotations.get(index+1)} : page)} : model;
   const modelObjects={stroke:0,text:0,image:0,shape:0};
   let total=0;
   for (const page of traceModel.pages) for (const item of page.annotations) {
@@ -853,7 +899,7 @@ async function runConversion(file,target,options,state) {
     image:output.nativeImages??0,shape:output.nativeShapes??0,
     ...(output.nativeCards===undefined ? {} : {card:output.nativeCards}),
     ...(output.nativeTags ? {tag:output.nativeTags} : {}),
-    ...(target==='starnote' && output.nativeTapes ? {tape:output.nativeTapes} : {})};
+    ...(['starnote','goodnotes'].includes(target) && output.nativeTapes ? {tape:output.nativeTapes} : {})};
   const nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
   state.nativeObjects={...native,total:nativeTotal};
   const appearanceObjectCountKnown=appearancePages?.every(page=>page.objectCountKnown!==false &&
@@ -914,7 +960,7 @@ async function runConversion(file,target,options,state) {
   }));
   let objectEncoding=target==='pdf' ? model.pageOrder.flatMap((sourcePage,index)=>backgroundTrace(index+1,sourcePage))
     : output.objectEncoding??null;
-  if ((output.appearancePages?.length || goodNotesSourcePages) && objectEncoding) {
+  if ((output.appearancePages?.length || sourceAnnotations.size) && objectEncoding) {
     objectEncoding=objectEncoding.filter(item=>!replacedPages.has(item.page));
     const replaced=appearancePages.flatMap(({page})=>backgroundTrace(page,model.pageOrder[page-1]));
     objectEncoding=[...objectEncoding,...replaced].sort((a,b)=>a.page-b.page || a.modelObject-b.modelObject);
@@ -931,9 +977,8 @@ async function runConversion(file,target,options,state) {
   const flattened=tracedPdfObjects===undefined
     ? (output.flattenedObjects==null || appearanceObjects===null ? null : output.flattenedObjects+appearanceObjects)
     : appearanceObjects===null ? null :
-      tracedPdfObjects+(goodNotesSourcePages ?
-        appearanceObjects-appearancePages.reduce((count,{page})=>count+goodNotesSourcePages[page-1].annotations.length,0) :
-        output.appearancePages?.length ? 0 : appearanceObjects);
+      tracedPdfObjects+(output.appearancePages?.length ? 0 : appearanceObjects-
+        [...sourceAnnotations.values()].reduce((count,annotations)=>count+annotations.length,0));
   state.encodedObjects=encodedObjects;
   state.partlyFlattenedObjects=partlyFlattenedObjects;
   state.pdfBackgroundObjects=flattened;
@@ -946,7 +991,7 @@ async function runConversion(file,target,options,state) {
   state.omittedLinks=output.omittedLinks??null;
   state.readbackVerification='failed';
   const readback=await verifyExportReadback(output.bytes??output,target,name,traceModel,objectEncoding,pdfBackgrounds,
-    output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources);
+    output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources??new Map());
   delete state.readbackVerification;
   const objectEncodingSummary=objectEncoding?.reduce((counts,{modelKind,targetObjects})=>{
     if (targetObjects.length) counts.sourceObjectsWithNativeRecords++;
@@ -961,7 +1006,7 @@ async function runConversion(file,target,options,state) {
     const archiveReadback=trace.targetObjects?.length ? 'native-records-matched' :
       isInPdfBackground(trace) && target!=='pdf' ? 'pdf-background-reference-matched' :
         target==='pdf' && isInPdfBackground(trace) ? 'pdf-page-structure-only' : 'not-individually-checked';
-    const annotation=model.pages[(trace.sourcePage??model.pageOrder[trace.page-1])-1]?.annotations[(trace.modelObject??trace.object)-1];
+    const annotation=traceModel.pages[(trace.sourcePage??model.pageOrder[trace.page-1])-1]?.annotations[(trace.modelObject??trace.object)-1];
     const erasureFragment=annotation?.erasureFragment && {
       sourceObjectId:annotation.erasedFromSourceObjectId??null,
       index:annotation.erasureFragment,count:annotation.erasureFragmentCount,
@@ -1032,6 +1077,8 @@ async function runConversion(file,target,options,state) {
     const formatDelta=value=>value>0 && value<0.000001?'<0.000001':String(Number(value.toFixed(6)));
     details.push('与源笔迹逐点对照 '+comparison.comparedRecords+' 条、'+comparison.comparedPoints+' 个采样点，最大坐标偏差 '+
       formatDelta(comparison.maxPositionDeltaPt)+' pt，最大线宽差 '+formatDelta(comparison.maxWidthDeltaPt)+' pt（含线宽补偿）');
+    if (comparison.comparedEncodedWidthPoints) details.push('按导出计划核对 '+comparison.comparedEncodedWidthPoints+
+      ' 个采样点的编码线宽，最大偏差 '+formatDelta(comparison.maxEncodedWidthDeltaPt)+' pt');
   }
   if (comparison?.uncomparedRecords) details.push(comparison.uncomparedRecords+' 条已回读的笔迹未逐点对照，原因见报告');
   details.push(...readbackDifferenceDetails(readback));

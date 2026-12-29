@@ -154,6 +154,19 @@ test('blank PDF detection follows named Form resources without treating unknown 
   assert.deepEqual(readback.getPages().map(isBlankPdfContent),[true,true,false,false,false,false]);
 });
 
+test('blank PDF detection tracks fill and stroke opacity across content streams',async()=>{
+  const pdf=await PDFDocument.create();
+  const {context}=pdf;
+  for (const tail of ['', '10 10 20 20 re S', 'Q 10 10 20 20 re f']) {
+    const page=pdf.addPage([100,100]);
+    page.node.setExtGState(PDFName.of('TransparentFill'),context.obj({ca:0}));
+    page.node.addContentStream(context.register(context.flateStream('q /TransparentFill gs')));
+    page.node.addContentStream(context.register(context.flateStream('10 10 20 20 re f '+tail+(tail.startsWith('Q')?'':' Q'))));
+  }
+  const reopened=await readPdf(await pdf.save());
+  assert.deepEqual(reopened.getPages().map(isBlankPdfContent),[true,false,false]);
+});
+
 test('PDF-backed images fail with object location when embedding would omit pages or annotations',async()=>{
   for (const annotated of [true,false]) {
     const asset=await PDFDocument.create();

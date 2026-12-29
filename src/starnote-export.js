@@ -594,7 +594,8 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     const pageNumber=index+1;
     if (page.edits?.length) throw objectFailure(pageNumber,'PDF 底图','StarNote 尚无法保留此页面对底图的编辑');
     const background=page.paperBackgroundColor??'#ffffff';
-    if (!/^#[0-9a-f]{6}$/i.test(background) || (page.paperBackgroundOpacity??1)!==1) {
+    const backgroundOpacity=page.paperBackgroundOpacity??1;
+    if (!/^#[0-9a-f]{6}$/i.test(background) || !Number.isFinite(backgroundOpacity) || backgroundOpacity<0 || backgroundOpacity>1) {
       throw objectFailure(pageNumber,'纸张底色','StarNote 实验导出尚无法保留此纸张底色');
     }
     const paperColor=(0xff000000+parseInt(background.slice(1),16))|0;
@@ -608,7 +609,9 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     const rect={left:0,top:0,right:page.size[0]*units,bottom:page.size[1]*units};
     const templatePath='template/json/'+id+'.template_json';
     let contentType='geo_layout', contentPath='/document/'+doc+'/'+templatePath, contentPageId=id;
-    if (page.paperTemplate || page.paper || pdfObjects.length || linkedCompanion(page)) {
+    // Preserve the original alpha in PDF when the native template would use an opaque fill.
+    if (page.paperTemplate || page.paper || pdfObjects.length || linkedCompanion(page) ||
+        (page.paperBackgroundColor && backgroundOpacity!==1)) {
       const group=groups.get(groupPdf(page));
       try {
         const original=pdfObjects.length || linkedCompanion(page) ? null : reusablePdfs.get(page);

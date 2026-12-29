@@ -96,7 +96,7 @@ async function pdfPaper(row,files,root,cache) {
   return {pdf,index,originalBytes,resource:filename};
 }
 
-async function paper(page,files,root,id,contentPath,warnings,pageNumber) {
+async function paper(page,files,root,id,contentPath) {
   const directory=root+'template/json/';
   const fallback=directory+id+'.template_json';
   let key=fallback;
@@ -115,11 +115,10 @@ async function paper(page,files,root,id,contentPath,warnings,pageNumber) {
   }
   const props=jsonValue(template).properties;
   const color=props.fillAttr?.color??-1, path=props.imageAttr?.relativePath;
-  if (!path && color===-1) {
-    if (props.resourceAttr?.resName!=='template_empty') {
-      warnings.add('第 '+pageNumber+' 页未识别的 StarNote 纸张模板已改用白纸，未保留纸张图案');
-    }
-    return;
+  if (!path) {
+    const templateName=props.resourceAttr?.resName;
+    if (templateName && templateName!=='template_empty') throw Error('无法重建纸张模板 '+templateName);
+    if (color===-1) return;
   }
   const pdf=await PDFDocument.create(), p=pdf.addPage(page.size);
   const [width,height]=page.size;
@@ -375,7 +374,7 @@ async function addObject(row,page,files,root,points,warnings) {
 
 export {identifyNoteArchive};
 
-export async function importStarNote(outer,name,{collectObjectFailures=false}={}) {
+export async function importStarNote(outer,name,{collectObjectFailures=false,collectPaperFailures=false}={}) {
   let files=outer;
   if (outer.has('extraInfo')) {
     const entries=[...outer].filter(([p])=>/^[^/]+\.note$/i.test(p));
@@ -399,9 +398,11 @@ export async function importStarNote(outer,name,{collectObjectFailures=false}={}
       if (contentType==='import_pdf' || contentType==='pdf') page.paper=await pdfPaper(virtual,files,root,pdfs);
       else if (contentType && contentType!=='geo_layout') throw Error('无法解析页面内容类型 '+contentType);
       else if (!contentType && pdfScene) throw Error('缺少 PDF 页面引用');
-      else await paper(page,files,root,id,virtual?.text(10),warnings,pages.size+1);
+      else await paper(page,files,root,id,virtual?.text(10));
     } catch (error) {
-      throw objectFailure(pages.size+1,'StarNote 纸张底图',error.message);
+      const pageNumber=pages.size+1;
+      if (!collectPaperFailures) throw objectFailure(pageNumber,'StarNote 纸张底图',error.message);
+      sourceObjects.push({page:pageNumber,pageId:id,kind:'paper',status:'failed',reason:error.message});
     }
     pages.set(id,page);
   }

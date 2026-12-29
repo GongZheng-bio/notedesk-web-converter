@@ -1071,9 +1071,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   });
   const flattenedShapes = background.reduce((n,p)=>n+p.annotations.filter(a=>a.kind==='shape').length,0);
   const flattenedObjects = background.reduce((n,p)=>n+p.annotations.length,0);
-  const nativeStrokes=native.flat().filter(item=>item.kind==='stroke').length;
-  const nativeTapes=nativeTape ? native.flat().filter(item=>item.tapePattern).length : 0;
-  if(nativeTapes) warnings.push('Goodnotes 原生胶布使用目标应用的纹理');
+  let nativeStrokes=0, nativeTapes=0;
   const doubleLines=native.flat().filter(item=>item.parallelSpacing).length;
   const nativeText=native.flat().filter(item=>item.kind==='text').length;
   const base={...model,pages:background};
@@ -1131,6 +1129,8 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
       const targetObjectId=nextId();
       const {record,...encoding}=encodeObject(item,j,bytes,targetObjectId);
       encoded.push(record);
+      if (encoding.kind==='stroke') nativeStrokes++;
+      if (encoding.kind==='tape') nativeTapes++;
       trace.method='native-layer';
       trace.targetObjects.push({page:i+1,targetObjectId,...encoding});
       const caption=pairedCaptions.get(item);
@@ -1152,6 +1152,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     event(pid,54,join([f(1,doc),f(2,pid),f(3,ver(template)),f(4,ver('4'+String(i).padStart(5,'0')+'2')),stamp(),owner]));
     event(nid,105,join([f(1,1),f(2,doc),f(4,nid),f(6,'auto'),stamp(),owner]));
   }
+  if (nativeTapes) warnings.push('Goodnotes 原生胶布使用目标应用的纹理');
   if (doubleLines) warnings.push(doubleLines+' 条双线各写入两条可编辑笔迹');
   if (compressedPhotos) warnings.push(compressedPhotos+' 张大图保留像素尺寸并重新编码为高质量 JPEG');
   if (retainedPhotos) warnings.push(retainedPhotos+' 张符合压缩条件的大图仍保留原始附件');
@@ -1161,5 +1162,5 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   if (brushChanges.length) warnings.push(brushChanges.length+' 个笔迹对象存在笔刷映射差异，详见报告');
   const omittedLinks=omittedPageLinks.reduce((sum,page)=>sum+page.count,0);
   if(omittedLinks) warnings.push(omittedLinks+' 条页面跳转链接未随笔记导出');
-  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes:nativeStrokes-(model.sourceFormat==='starnote'?nativeShapes:0),nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources,pdfBackgroundPages:pdfBackgrounds.length,omittedLinks,omittedPageLinks,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
+  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes,nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources,pdfBackgroundPages:pdfBackgrounds.length,omittedLinks,omittedPageLinks,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
 }

@@ -935,7 +935,7 @@ function eraseStrokeFragments(points,diameters,erasers) {
   return fragments;
 }
 
-export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false} = {}) {
+export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false,preserveTextAppearance=false,textFallback} = {}) {
   const roots = [...files.keys()].filter(path => path.endsWith('.frnote/document.dat'));
   if (roots.length !== 1) throw Error('自由笔记文档目录无效');
   const root = roots[0].slice(0, -'document.dat'.length);
@@ -959,6 +959,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   const checkedAppearanceAssets = new Map();
   const appearanceIssues = [];
   const appearancePages = [];
+  const appearanceSourceAnnotations = new Map();
   const warnings = new Set();
   const erasureRecovery=[];
   let foldedAppearancePdf;
@@ -1298,16 +1299,20 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     }
     annotations.sort((a,b) => Number(Boolean(b.fullPage))-Number(Boolean(a.fullPage)) ||
       a.stamp.num(1)-b.stamp.num(1) || a.stamp.num(2)-b.stamp.num(2));
-    if (preserveLegacyGlyphAppearance || (appearancePdf && preserveHighlightedTextAppearance)) {
+    if (preserveLegacyGlyphAppearance || (appearancePdf && (preserveHighlightedTextAppearance || preserveTextAppearance || textFallback))) {
       for (const [index,{item}] of annotations.entries()) {
         if (item.kind!=='text') continue;
         const legacyGlyph=preserveLegacyGlyphAppearance && item.glyphBounds;
         const highlighted=appearancePdf && preserveHighlightedTextAppearance && hasCharacterHighlight(item);
-        if (!legacyGlyph && !highlighted) continue;
+        const textAppearance=appearancePdf && (item.text?.trim() || item.backgroundColor) &&
+          (preserveTextAppearance ? 'text-layout' : textFallback?.(item,size));
+        if (!legacyGlyph && !highlighted && !textAppearance) continue;
+        const detail=highlighted ? 'character-highlight' : legacyGlyph ? undefined : textAppearance;
         appearanceIssues.push({page:pageNumber,type:'FreeNotes 文本',object:index+1,
           sourceObjectId:item.sourceId,fontKey:item.fontKey,status:'appearance-unsupported',alreadyCounted:true,
-          ...(highlighted ? {detail:'character-highlight'} : {}),
-          reason:highlighted ? '使用配套 PDF 保留字符高亮及原文字排版' : 'FreeNotes 字形外观不能从字体名称和边界可靠重建'});
+          ...(detail ? {detail} : {}),
+          reason:highlighted ? '使用配套 PDF 保留字符高亮及原文字排版' : legacyGlyph ?
+            'FreeNotes 字形外观不能从字体名称和边界可靠重建' : '使用配套 PDF 保留源字体及文字排版'});
       }
     }
     const page = sheet(size, paper, annotations.map(({item})=>item));
@@ -1380,6 +1385,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           throw objectFailure(pageNumber,'FreeNotes 手写 PDF',error.message);
         }
         appearanceIssues.splice(firstIssue);
+        appearanceSourceAnnotations.set(pageNumber,page.annotations);
         appearancePages.push({page:pageNumber,objects,foldedAnnotations:foldedAnnotationCount>0,
           parsedObjects:annotations.map(({item},index)=>({object:index+1,kind:item.kind,
             sourceObjectId:item.sourceId??null})),
@@ -1451,15 +1457,19 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   }
   if (appearancePages.length) {
     model.appearancePages=appearancePages;
+    model.appearanceSourceAnnotations=appearanceSourceAnnotations;
     if (preserveAllPdfPages) model.warnings.push('已使用提供的 FreeNotes 手写 PDF 保留整本页面外观，页内对象不可单独编辑。请核对 PDF 与原笔记的页序和内容');
     const isMask=issue=>issue.type==='FreeNotes 笔迹' && issue.status==='appearance-unsupported';
     const maskedPages=appearancePages.filter(page=>page.objects.some(isMask));
     const unresolvedPages=appearancePages.filter(page=>page.objects.some(issue=>!isMask(issue) && !issue.alreadyCounted));
-    const glyphPages=appearancePages.filter(page=>page.objects.some(issue=>issue.alreadyCounted && issue.detail!=='character-highlight'));
+    const glyphPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 文本' && issue.alreadyCounted && !issue.detail));
+    const layoutPages=appearancePages.filter(page=>page.objects.some(issue=>
+      ['text-layout','text-background','text-page-origin'].includes(issue.detail)));
     const highlightPages=appearancePages.filter(page=>page.objects.some(issue=>issue.detail==='character-highlight'));
     if (maskedPages.length) model.warnings.push('第 '+maskedPages.map(item=>item.page).join('、')+' 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹');
     if (unresolvedPages.length) model.warnings.push('第 '+unresolvedPages.map(item=>item.page).join('、')+' 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象');
     if (glyphPages.length) model.warnings.push('第 '+glyphPages.map(item=>item.page).join('、')+' 页的旧版字形使用配套 PDF 保留外观，页内对象不可单独编辑');
+    if (layoutPages.length) model.warnings.push('第 '+layoutPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留原字体及文字排版，页内对象不可单独编辑');
     if (highlightPages.length) model.warnings.push('第 '+highlightPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留字符高亮及排版，页内对象不可单独编辑，尚未逐项核对外观');
   }
   if (tapeCount) model.warnings.push(tapeCount+' 条自由笔记胶带无法点击揭开，未提供印花的胶带按纯色显示');

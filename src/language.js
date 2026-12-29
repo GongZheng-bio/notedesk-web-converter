@@ -103,6 +103,8 @@ function detail(value) {
   if (backgroundReferences) return 'Readback found valid PDF background references on ' + backgroundReferences[1] + ' pages.';
   const comparison = value.match(/^与源笔迹逐点对照 ([0-9]+) 条、([0-9]+) 个采样点，最大坐标偏差 ([<0-9.]+) pt，最大线宽差 ([<0-9.]+) pt（含线宽补偿）$/);
   if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum width difference ' + comparison[4] + ' pt, including width adjustments.';
+  const encodedWidths = value.match(/^按导出计划核对 ([0-9]+) 个采样点的编码线宽，最大偏差 ([<0-9.]+) pt$/);
+  if (encodedWidths) return 'Checked encoded widths at '+encodedWidths[1]+' sample points against the export plan. Maximum difference '+encodedWidths[2]+' pt.';
   const minimum = value.match(/^(\d+) 个笔迹对象的 (\d+) 个极细采样点由 ([\d.–]+) pt 调至 ([\d.–]+) pt，详见报告$/);
   if (minimum) return minimum[2] + ' very fine sample points across ' + minimum[1] + ' strokes changed from ' + minimum[3] + ' pt to ' + minimum[4] + ' pt.';
   const visibility = value.match(/^([0-9]+) 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告$/);
@@ -120,6 +122,8 @@ function detail(value) {
   if (unresolved) return 'The supplied PDF replaces the following pages because some objects could not be read: ' + unresolved[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check that the PDF includes those objects.';
   const tape = value.match(/^第 (\d+(?:、\d+)*) 页因胶带外观改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 中的胶带遮盖状态$/);
   if (tape) return 'The supplied PDF replaces the following pages to preserve tape appearance: ' + tape[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check the tape coverage in the PDF.';
+  const textLayout=value.match(/^第 (\d+(?:、\d+)*) 页使用配套 PDF 保留原字体及文字排版，页内对象不可单独编辑$/);
+  if (textLayout) return 'Pages '+textLayout[1].replaceAll('、', ', ')+' use the supplied PDF to preserve the original fonts and text layout. Page objects cannot be edited separately.';
   const n = value.match(/^(\d+) (.+)$/);
   if (n && counts.has(n[2])) return n[1] + ' ' + counts.get(n[2]);
   return phrases.get(value) ?? value;

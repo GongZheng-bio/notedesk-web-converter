@@ -518,6 +518,42 @@ test('StarNote reports SVG backgrounds with unsupported drawing instructions', a
   });
 });
 
+test('StarNote requires a matching companion for an unresolved paper template',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const {PDFDocument}=await import('../src/vendor/pdf-lib.mjs');
+  const ink=stroke([[10,20],[30,40]],[2,2],'#123456',1);
+  const fixture=await exportStarNote(documentModel('Paper',[sheet([200,300],null,[ink])]));
+  const files=await unzip(fixture.bytes);
+  const template=[...files.keys()].find(path=>path.endsWith('.template_json'));
+  files.set(template,jsonBytes({properties:{resourceAttr:{resName:'template_unknown_grid'},fillAttr:{color:-1}}}));
+  const source=new File([zipStore([...files])],'Paper.note');
+  await assert.rejects(convert(source,'freenotes'),error=>{
+    const [issue]=error.report.failureObjects;
+    assert.equal(issue.page,1);
+    assert.equal(issue.type,'StarNote 纸张底图');
+    assert.match(issue.reason,/template_unknown_grid/);
+    return true;
+  });
+  const pdf=await PDFDocument.create();
+  const page=pdf.addPage([200,300]);
+  await assert.rejects(convert(source,'freenotes',{appearancePdf:new Blob([await pdf.save()])}),/没有绘制内容/);
+  const transparent=await PDFDocument.create();
+  transparent.addPage([200,300]).drawRectangle({x:10,y:20,width:30,height:40,opacity:0});
+  await assert.rejects(convert(source,'freenotes',{appearancePdf:new Blob([await transparent.save()])}),/没有绘制内容/);
+  page.drawRectangle({x:10,y:20,width:30,height:40});
+  for (const target of targets('starnote')) {
+    const {report}=await convert(source,target,{appearancePdf:new Blob([await pdf.save()])});
+    assert.equal(report.appearancePages[0].objects[0].type,'StarNote 纸张底图');
+    assert.equal(report.modelObjects.stroke,1);
+    assert.equal(report.nativeObjects.stroke,0);
+    assert.equal(report.pdfBackgroundObjects,1);
+    assert.equal(report.objectEncoding[0].method,'pdf-background');
+    assert.equal(report.objectTraceCoverage.status,'complete');
+    assert.equal(report.readbackVerification.status,'passed');
+  }
+});
+
 test('StarNote preserves a referenced shared template and fails on a missing template', async () => {
   const {exportStarNote}=await import('../src/starnote-export.js');
   const page=sheet([320,460]);
@@ -630,6 +666,26 @@ test('StarNote export preserves solid paper color and reports pressure quantizat
   assert.equal(out.widthQuantization[0].minimum,0);
   assert.deepEqual(out.widthQuantization[0].before,[1,3,2]);
   assert.ok(out.widthQuantization[0].after.every((width,i)=>Math.abs(width-read.annotations[0].width*read.annotations[0].widthFactors[i])<1e-8));
+});
+
+test('StarNote preserves translucent paper in a verified PDF without flattening the ink',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {stroke}=await import('../src/model.js');
+  const {PDFName,PDFNumber}=await import('../src/vendor/pdf-lib.mjs');
+  const ink=stroke([[12,24],[30,49],[101,60]],[1,1,1],'#123456',1);
+  const page={...sheet([320,460],null,[ink]),paperBackgroundColor:'#4080c0',paperBackgroundOpacity:.4};
+  const model=documentModel('Translucent paper',[page]);
+  const out=await exportStarNote(model);
+  assert.equal(out.pdfBackgrounds[0].method,'rebuilt');
+  assert.equal(out.flattenedObjects,0);
+  const readback=await verifyExportReadback(out.bytes,'starnote',model.name,model,out.objectEncoding,
+    out.pdfBackgrounds,[],[],out.widthChanges,out.pdfResources);
+  assert.deepEqual(readback.packagedPdfVerifiedPages,[1]);
+  assert.equal(readback.readbackObjectKinds.stroke,1);
+  const [restored]=(await importStarNote(await unzip(out.bytes),model.name)).pages;
+  const paper=restored.paper.pdf.getPage(restored.paper.index);
+  const states=paper.node.Resources().lookup(PDFName.of('ExtGState'));
+  assert.ok(states.entries().some(([key])=>states.lookup(key).lookup(PDFName.of('ca'),PDFNumber).asNumber()===.4));
 });
 
 test('Goodnotes → StarNote keeps the PNG bytes, placement and model object order', async () => {
@@ -1198,6 +1254,33 @@ test('StarNote reuses unchanged broad-nib data and respects a changed brush',asy
   const [restored]=(await importStarNote(await unzip(roundTrip.bytes),model.name)).pages[0].annotations;
   assert.equal(restored.sourceType,47);
   assert.deepEqual(restored.starBroadNib,original.starBroadNib);
+  const verify=bytes=>verifyExportReadback(bytes,'starnote',model.name,model,
+    roundTrip.objectEncoding,roundTrip.pdfBackgrounds);
+  assert.equal((await verify(roundTrip.bytes)).verifiedNativeBrushRecords,1);
+
+  const exportedFiles=await unzip(roundTrip.bytes);
+  const exportedShapePath=[...exportedFiles.keys()].find(path=>path.includes('/shape/'));
+  const [[exportedEntry,exportedRaw]]=await unzip(exportedFiles.get(exportedShapePath));
+  const exportedRow=new Wire(exportedRaw).sub(1);
+  const changedColor=0xff402060;
+  const changedRow=field(1,concat([field(1,exportedRow.text(1)),field(4,0xff806040),field(5,14,5),
+    ...[7,8,9,11,16,17,18,19,20,21,24].filter(key=>exportedRow.data(key).length)
+      .map(key=>field(key,exportedRow.data(key))),field(12,47),field(23,changedColor)]));
+  exportedFiles.set(exportedShapePath,zipStore([[exportedEntry,changedRow]]));
+  const [changed]=(await importStarNote(exportedFiles,model.name)).pages[0].annotations;
+  assert.equal(changed.sourceType,restored.sourceType);
+  assert.deepEqual(changed.points,restored.points);
+  assert.deepEqual(changed.widthFactors,restored.widthFactors);
+  assert.equal(changed.starBroadNib.secondaryColor,changedColor);
+  await assert.rejects(verify(zipStore([...exportedFiles])),error=>{
+    const [issue]=error.objectIssues;
+    assert.equal(issue.page,1);
+    assert.equal(issue.sourceObjectId,original.sourceId);
+    assert.equal(issue.targetObjectId,restored.sourceId);
+    assert.match(issue.reason,/宽笔尖.*笔刷参数/);
+    return true;
+  });
+
   model.pages[0].annotations[0]={...original,brush:'pencil'};
   const edited=await exportStarNote(model);
   const [pencil]=(await importStarNote(await unzip(edited.bytes),model.name)).pages[0].annotations;
@@ -1655,7 +1738,7 @@ test('StarNote recovers unique active page order and dimensions without guessing
   await assert.rejects(identifyNoteArchive(archive(1)),/页序/);
 });
 
-test('StarNote to HiNote recovers missing size and keeps native ink on unknown paper',async()=>{
+test('StarNote to HiNote recovers missing size and keeps native ink on blank paper',async()=>{
   const {exportStarNote}=await import('../src/starnote-export.js');
   const {importHiNote}=await import('../src/hinote.js');
   const {stroke}=await import('../src/model.js');
@@ -1665,10 +1748,7 @@ test('StarNote to HiNote recovers missing size and keeps native ink on unknown p
   const path=[...files.keys()].find(p=>p.endsWith('/note/pb/note_info'));
   const info=new Wire(files.get(path)).sub(1);
   files.set(path,field(1,concat([field(12,jsonBytes({pageInfoMap:{}})),field(20,info.data(20))])));
-  const template=[...files.keys()].find(p=>p.endsWith('.template_json'));
-  files.set(template,jsonBytes({properties:{resourceAttr:{resName:'unknown'},fillAttr:{color:-1}}}));
   const result=await convert(new File([zipStore([...files])],'ink.note'),'hinote',{editableHiNote:true});
-  assert.match(result.report.warnings.join(' '),/第 1 页.*白纸/);
   const saved=await importHiNote(await unzip(result.bytes),'ink');
   assert.equal(saved.pages[0].annotations[0].kind,'stroke');
   files.delete([...files.keys()].find(p=>p.includes('/virtual/page/pb/')));
