@@ -1858,7 +1858,7 @@ async function runConversion(file,target,options,state) {
   for (const change of widthChangesWithOutput) {
     if (change.output!=='native' || change.sourceKind!=='stroke' || !change.minimumAppliedPoints || !change.targetObjectId) continue;
     const sourcePeak=change.before.reduce((peak,width)=>Math.max(peak,width),0);
-    if (!(sourcePeak>0 && sourcePeak<change.minimum-1e-8) ||
+    if (!(sourcePeak>0 && sourcePeak<(change.minimumInputWidth??change.minimum)-1e-8) ||
         change.after.some(width=>width>0 && Math.abs(width-change.minimum)>1e-8)) continue;
     const key=JSON.stringify([change.page,change.minimum]);
     if (!minimumWidthGroups.has(key)) minimumWidthGroups.set(key,{
@@ -2155,7 +2155,7 @@ async function runConversion(file,target,options,state) {
   if (comparison?.comparedPoints) {
     const formatDelta=value=>value>0 && value<0.000001?'<0.000001':String(Number(value.toFixed(6)));
     details.push('与源笔迹逐点对照 '+comparison.comparedRecords+' 条、'+comparison.comparedPoints+' 个采样点，最大坐标偏差 '+
-      formatDelta(comparison.maxPositionDeltaPt)+' pt，最大线宽差 '+formatDelta(comparison.maxWidthDeltaPt)+' pt（含线宽补偿）');
+      formatDelta(comparison.maxPositionDeltaPt)+' pt，最大编码线宽差 '+formatDelta(comparison.maxWidthDeltaPt)+' pt（含线宽补偿）');
     if (comparison.comparedEncodedWidthPoints) details.push('按导出计划核对 '+comparison.comparedEncodedWidthPoints+
       ' 个采样点的编码线宽，最大偏差 '+formatDelta(comparison.maxEncodedWidthDeltaPt)+' pt');
   }
@@ -2197,7 +2197,8 @@ async function runConversion(file,target,options,state) {
     for (const change of minimumWidthStrokeChanges) {
       for (const [index,width] of change.before.entries()) {
         const encoded=change.after[index];
-        if (width>=change.minimum-1e-8 || !(Math.abs(encoded-change.minimum)<1e-8)) continue;
+        if (!(width>0 && width<(change.minimumInputWidth??change.minimum)-1e-8) ||
+            !(Math.abs(encoded-change.minimum)<1e-8)) continue;
         count++;
         before=Math.min(before,width);
         beforeMax=Math.max(beforeMax,width);

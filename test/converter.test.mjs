@@ -3308,6 +3308,21 @@ test('FreeNotes keeps the original PDF layer order when the ink floor expands a 
   assert.match(contents,/1 0 0 rg[\s\S]*12 731\.2 m\s+12 730\.8 l[\s\S]*0 0 0 RG\s+0\.2 w/);
 });
 
+test('FreeNotes keeps distant ink editable on pages with many PDF objects', async () => {
+  const ink=Array.from({length:340},(_,i)=>stroke([[20,40+i],[45,40+i]],[2,2],'#1647a0',1));
+  const fallback=Array.from({length:310},(_,i)=>({
+    ...stroke([[650,40+i],[675,40+i]],[1,1],'#000000',1),line:'dashed',
+  }));
+  const model=documentModel('Dense page',[sheet([791,900],null,[...ink,...fallback])]);
+  model.sourceFormat='note';
+  const output=await exportFreeNotes(model);
+  const [page]=(await importFreeNotes(await unzip(output.bytes),model.name)).pages;
+  assert.equal(output.flattenedObjects,fallback.length);
+  assert.deepEqual(page.annotations.map(item=>item.points),ink.map(item=>item.points));
+  assert.equal(page.annotations[0].width,ink[0].width);
+  assert.ok(page.paper?.pdf);
+});
+
 test('FreeNotes calibrates Goodnotes fine ink per sample in canvas units', async () => {
   const fine = {...stroke([[1,1],[2,2],[3,3]],[.1,.8,1.6],'#186aca',1),brush:'fine-pen'};
   const items = [fine,{...fine,brush:'pencil'},{...fine,brush:undefined,width:6},{...fine,opacity:.5}];
@@ -5163,6 +5178,29 @@ test('Notability keeps a solid rectangular StarNote tape in the PDF by default',
   assert.match(streams,/20 -230 m\s+60 -230 l\s+60 -220 l\s+20 -220 l/);
 });
 
+test('FreeNotes keeps pictures outside the painted StarNote tape editable',async()=>{
+  const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
+  const outside={kind:'image',bytes,rect:[64,71,68,77]};
+  const overlapping={kind:'image',bytes,rect:[55,71,59,77]};
+  const ink=stroke([[64,79],[69,79]],[1,1],'#123456',1);
+  const tape={...stroke([[20,75],[60,75]],[10,10],'#90dedd',1),
+    tapeRect:[20,70,60,80],tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const cover={...stroke([[32,75],[49,75]],[2,2],'#333333',1),line:'dashed'};
+  const model=documentModel('Tape and pictures',[sheet([200,300],null,[outside,overlapping,ink,tape,cover])]);
+  model.sourceFormat='starnote';
+  const output=await exportFreeNotes(model);
+  assert.deepEqual(output.objectEncoding.map(({method})=>method),[
+    'native-layer','pdf-background','pdf-background','pdf-background','pdf-background',
+  ]);
+  const [page]=(await importFreeNotes(await unzip(output.bytes),model.name)).pages;
+  assert.ok(page.paper?.pdf);
+  assert.equal(page.annotations.length,1);
+  const [picture]=page.annotations;
+  assert.equal(picture.kind,'image');
+  assert.deepEqual(picture.bytes,bytes);
+  picture.rect.forEach((value,index)=>assert.ok(Math.abs(value-outside.rect[index])<1e-9));
+});
+
 test('StarNote Goodnotes tape preserves separate controls without tagging adjacent pen strokes',async()=>{
   const pen=stroke([[20,20],[50,25],[55,30]],[2,2,2],'#123456',1);
   const tape={...stroke([[30,30],[40,40],[30,60]],[8,8,8],'#90dedd',1),tapePattern:'TAPE_FILL_STYLE_BIAS'};
@@ -5568,6 +5606,20 @@ for (const sourceFormat of ['goodnotes','starnote']) {
   });
 }
 
+test('StarNote to FreeNotes distinguishes the width floor from renderer compensation',async()=>{
+  const lines=[.4,.52,.586].map((width,index)=>{
+    const y=20+index*20;
+    return stroke([[10,y],[20,y],[30,y]],[width,width,width],'#123456',1);
+  });
+  const model=documentModel('Width thresholds',[sheet([791,900],null,lines)]);
+  model.sourceFormat='starnote';
+  const output=await exportFreeNotes(model);
+  const [page]=(await importFreeNotes(await unzip(output.bytes),model.name)).pages;
+  assert.deepEqual(output.widthChanges.map(change=>change.minimumAppliedPoints),[3,0,0]);
+  assert.ok(output.widthChanges.every(change=>change.rendererCompensation));
+  assert.deepEqual(page.annotations.map(item=>+item.width.toFixed(3)),[2.26,2.26,2.293]);
+});
+
 test('PDF to FreeNotes only applies the visibility floor to wholly thin ink',async()=>{
   const pdf=await PDFDocument.create();
   const page=pdf.addPage([791,900]);
@@ -5859,6 +5911,25 @@ test('Goodnotes puts airbrush in the PDF background and keeps later strokes nati
   const [page]=(await importGoodNotes(await unzip(out.bytes),'Airbrush')).pages;
   assert.ok(page.paper);
   assert.deepEqual(page.annotations.map(item=>item.points),[pen.points]);
+});
+
+test('Goodnotes keeps independent StarNote ink editable beside an airbrush fallback',async()=>{
+  const independent=stroke([[15,65],[60,65]],[.25,1.5],'#123456',1);
+  const geometry={...stroke([[15,90],[60,90]],[1,1],'#007355',1),sourceType:40};
+  const overlapping=stroke([[15,20],[60,20]],[1,1],'#ff0000',1);
+  const airbrush={...stroke([[15,20],[60,20]],[14,14],'#222222',.65),airbrush:true};
+  const model=documentModel('StarNote layers',[sheet([120,120],null,[independent,geometry,overlapping,airbrush])]);
+  model.sourceFormat='starnote';
+  const out=await exportGoodNotes(model);
+  assert.deepEqual(out.objectEncoding.map(trace=>trace.method),['native-layer','pdf-background','pdf-background','pdf-background']);
+  const [page]=(await importGoodNotes(await unzip(out.bytes),model.name)).pages;
+  assert.ok(page.paper?.pdf);
+  assert.equal(page.annotations.length,1);
+  const [ink]=page.annotations;
+  assert.deepEqual(ink.points,independent.points);
+  assert.equal(ink.color,independent.color);
+  assert.ok(Math.abs(ink.width*ink.widthFactors[0]-.25)<1e-6);
+  assert.ok(Math.abs(ink.width*ink.widthFactors[1]-1.5)<1e-6);
 });
 
 test('Goodnotes pressure pencil uses the dedicated native sample stream',async()=>{

@@ -438,6 +438,23 @@ test('Huawei reports font substitution and keeps unsupported text alignment off 
   }
 });
 
+test('Huawei preserves MarginNote font appearance by default and offers editable text',async()=>{
+  const {sheet,documentModel}=await import('../src/model.js');
+  const label={kind:'text',text:'Margin note',rect:[30,30,130,50],fontSize:12,fontKey:'Helvetica'};
+  const ink={kind:'stroke',line:'solid',points:[[30,100],[60,100]],width:2,color:'#000000',opacity:1};
+  const model={...documentModel('Text QA',[sheet([600,800],null,[label,ink])]),sourceFormat:'marginpkg'};
+  const visual=await exportHiNote(model);
+  assert.equal(visual.nativeText,0);
+  assert.equal(visual.fontSubstitutions,0);
+  assert.match(visual.objectEncoding[0].reason,/源字体/);
+  const [page]=(await importHiNote(await unzip(visual.bytes),model.name)).pages;
+  assert.ok(page.paper?.pdf);
+  assert.deepEqual(page.annotations.map(item=>item.kind),['stroke']);
+  const editable=await exportHiNote(model,{editableHiNote:true});
+  assert.equal(editable.nativeText,1);
+  assert.deepEqual(editable.objectEncoding[0].fontSubstitution,{from:'Helvetica',to:'target-default'});
+});
+
 test('Huawei text round trips remove export padding from all four frame edges',async()=>{
   const {sheet,documentModel}=await import('../src/model.js');
   const multiline={kind:'text',rect:[114,793,510,880],fontSize:24,text:'First line\nSecond line\nThird line'};

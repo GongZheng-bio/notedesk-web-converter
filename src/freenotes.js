@@ -10,7 +10,7 @@ import md5 from './vendor/md5.js';
 import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipCompact} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
-import {dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sampledEllipse, sheet, stroke, hexColor} from './model.js';
+import {dashRuns,displayPaths,objectFailure,paintBounds,paintBoundsIndex,recordInkChange,documentModel, sampledEllipse, sheet, stroke, hexColor} from './model.js';
 import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, createCompanionPaperOrderCheck, sameBytes, samePdfApartFromInfo, sameNotebookPaper, samePdfPage} from './pdf.js';
 
 function templateBytes() {
@@ -1953,8 +1953,12 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
             evidence:'macos-freenotes-target-width-calibration-extrapolated-across-source-formats',
           };
         }
+        // For these tools the input threshold is where the renderer's inverse
+        // response meets the encoded floor, not the encoded floor itself.
+        const minimumInputWidth=penAdjusted ? 2*(minimum-2)/scale : change.minimum;
+        if (penAdjusted) change.minimumInputWidth=minimumInputWidth;
         change.minimumAppliedPoints=change.after.reduce((count,width,index)=>count+Number(
-          change.before[index]<change.minimum-1e-8 && Math.abs(width-change.minimum)<1e-8
+          change.before[index]>0 && change.before[index]<minimumInputWidth-1e-8 && Math.abs(width-change.minimum)<1e-8
         ),0);
         if (change.minimumAppliedPoints>0) {
           const firstPositive=change.before.find(width=>width>0);
@@ -2032,7 +2036,9 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         item.kind==='stroke' && item.behindContent;
       const translucentStarInk = model.sourceFormat==='starnote' && item.kind==='stroke' &&
         item.opacity<.99 && !item.highlighter && !item.blend && !item.brush && !item.tapePattern;
-      const forcePdf = item.airbrush || underlayInk || translucentStarInk || flatMarkerLine(item) || translucentShape(item) ||
+      const recognitionGlyph = model.sourceFormat==='starnote' && item.kind==='text' && item.sourceType===48 &&
+        Array.from(item.text??'').length===1;
+      const forcePdf = item.airbrush || underlayInk || translucentStarInk || recognitionGlyph || flatMarkerLine(item) || translucentShape(item) ||
         (vectorShapes && !customGrid && item.kind === 'shape');
       let partial = null;
       if (!forcePdf && item.kind === 'shape') {
@@ -2070,30 +2076,40 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       }
       const canLift = !forcePdf && (partial?.length || dimensions && (item.opacity??1)===1 ||
         (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && (item.line === 'solid' || item.freeNotesMaskedInk)));
-      return {item,dimensions,partial,canLift,underlayInk,translucentStarInk,fillAsInk};
+      return {item,dimensions,partial,canLift,underlayInk,translucentStarInk,recognitionGlyph,fillAsInk};
     });
     // Keep editable objects unless moving them above a later PDF object
     // could change what is visible. Use the planned native width and keep
     // the original bounds for anything that falls back to PDF.
-    const pdfBounds=[];
-    let comparisons=0;
+    const pdfBounds=paintBoundsIndex(page.size);
+    const solidTapeRect=item=>item.kind==='stroke' && item.tapePattern==='TAPE_FILL_STYLE_PURE_COLOR' && item.tapeRect;
+    const imagePdfBounds=model.sourceFormat==='starnote' && planned.some(({item})=>solidTapeRect(item))
+      ? paintBoundsIndex(page.size) : pdfBounds;
+    let hasPdfObjects=false;
     if (!customGrid) for(let index=planned.length-1;index>=0;index--) {
       const entry=planned[index];
       const bounds=paintBounds(entry.item);
-      const candidates=entry.canLift && pdfBounds.length ?
+      const candidates=entry.canLift && hasPdfObjects ?
         entry.partial ?? (entry.item.kind==='stroke' ? strokeCandidates(entry.item) : []) : [];
       const nativeBounds=candidates.map(candidate=>{
         const {ink,peakDiameter}=prepareStroke(candidate);
         return paintBounds({...ink,width:peakDiameter});
       });
-      entry.pdf=!entry.canLift || pdfBounds.some(later=>++comparisons>100000 ||
-        mayOverlap(bounds,later) || nativeBounds.some(native=>++comparisons>100000 || mayOverlap(native,later)));
-      if(entry.pdf) pdfBounds.push(bounds);
+      const laterBounds=entry.item.kind==='image' ? imagePdfBounds : pdfBounds;
+      entry.pdf=!entry.canLift || laterBounds.overlaps([bounds,...nativeBounds]);
+      if(entry.pdf) {
+        pdfBounds.add([bounds]);
+        if (imagePdfBounds!==pdfBounds) {
+          // Solid rectangular tape is filled without stroke padding in the PDF.
+          imagePdfBounds.add([solidTapeRect(entry.item) || bounds]);
+        }
+        hasPdfObjects=true;
+      }
     }
     const columns=model.sourceFormat==='goodnotes' ? planned.filter(({item,pdf})=>
       !pdf && item.kind==='text' && !item.positionedLine && !item.rotation).map(({item})=>item.rect) : [];
     let previousRow;
-    for (const {item,dimensions,partial,canLift,pdf,underlayInk,translucentStarInk,fillAsInk} of planned) {
+    for (const {item,dimensions,partial,canLift,pdf,underlayInk,translucentStarInk,recognitionGlyph,fillAsInk} of planned) {
       sourceItem=item;
       const order = entries.length;
       trace={page:i+1,modelObject:objectIndex.get(item),sourceObjectId:item.sourceId,
@@ -2137,6 +2153,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           trace.reason='底层笔迹合入 PDF 底图，保留混合模式以及与正文的遮挡顺序';
         } else if (translucentStarInk) {
           trace.reason='半透明普通笔迹合入 PDF 底图，避免使用会改变线宽的荧光笔';
+        } else if (recognitionGlyph) {
+          trace.reason='StarNote 手写识别单字的字形边界无法由普通文本框保留，已按原位置绘入 PDF 底图';
         } else if (flatMarkerLine(item)) {
           trace.reason='半透明直线合入 PDF 底图，保留平端、线宽及叠色顺序';
         } else if (translucentShape(item)) {

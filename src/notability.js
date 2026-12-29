@@ -4,7 +4,7 @@ import {imageSize} from './image-size.js';
 import {frame, keyedValues} from './objects.js';
 import {concat, zipCompact} from './archive.js';
 import {PlistObjectTable, readPlist, writePlist, PlistReal, UID} from './plist.js';
-import {objectFailure,recordInkChange,displayPaths,documentModel,sheet,stroke,hexColor,paintBounds,mayOverlap} from './model.js';
+import {objectFailure,recordInkChange,displayPaths,documentModel,sheet,stroke,hexColor,paintBounds,paintBoundsIndex} from './model.js';
 import {readNotabilitySession} from './note-kind.js';
 import {makePdfWithLinkReport, readPdf, pageSize, originalPdfForPages, sameBytes} from './pdf.js';
 import {uuid, empty} from './wire.js';
@@ -757,41 +757,6 @@ function notabilityPaintBounds(ink,scale,lift) {
 
 // Index bounds in a fixed grid so a dense page cannot exhaust a shared
 // comparison budget and force unrelated objects into the background.
-function paintBoundsIndex([width,height]) {
-  const divisions=32;
-  const cells=new Map();
-  let unknown=false, size=0;
-  const cell=(coordinate,extent)=>Math.max(0,Math.min(divisions-1,Math.floor(coordinate/extent*divisions)));
-  function* coveredCells([left,top,right,bottom]) {
-    for(let y=cell(top,height);y<=cell(bottom,height);y++) {
-      for(let x=cell(left,width);x<=cell(right,width);x++) yield y*divisions+x;
-    }
-  }
-  return {
-    add(bounds) {
-      for(const box of bounds) {
-        size++;
-        if(!box) {unknown=true; continue;}
-        for(const key of coveredCells(box)) {
-          let entries=cells.get(key);
-          if(!entries) cells.set(key,entries=[]);
-          entries.push(box);
-        }
-      }
-    },
-    overlaps(bounds) {
-      return bounds.some(box=>{
-        if(!size) return false;
-        if(!box || unknown) return true;
-        for(const key of coveredCells(box)) {
-          if(cells.get(key)?.some(other=>mayOverlap(box,other))) return true;
-        }
-        return false;
-      });
-    },
-  };
-}
-
 const defaultPageWidth=610;
 
 // Notability stores a font name without embedding the font. Unknown FreeNotes
@@ -874,7 +839,9 @@ export async function exportNotability(model, {editableText = false, includeReco
     const pageEnd=top+page.size[1]*width/page.size[0];
     // The client may reset native images placed at later PDF page boundaries.
     const planned=page.annotations.map((ink,objectIndex)=>{
-      const text=Boolean(editableText && ink.kind==='text' && ink.text &&
+      const recognitionGlyph=model.sourceFormat==='starnote' && ink.kind==='text' && ink.sourceType===48 &&
+        Array.from(ink.text??'').length===1;
+      const text=Boolean(editableText && !recognitionGlyph && ink.kind==='text' && ink.text &&
         !notabilityTextFallback(ink,page.size,{pageWidth:width,allowHighlight:model.sourceFormat==='onenote'}));
       const pixels=ink.kind==='image' && (ink.opacity??1)===1 &&
         ink.rect[1]>=0 && ink.rect[1]<page.size[1] &&
@@ -896,7 +863,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       const filledShape=ink.kind==='shape' &&
         ink.points.every(([x,y])=>x>=0 && x<=page.size[0] && y>=0 && y<page.size[1]) &&
         nativeDrawingShape(ink,scale,top,width);
-      return {ink,objectIndex,text,pixels,nativeInk,nativeDash,nativeShape,filledShape,lift,
+      return {ink,objectIndex,text,pixels,nativeInk,nativeDash,nativeShape,filledShape,lift,recognitionGlyph,
         canLift:text||pixels||nativeInk||!!nativeShape||!!filledShape};
     });
     // Source archive order can put under-content ink after the foreground.
@@ -922,7 +889,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       base.pages[n-1].annotations=planned.filter(entry=>entry.pdf).map(entry=>entry.ink);
       preparedBackgrounds.add(n);
     }
-    for(const {ink,objectIndex,text,pixels,pdf,canLift,lift,nativeDash,filledShape,nativeShape:originalShape} of planned) {
+    for(const {ink,objectIndex,text,pixels,pdf,canLift,lift,nativeDash,filledShape,recognitionGlyph,nativeShape:originalShape} of planned) {
       const trace={page:pageIndex+1,sourcePage:n,modelObject:objectIndex+1,sourceObjectId:ink.sourceId,
         modelKind:ink.kind,method:pdf?'pdf-background':'native-layer',targetObjects:[],appVerification:'not-tested'};
       objectEncoding.push(trace);
@@ -943,7 +910,8 @@ export async function exportNotability(model, {editableText = false, includeReco
           else trace.reason='图片格式无法写入原生图片记录，已合入 PDF 底图';
         }
         else if(ink.kind==='text') {
-          if (!editableText) trace.reason='未启用可编辑文字，文字保留在 PDF 底图中';
+          if (recognitionGlyph) trace.reason='StarNote 手写识别单字的字形边界无法由普通文本框保留，已按原位置绘入 PDF 底图';
+          else if (!editableText) trace.reason='未启用可编辑文字，文字保留在 PDF 底图中';
           else if (ink.backgroundColor) trace.reason='原生文本框无法保留源文字底色，已合入 PDF 底图';
           else if (ink.highlightColor || ink.runs?.some(run=>run.highlightColor))
             trace.reason='原生文本框无法保留源字符高亮，已合入 PDF 底图';

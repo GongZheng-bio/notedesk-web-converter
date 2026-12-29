@@ -26,6 +26,7 @@ function penCode(ink,sourceFormat) {
 }
 
 const hasTextAlignment=item=>item.kind==='text' && item.align && item.align!=='left';
+const hasExplicitFont=item=>item.kind==='text' && (item.fontKey || item.runs?.some(run=>run.fontKey));
 function canWriteText(item,rich=false) {
   // A StarNote recognition box bounds the painted glyph, not a Huawei text frame.
   if ((item.sourceType===48 || item.starFixedText) && typeof OffscreenCanvas!=='undefined') return false;
@@ -112,12 +113,13 @@ function layerBounds(item, paths=displayPaths(item)) {
 
 // A background cannot cover an editable stroke. Flatten only the objects
 // needed to preserve stacking when a page interleaves pictures and ink.
-function layers(page,editable,star=false) {
+function layers(page,editable,star=false,preserveFontAppearance=false) {
   // A native Huawei pen always paints over page elements. Separate the underlay
   // before overlap checks so it never forces ordinary handwriting into the PDF.
   const under=page.annotations.filter(a=>a.kind==='stroke' && a.behindContent);
   if (under.length) {
-    const rest=layers({...page,annotations:page.annotations.filter(a=>a.kind!=='stroke' || !a.behindContent)},editable);
+    const rest=layers({...page,annotations:page.annotations.filter(a=>a.kind!=='stroke' || !a.behindContent)},
+      editable,star,preserveFontAppearance);
     const native=[], flat=[];
     // Native markers paint above both the PDF and page elements. Retain
     // their original position below overlapping objects in those layers.
@@ -149,7 +151,7 @@ function layers(page,editable,star=false) {
     }
     const nativeInk=pieces?.length && pieces.every(p=>p.points.length && p.points.length<=100000);
     const nativeElement=(e.kind==='image' && e.bytes && imageSize(e.bytes) && (e.opacity??1)===1) ||
-       (canWriteText(e,editable && !!e.richText) && (editable || !e.rotation));
+       (!(preserveFontAppearance && hasExplicitFont(e)) && canWriteText(e,editable && !!e.richText) && (editable || !e.rotation));
     plan.push({item:e,pieces,layer:nativeInk?2:nativeElement?1:0});
   }
   // Moving an earlier object to the PDF can affect objects below it too.
@@ -181,7 +183,8 @@ function layers(page,editable,star=false) {
 }
 
 export async function exportHiNote(model,{thumbnails,editableHiNote=model.sourceFormat==='onenote'}={}) {
-  const pages=model.pageOrder.map(n=>layers(model.pages[n-1],editableHiNote,model.sourceFormat==='starnote'));
+  const preserveFontAppearance=model.sourceFormat==='marginpkg' && !editableHiNote;
+  const pages=model.pageOrder.map(n=>layers(model.pages[n-1],editableHiNote,model.sourceFormat==='starnote',preserveFontAppearance));
   const backgrounds=model.pages.slice();
   for (const [index,sourcePage] of model.pageOrder.entries()) backgrounds[sourcePage-1]=pages[index].background;
   // The PDF renderer checks order and geometry after native objects are separated.
@@ -219,6 +222,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
       if (item.kind==='stroke' && item.behindContent) trace.reason='底层荧光笔绘入底图，避免遮住正文';
       else if (item.kind==='image' && (item.opacity??1)!==1) trace.reason='华为笔记原生图片元素无法保留透明度，已合入 PDF 底图';
       else if (hasCharacterHighlight(item)) trace.reason='华为笔记原生文本无法保留字符高亮，已合入 PDF 底图';
+      else if (preserveFontAppearance && hasExplicitFont(item)) trace.reason='华为笔记原生文本无法保留源字体，已将文字外观绘入 PDF 底图';
       else if (item.starFixedText && !canWriteText(item)) trace.reason='按原文字框绘入底图，避免换行溢出';
       else if (item.sourceType===48 && item.kind==='text' && !canWriteText(item)) trace.reason='识别单字按原位置绘入底图，避免文字框裁切';
       else if (item.airbrush) trace.reason='PDF 底图保留喷枪渐变';

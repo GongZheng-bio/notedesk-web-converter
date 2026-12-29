@@ -141,6 +141,41 @@ export function mayOverlap(a,b) {
   return !a || !b || (a[0]<=b[2] && a[2]>=b[0] && a[1]<=b[3] && a[3]>=b[1]);
 }
 
+export function paintBoundsIndex([width,height]) {
+  const divisions=32;
+  const cells=new Map();
+  let unknown=false, size=0;
+  const cell=(coordinate,extent)=>Math.max(0,Math.min(divisions-1,Math.floor(coordinate/extent*divisions)));
+  function* coveredCells([left,top,right,bottom]) {
+    for(let y=cell(top,height);y<=cell(bottom,height);y++) {
+      for(let x=cell(left,width);x<=cell(right,width);x++) yield y*divisions+x;
+    }
+  }
+  return {
+    add(bounds) {
+      for(const box of bounds) {
+        size++;
+        if(!box) {unknown=true; continue;}
+        for(const key of coveredCells(box)) {
+          let entries=cells.get(key);
+          if(!entries) cells.set(key,entries=[]);
+          entries.push(box);
+        }
+      }
+    },
+    overlaps(bounds) {
+      return bounds.some(box=>{
+        if(!size) return false;
+        if(!box || unknown) return true;
+        for(const key of coveredCells(box)) {
+          if(cells.get(key)?.some(other=>mayOverlap(box,other))) return true;
+        }
+        return false;
+      });
+    },
+  };
+}
+
 export function dashStyle(item) {
   const pattern = item.dashPattern;
   const valid = Array.isArray(pattern) && pattern.length > 0 && pattern.length <= 256 &&

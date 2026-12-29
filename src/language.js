@@ -144,8 +144,8 @@ function detail(value) {
   if (strokes) return 'Matched ' + strokes[1] + ' stroke records by page.';
   const backgroundReferences = value.match(/^回读确认 ([0-9]+) 页有有效的 PDF 底图引用$/);
   if (backgroundReferences) return 'Readback found valid PDF background references on ' + backgroundReferences[1] + ' pages.';
-  const comparison = value.match(/^与源笔迹逐点对照 ([0-9]+) 条、([0-9]+) 个采样点，最大坐标偏差 ([<0-9.]+) pt，最大线宽差 ([<0-9.]+) pt（含线宽补偿）$/);
-  if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum width difference ' + comparison[4] + ' pt, including width adjustments.';
+  const comparison = value.match(/^与源笔迹逐点对照 ([0-9]+) 条、([0-9]+) 个采样点，最大坐标偏差 ([<0-9.]+) pt，最大(?:编码)?线宽差 ([<0-9.]+) pt（含线宽补偿）$/);
+  if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum encoded width difference ' + comparison[4] + ' pt, including width adjustments.';
   const encodedWidths = value.match(/^按导出计划核对 ([0-9]+) 个采样点的编码线宽，最大偏差 ([<0-9.]+) pt$/);
   if (encodedWidths) return 'Checked encoded widths at '+encodedWidths[1]+' sample points against the export plan. Maximum difference '+encodedWidths[2]+' pt.';
   const outlines=value.match(/^按导出计划核对 ([0-9]+) 条转换笔迹的 ([0-9]+) 个采样点，其中 ([0-9]+) 条核对了颜色和透明度$/);

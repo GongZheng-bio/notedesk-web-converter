@@ -1080,6 +1080,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   });
   const boundedStroke=item=>item.kind==='stroke' && item.line==='solid' &&
     !item.parallelSpacing && !item.tapePattern && !item.airbrush;
+  const starNoteSource=model.sourceFormat==='starnote';
   const boundsCache=new WeakMap();
   let comparisons=0;
   const bounds=item=>{
@@ -1087,7 +1088,9 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
       const box=item.goodnotesPencil?.bounds ?? (item.kind==='shape'
         ? paintBounds({...item,width:5*(item.width??0)})
         : boundedStroke(item) || item.airbrush && item.kind==='stroke' && !item.parallelSpacing
-          ? paintBounds(displayPaths(item)[0]) : null);
+          ? paintBounds(displayPaths(item)[0])
+          : starNoteSource && (item.kind==='image' || item.kind==='text' && typeof OffscreenCanvas!=='undefined')
+            ? paintBounds(item) : null);
       boundsCache.set(item,box);
     }
     return boundsCache.get(item);
@@ -1115,7 +1118,11 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     const nativePencil=model.sourceFormat==='goodnotes' && !!item.goodnotesPencil?.bounds;
     const airbrushPage=model.sourceFormat==='hinote' && boundedStroke(item);
     const nativeTape=reuseSourceTape && model.sourceFormat==='goodnotes' && item.brush==='tape' && item.goodnotesTapeFields;
-    if (!nativePencil && !airbrushPage && !nativeTape && !reusableOutline(item) && !reusableFill(item)) return false;
+    // StarNote geometry can be parsed as a stroke, but its native shape can
+    // render differently after crossing the PDF boundary.
+    const independentStarInk=starNoteSource && item.sourceType!==40 && boundedStroke(item) &&
+      !item.behindContent && !item.blend && item.opacity===1;
+    if (!independentStarInk && !nativePencil && !airbrushPage && !nativeTape && !reusableOutline(item) && !reusableFill(item)) return false;
     return !flattened.some(later=>++comparisons>100000 || mayOverlap(bounds(item),bounds(later)));
   });
   const flattenedShapes = background.reduce((n,p)=>n+p.annotations.filter(a=>a.kind==='shape').length,0);

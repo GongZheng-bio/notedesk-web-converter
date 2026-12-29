@@ -1995,6 +1995,16 @@ test('StarNote recognition uses glyph color and strips device paths from font na
   assert.equal(output.report.readbackVerification.verifiedNativeRecognitionRecords,3);
   assert.deepEqual(output.report.recognitionText.items.map(item=>item.method),Array(3).fill('native-recognition'));
   assert.ok(!output.report.warnings.some(message=>message.includes('转为普通文本')));
+  if (typeof OffscreenCanvas!=='undefined') {
+    for (const target of ['note','freenotes']) {
+      const {report}=await convert(source,target,{editableText:true});
+      assert.equal(report.readbackVerification.status,'passed');
+      assert.equal(report.nativeObjects.text,0);
+      assert.deepEqual(report.readbackVerification.pdfBackgroundReferencePages,[1]);
+      assert.deepEqual(report.recognitionText.items.map(item=>item.method),Array(3).fill('pdf-appearance'));
+      assert.ok(report.objectEncoding.every(item=>/字形边界/.test(item.reason)));
+    }
+  }
   const notes=await convert(source,'goodnotes');
   assert.equal(notes.report.recognitionText.ordinaryText,3);
   assert.ok(notes.report.warnings.some(message=>message.includes('3 个手写识别文字对象转为普通文本')));
