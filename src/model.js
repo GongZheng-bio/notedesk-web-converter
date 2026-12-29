@@ -32,6 +32,25 @@ export function recordInkChange(changes, page, object, original, encoded, minimu
 
 export const hexColor = n => '#' + ((n >>> 0) & 0xffffff).toString(16).padStart(6, '0');
 
+// Recover the center and perpendicular axes of an evenly sampled ellipse.
+// Check every sample so a sheared or independently edited path cannot snap.
+export function sampledEllipse(points) {
+  if (points.length<16 || points.length%4) return;
+  const quarter=points.length/4;
+  const center=points[0].map((value,axis)=>(value+points[2*quarter][axis])/2);
+  const u=points[0].map((value,axis)=>value-center[axis]);
+  const v=points[quarter].map((value,axis)=>value-center[axis]);
+  const rx=Math.hypot(...u), ry=Math.hypot(...v);
+  if (!(rx>0 && ry>0) || Math.abs(u[0]*v[0]+u[1]*v[1])>1e-8*rx*ry) return;
+  if (!points.every(([x,y],index)=>{
+    const t=2*Math.PI*index/points.length, c=Math.cos(t), s=Math.sin(t);
+    return Math.hypot(x-center[0]-u[0]*c-v[0]*s,y-center[1]-u[1]*c-v[1]*s)<1e-6;
+  })) return;
+  // Compare the ellipse independently of the starting vertex or winding.
+  const axes=[u[0]**2+v[0]**2,u[0]*u[1]+v[0]*v[1],u[1]**2+v[1]**2];
+  return {center,rx,ry,angle:Math.atan2(u[1],u[0])*180/Math.PI,axes};
+}
+
 
 // The native layer renders above its PDF background. Earlier items can cross
 // the boundary only when the exporter can rule out a visual conflict.

@@ -75,8 +75,8 @@ function labelRow(row) {
     ? (en ? 'Optional PDF exported from this StarNote notebook with all objects visible and all pages in order'
       : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序')
     : row.kind==='freenotes' && row.target==='note'
-    ? (en ? 'Optional PDF exported from this FreeNotes notebook with the original fonts, lettering, highlights, tape and all pages in order. TTF and OTF files in the separate appearance-assets option are used only for FreeNotes to Goodnotes.'
-      : '可选：同一本自由笔记导出的 PDF，须包含原字体、专用字、荧光笔、胶带和全部页面，并保持原页序。单独的字体素材选项只用于自由笔记转 Goodnotes，Notability 不会使用这些字体素材。')
+    ? (en ? 'Optional PDF from this FreeNotes notebook with all pages in order and original text, ink, highlights and tape visible. Pages taken from the PDF keep their appearance, and their objects cannot be edited individually. Separate font assets are used only for FreeNotes to Goodnotes.'
+      : '可选：同一本自由笔记导出的 PDF。请按原页序导出全部页面，保留原文字、笔迹、荧光笔和胶带。使用 PDF 保留外观的页面，页内对象不可单独编辑。单独的字体素材只用于自由笔记转 Goodnotes。')
     : row.kind==='marginpkg'
     ? (en ? 'Optional PDF from the same MarginNote study set. Include all document pages and their annotations in order.'
       : '可选：同一 MarginNote 学习集导出的批注 PDF，须包含全部原文页面及批注，并保持原页序和尺寸')

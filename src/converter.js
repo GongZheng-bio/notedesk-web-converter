@@ -3,7 +3,7 @@ import {importHiNote} from './hinote.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
 import {foldPdfAnnotationAppearances, isBlankPdfContent, matchesGoodNotesAppearanceSize, makePdf, makePdfWithLinkReport, matchesPdfPaperGeometry, readPdf, pageSize, pdfPageRecord, createCompanionPaperOrderCheck, reusableOriginalPdf, sameBytes, sameNotebookPaper} from './pdf.js';
-import {sheet, documentModel, objectFailure} from './model.js';
+import {sheet, documentModel, objectFailure, sampledEllipse} from './model.js';
 import {matchesPdfAttachment,readPdfDocumentAttachments} from './pdf.js';
 import {importFreeNotes, exportFreeNotes, restampMaskedInk} from './freenotes.js';
 
@@ -548,10 +548,16 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       };
       const sourcePoints=normalizedPoints(original?.points);
       const targetPoints=normalizedPoints(actual.points);
-      const pointsMatch=sourcePoints && targetPoints && sourcePoints.length===targetPoints.length &&
+      const sameVertices=sourcePoints && targetPoints && sourcePoints.length===targetPoints.length &&
         sourcePoints.every((point,index)=>point.length===targetPoints[index].length &&
           point.every((value,axis)=>numericClose(value,targetPoints[index][axis])));
-      const unpaintedFill=(starShapePath || original?.oneNoteNativePolygon) &&
+      const ellipseType=snappedShape ? {2002:'ellipse',2003:'circle'}[actual.freeNotesCurveType] : undefined;
+      const sourceEllipse=ellipseType && sourcePoints ? sampledEllipse(sourcePoints) : null;
+      const targetEllipse=ellipseType && targetPoints ? sampledEllipse(targetPoints) : null;
+      const sameEllipse=sourceEllipse && targetEllipse &&
+        sourceEllipse.center.every((value,i)=>numericClose(value,targetEllipse.center[i])) &&
+        sourceEllipse.axes.every((value,i)=>Math.abs(value-targetEllipse.axes[i])<1e-8*Math.max(1,Math.abs(value)));
+      const unpaintedFill=(starShapePath || snappedShape) &&
         (original?.fillOpacity??(original?.fill?1:0))===0 && (actual.fillOpacity??(actual.fill?1:0))===0;
       const shapeProperties=[['closed',original?.closed??Boolean(original?.starGeometry && original.starGeometry!=='line'),actual.closed??false],
         ['color',original?.color??'#000000',actual.color??'#000000'],['opacity',original?.opacity??1,actual.opacity??1],
@@ -561,17 +567,18 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         ['width',original?.width,actual.width]];
       const mappedShapeType=original?.shapeType??original?.starGeometry;
       if (mappedShapeType!==undefined && !original?.oneNoteNativePolygon)
-        shapeProperties.push(['shapeType',mappedShapeType,actual.shapeType??actual.starGeometry]);
+        shapeProperties.push(['shapeType',mappedShapeType,actual.shapeType??actual.starGeometry??actual.freeNotesPolygon??
+          ellipseType??(actual.freeNotesStraightGeometry ? 'line' : undefined)]);
       const differences=shapeProperties.flatMap(([property,before,after])=>{
         const equal=typeof before==='number' && typeof after==='number'?numericClose(before,after):before===after;
         return equal?[]:[{property,before,after}];
       });
       const geometryCompared=(original?.kind==='shape' || (starShapePath && original?.starGeometry)) &&
-        (actual.kind==='shape' || starShapePath || snappedShape && Boolean(actual.freeNotesPolygon)) &&
+        (actual.kind==='shape' || starShapePath || snappedShape && Boolean(actual.freeNotesPolygon || actual.freeNotesStraightGeometry || sourceEllipse && targetEllipse)) &&
         Array.isArray(original.points) && Array.isArray(actual.points);
       if (geometryCompared) {
         shapeComparison.comparedRecords++;
-        if (!pointsMatch) shapeComparison.geometryMismatches++;
+        if (!sameVertices && !sameEllipse) shapeComparison.geometryMismatches++;
         if (differences.length) {
           shapeComparison.attributeMismatches+=differences.length;
           shapeComparison.attributeDifferences.push({page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,
@@ -941,7 +948,7 @@ async function runConversion(file,target,options,state) {
         recoverErasedInk:options?.recoverErasedInk===true,preserveLegacyGlyphAppearance:target==='note',
         preserveTextAppearance:target==='pdf' || (target==='note' && options?.editableText!==true),
         requireTapeTextureAppearance:!sameFormat,
-        preserveHighlighterAppearance:target==='pdf',
+        preserveHighlighterAppearance:target==='pdf' || target==='note',
         textFallback:target==='note'
           ? (item,size)=>notabilityTextFallback(item,size,{sourceFormat:source,editableText:options?.editableText===true}) : undefined,
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});

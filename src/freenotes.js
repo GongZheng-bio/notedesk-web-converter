@@ -10,7 +10,7 @@ import md5 from './vendor/md5.js';
 import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipCompact} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
-import {dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
+import {dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sampledEllipse, sheet, stroke, hexColor} from './model.js';
 import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, createCompanionPaperOrderCheck, sameBytes, samePdfApartFromInfo, sameNotebookPaper, samePdfPage} from './pdf.js';
 
 function templateBytes() {
@@ -474,6 +474,16 @@ function resaveFreeCurve(ink,scale) {
 }
 
 function freeSnap(ink,scale) {
+  if (ink.notabilityNativeGeometry && ['circle','ellipse'].includes(ink.shapeType)) {
+    const shape=sampledEllipse(ink.points);
+    if (!shape || ink.widthFactors?.some(value=>value!==1)) return;
+    const {center,rx,ry,angle}=shape;
+    const circle=ink.shapeType==='circle';
+    if (circle && Math.abs(rx-ry)>1e-6) return;
+    const values=circle ? [...center.map(n=>n*scale),rx*scale] :
+      [...center.map(n=>n*scale),2*rx*scale,2*ry*scale,angle];
+    return encodeFreeGeometry(circle?2003:2002,values,ink.width*scale);
+  }
   if(ink.goodnotesStraight && ink.points.length<=500 && !ink.blend) {
     const data=new Uint8Array(ink.points.length*16), view=new DataView(data.buffer);
     ink.points.flat().forEach((n,i)=>view.setFloat64(i*8,n*scale,true));
@@ -481,7 +491,9 @@ function freeSnap(ink,scale) {
   }
   // Imported native rectangles and triangles carry their original vertex order.
   // Reuse that shape family only when edited geometry still fits it.
-  const primitive=starPrimitive(ink.freeNotesPolygon ? {...ink,starGeometry:ink.freeNotesPolygon} : ink,
+  const geometry=ink.freeNotesPolygon ?? (ink.freeNotesStraightGeometry && !ink.closed && !ink.parallelSpacing &&
+    !ink.displayWidth && !ink.blend && !ink.highlighter && !ink.brush && ink.line==='solid' ? 'line' : undefined);
+  const primitive=starPrimitive(geometry ? {...ink,starGeometry:geometry} : ink,
     ([x,y])=>[x*scale,y*scale]);
   if(!primitive) return;
   const {kind,geometry:g}=primitive;
@@ -1247,13 +1259,16 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           if (tool === 1 && style.num(3) === 2) pen.line = 'dashed';
           // Snapped figures use a native geometry record but are rendered as paths in the model.
           if (geometry) pen.freeNotesSnappedGeometry = true;
-          if (geometry?.curveType && !rawMasks.length && (tool===1 || tool===2) && pen.line==='solid')
+          if (geometry?.curveType && !rawMasks.length && (tool===1 || tool===2) && pen.line==='solid') {
             pen.freeNotesCurveType=geometry.curveType;
+            if (geometry.curveType!==1002) pen.closed=true;
+          }
           if (geometry?.polygon && !rawMasks.length && tool===1 && pen.line==='solid') {
             pen.freeNotesPolygon=geometry.polygon;
             pen.closed=true;
           }
           if (geometry?.straight) {
+            if (points.length===2) pen.freeNotesStraightGeometry=true;
             // These display parameters are stored in the same units as the centerline.
             const {decoration,spacing,fineWidth,dashLength,dashGap} = geometry;
             if (tool === 1 && decoration === 3 && points.length === 2 && spacing > 0 && spacing < 1000) {
@@ -1641,11 +1656,17 @@ function writeRecordings(model,enabled,include,warnings) {
 }
 
 export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=false,includeRecordings=false} = {}) {
+  // A native FreeNotes marker rounds the flat ends of a translucent Notability line.
+  const flatMarkerLine = item => model.sourceFormat==='note' && item.kind==='shape' &&
+    item.shapeType==='line' && item.opacity<.99 && !item.fillOpacity;
+  // Repeated marker passes cannot preserve the source fill and outline alpha.
+  const translucentShape = item => model.sourceFormat==='note' && item.kind==='shape' &&
+    item.fillOpacity>0 && (item.fillOpacity<1 || (item.width>0 && item.opacity>0 && item.opacity<1));
   // Use native template pages for the known legacy grid, with an independent
   // vector paper asset. Keep the PDF-backed route for general input documents.
   const firstPage = model.pages[0];
   const customGrid = model.pages.every(page => page.paperTemplate === 'notability-legacy-grid' && !page.paper &&
-    !page.annotations.some(item=>item.airbrush) &&
+    !page.annotations.some(item=>item.airbrush || flatMarkerLine(item) || translucentShape(item)) &&
     page.paperBackgroundColor === firstPage.paperBackgroundColor &&
     page.paperBackgroundOpacity === firstPage.paperBackgroundOpacity &&
     page.size.every((value,i) => value === firstPage.size[i]));
@@ -1756,9 +1777,10 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     }
     function addStroke(candidate) {
       const original=candidate.points===sourceItem.points ? sourceItem : candidate;
-      const polygonSnap=candidate.oneNoteNativePolygon ? freeSnap(candidate,scale) : undefined;
+      const nativeGeometry=candidate.oneNoteNativePolygon || candidate.notabilityNativeGeometry;
+      const geometrySnap=nativeGeometry ? freeSnap(candidate,scale) : undefined;
       const {ink:preparedInk,encoded,minimum,entirelyThinStandardInk,gridAdjusted,penAdjusted,goodPen,marginPen,
-        preservePressureWidths,thinPressure}=prepareStroke(candidate,!!polygonSnap);
+        preservePressureWidths,thinPressure}=prepareStroke(candidate,!!geometrySnap);
       let ink=preparedInk;
       if (gridAdjusted) adjustedStrokes++;
       if (penAdjusted && goodPen) adjustedStrokes++;
@@ -1773,9 +1795,9 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         from,to:freeBrushNames[tool],targetBrushCode:tool,
         ...(from==='tape' ? {texturePreserved:ink.freeNotesTapeStyle ? null : false,
           revealInteractionPreserved:ink.freeNotesTapeStyle ? null : false} : {})});
-      const snap=polygonSnap ?? resaveFreeCurve(ink,scale) ?? (model.sourceFormat==='starnote' || ink.goodnotesStraight || ink.freeNotesPolygon
+      const snap=geometrySnap ?? resaveFreeCurve(ink,scale) ?? (model.sourceFormat==='starnote' || ink.goodnotesStraight || ink.freeNotesPolygon || ink.freeNotesStraightGeometry
         ? freeSnap(ink,scale) : undefined);
-      if(snap && (sourceItem.kind==='stroke' || sourceItem.oneNoteNativePolygon)) nativeShapes++;
+      if(snap && (sourceItem.kind==='stroke' || nativeGeometry)) nativeShapes++;
       const previousWidthChanges=widthChanges.length;
       const pressureFloor=2.1/scale;
       recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,encoded,
@@ -1878,7 +1900,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         item.kind==='stroke' && item.behindContent;
       const translucentStarInk = model.sourceFormat==='starnote' && item.kind==='stroke' &&
         item.opacity<.99 && !item.highlighter && !item.blend && !item.brush && !item.tapePattern;
-      const forcePdf = item.airbrush || underlayInk || translucentStarInk ||
+      const forcePdf = item.airbrush || underlayInk || translucentStarInk || flatMarkerLine(item) || translucentShape(item) ||
         (vectorShapes && !customGrid && item.kind === 'shape');
       let partial = null;
       if (!forcePdf && item.kind === 'shape') {
@@ -1887,9 +1909,20 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           !item.fillOpacity && !item.blend && !item.brush && item.opacity>=.99 &&
           item.width>0 && item.width*scale<2.1 && (!item.line || item.line==='solid');
         // Keep the two endpoints for thin Notability lines saved after erasing or moving ink.
-        const polygon=model.sourceFormat==='onenote' && item.oneNoteNativePolygon && item.opacity===1 && !item.fillOpacity;
-        const snap=polygon ? {...item,kind:'stroke',starGeometry:item.points.length===3?'triangle':'rectangle',
-          points:[...item.points,item.points[0]]} : null;
+        const oneNotePolygon=model.sourceFormat==='onenote' && item.oneNoteNativePolygon && item.opacity===1 && !item.fillOpacity;
+        const notabilityOutline=model.sourceFormat==='note' && item.opacity===1 && !item.fillOpacity &&
+          !item.path && !item.blend && !item.shadow && !item.behindContent &&
+          item.reviewPattern===undefined && (item.line??'solid')==='solid' && item.width*scale>=2.1;
+        const notabilityLine=notabilityOutline && !item.closed && item.shapeType==='line' && item.points.length===2 &&
+          item.points[0].some((value,axis)=>value!==item.points[1][axis]);
+        const notabilityPolygon=notabilityOutline && item.closed &&
+          ((item.shapeType==='triangle' && item.points.length===3) ||
+            (['rectangle','square'].includes(item.shapeType) && item.points.length===4));
+        const notabilityEllipse=notabilityOutline && item.closed && ['circle','ellipse'].includes(item.shapeType);
+        const snap=oneNotePolygon || notabilityPolygon || notabilityLine || notabilityEllipse ? {...item,kind:'stroke',line:'solid',
+          notabilityNativeGeometry:notabilityPolygon || notabilityLine || notabilityEllipse,
+          starGeometry:notabilityLine?'line':item.points.length===3?'triangle':'rectangle',
+          points:notabilityLine || notabilityEllipse ? item.points : [...item.points,item.points[0]]} : null;
         partial = snap && freeSnap(snap,scale) ? [snap] : thinNotabilityLine ?
           [{...item,kind:'stroke',line:'solid',widthFactors:item.widthFactors??[1,1]}] : nativePaths(item);
       }
@@ -1960,6 +1993,10 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           trace.reason='底层笔迹合入 PDF 底图，保留混合模式以及与正文的遮挡顺序';
         } else if (translucentStarInk) {
           trace.reason='半透明普通笔迹合入 PDF 底图，避免使用会改变线宽的荧光笔';
+        } else if (flatMarkerLine(item)) {
+          trace.reason='半透明直线合入 PDF 底图，保留平端、线宽及叠色顺序';
+        } else if (translucentShape(item)) {
+          trace.reason='半透明填色图形合入 PDF 底图，保留填充、描边和叠色顺序';
         } else if (item.kind==='image' && (item.opacity??1)!==1) {
           trace.reason='FreeNotes 原生图片对象无法保留透明度，已合入 PDF 底图';
         } else if (canLift) {

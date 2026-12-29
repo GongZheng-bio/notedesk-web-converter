@@ -1897,7 +1897,7 @@ test('FreeNotes to Notability uses the companion PDF for legacy glyphs and retai
   assert.equal(mixed.report.nativeObjects.stroke,1);
 });
 
-test('FreeNotes PDF export preserves companion text, patterned tape and highlighter appearance on affected pages',async()=>{
+test('FreeNotes export preserves companion text, patterned tape and highlighter appearance on affected pages',async()=>{
   const size=[200,300];
   const pen=stroke([[15,20],[60,30]],[2,3],'#345678',1);
   const tape={...pen,brush:'tape'};
@@ -1953,6 +1953,15 @@ test('FreeNotes PDF export preserves companion text, patterned tape and highligh
     const {paper}=restored.pages[0];
     assert.ok(await samePdfPage({pdf:target==='goodnotes' ? goodnotesPaper : original,index:0},paper.pdf,paper.index),target);
     assert.equal(restored.pages[0].annotations.length,0,target);
+    if (target==='note') {
+      assert.deepEqual(converted.report.appearancePages.map(row=>row.page),[1,2,3]);
+      const highlighter=converted.report.appearancePages[2];
+      assert.equal(highlighter.objects[0].type,'FreeNotes 荧光笔');
+      assert.equal(highlighter.flattenedObjects,1);
+      const page=restored.pages[2];
+      assert.ok(await samePdfPage({pdf:original,index:2},page.paper.pdf,page.paper.index));
+      assert.equal(page.annotations.length,0);
+    }
     if (target!=='marginpkg') {
       const [stroke]=restored.pages[3].annotations;
       assert.equal(stroke.kind,'stroke',target);
@@ -2218,6 +2227,32 @@ test('FreeNotes legacy grid is shared paper, separate from the page objects', as
   assert.deepEqual(ink.at(-1).points.at(-1),shape.points.at(-1));
 });
 
+test('FreeNotes keeps translucent Notability lines and filled shapes on the PDF below foreground ink', async () => {
+  const size=[612,803.25];
+  const line={kind:'shape',shapeType:'line',points:[[50,80],[130,80]],width:20,
+    color:'#00733b',opacity:.42,fillOpacity:0,line:'solid'};
+  const pen=stroke([[60,90],[110,70]],[2,4],'#1647a0',1);
+  const rectangle={...line,shapeType:'rectangle',points:[[60,65],[130,65],[130,95],[60,95]],
+    width:3,closed:true,fill:'#e1d426',fillOpacity:.35};
+  const model=documentModel('Translucent shapes',[{...sheet(size,null,[line,rectangle,pen]),paperTemplate:'notability-legacy-grid'}]);
+  model.sourceFormat='note';
+  const result=await exportFreeNotes(model);
+  const reopened=await importFreeNotes(await unzip(result.bytes),model.name);
+  assert.equal(result.customGrid,false);
+  assert.deepEqual(result.objectEncoding.map(item=>item.method),['pdf-background','pdf-background','native-layer']);
+  assert.match(result.objectEncoding[0].reason,/平端/);
+  assert.match(result.objectEncoding[1].reason,/半透明填色图形/);
+  assert.equal(result.pdfBackgrounds[0].flattenedObjects,2);
+  const [page]=reopened.pages;
+  const expected=await readPdf(await makePdf({...model,pages:[{...model.pages[0],annotations:[line,rectangle]}]}));
+  assert.ok(await samePdfPage({pdf:expected,index:0},page.paper.pdf,page.paper.index));
+  assert.equal(page.annotations.length,1);
+  assert.ok(page.annotations[0].points.every((point,index)=>point.every((value,axis)=>
+    Math.abs(value-pen.points[index][axis])<.001)));
+  assert.ok(page.annotations[0].widthFactors.every((value,index)=>
+    Math.abs(value*page.annotations[0].width-pen.width*pen.widthFactors[index])<.001));
+});
+
 test('StarNote keeps dense dotted paper and locates an over-limit template', async () => {
   const dotted={...sheet([600,750]),paperTemplate:'freenotes-dotted',paperSpacing:6};
   const model=documentModel('Dense dots',[sheet([300,400]),dotted]);
@@ -2300,6 +2335,71 @@ test('Notability to FreeNotes reports the display floor for wholly thin standard
     sourceFormat:'note',targetFormat:'freenotes',targetBrush:'standard-ink',
     canvasUnitsPerPoint:1,minimumCanvasWidth:2.1,evidence:'macos-freenotes-sample-visible-and-whole-stroke-erase',
   });
+});
+
+test('Notability to FreeNotes retains opaque straight lines and polygon outlines as native geometry', async () => {
+  const outline=(starGeometry,points)=>({...stroke(points,points.map(()=>3),'#1647a0',1),starGeometry});
+  const shapes=[outline('line',[[15,30],[120,50]]),
+    outline('triangle',[[30,70],[115,80],[60,126],[30,70]]),
+    outline('rectangle',[[20,145],[120,145],[120,190],[20,190],[20,145]])];
+  const model=documentModel('Native outlines',[sheet([612,803.25],null,shapes)]);
+  model.sourceFormat='starnote';
+  const source=await exportNotability(model);
+  assert.equal(source.nativeShapes,3);
+  const result=await convert(new File([source.bytes],'Native outlines.note'),'freenotes');
+  const restored=await importFreeNotes(await unzip(result.bytes),model.name);
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.equal(result.report.nativeObjects.shape,3);
+  const comparison=result.report.readbackVerification.shapeComparison;
+  assert.equal(comparison?.geometryMismatches,0);
+  assert.equal(comparison?.attributeMismatches,0);
+  const outlines=restored.pages[0].annotations;
+  assert.deepEqual(outlines.map(a=>a.freeNotesStraightGeometry?'line':a.freeNotesPolygon),['line','triangle','rectangle']);
+  for (const [i,outline] of outlines.entries()) {
+    assert.ok(Math.abs(outline.width-shapes[i].width)<1e-5);
+    assert.equal(outline.color,shapes[i].color);
+    assert.ok(shapes[i].points.every((point,j)=>point.every((v,k)=>Math.abs(v-outline.points[j][k])<.001)));
+  }
+  const repeated=await convert(new File([result.bytes],'Native outlines.freenotes'),'freenotes',{roundTrip:true});
+  assert.equal(repeated.report.readbackVerification.status,'passed');
+  assert.equal(repeated.report.nativeObjects.shape,3);
+});
+
+test('Notability to FreeNotes retains circles and rotated ellipses across native sampling rates', async () => {
+  const ellipse=(rx,ry,angle)=>{
+    const c=Math.cos(angle),s=Math.sin(angle);
+    const points=Array.from({length:73},(_,i)=>{
+      const t=i*Math.PI/36,x=rx*Math.cos(t),y=ry*Math.sin(t);
+      return [100+c*x-s*y,140+s*x+c*y];
+    });
+    return {...stroke(points,points.map(()=>3),'#1647a0',1),starGeometry:'oval'};
+  };
+  const model=documentModel('Oval outlines',[sheet([612,803.25],null,[ellipse(20,20,0)]),
+    sheet([612,803.25],null,[ellipse(35,18,.4)])]);
+  model.sourceFormat='starnote';
+  const source=await exportNotability(model);
+  assert.equal(source.nativeShapes,2);
+  const result=await convert(new File([source.bytes],'Oval outlines.note'),'freenotes');
+  const comparison=result.report.readbackVerification.shapeComparison;
+  assert.equal(comparison.comparedRecords,2);
+  assert.equal(comparison.geometryMismatches,0);
+  assert.equal(comparison.attributeMismatches,0);
+  const restored=await importFreeNotes(await unzip(result.bytes),model.name);
+  assert.deepEqual(restored.pages.map(p=>p.annotations[0].freeNotesCurveType),[2003,2002]);
+  assert.ok(restored.pages.every(p=>p.annotations[0].closed && p.annotations[0].points.length===129));
+  const repeated=await convert(new File([result.bytes],'Oval outlines.freenotes'),'freenotes',{roundTrip:true});
+  assert.equal(repeated.report.readbackVerification.status,'passed');
+  assert.equal(repeated.report.nativeObjects.shape,2);
+  const repeatedModel=await importFreeNotes(await unzip(repeated.bytes),model.name);
+  assert.deepEqual(repeatedModel.pages.map(p=>p.annotations[0].freeNotesCurveType),[2003,2002]);
+  for (const [i,page] of repeatedModel.pages.entries()) {
+    const points=page.annotations[0].points;
+    const expected=restored.pages[i].annotations[0].points;
+    assert.equal(points.length,expected.length);
+    for (const [j,[x,y]] of points.entries()) {
+      assert.ok(Math.hypot(x-expected[j][0],y-expected[j][1])<1e-6);
+    }
+  }
 });
 
 test('Notability to FreeNotes keeps the endpoints on both sides of a thin erasure gap', async () => {
