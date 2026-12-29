@@ -57,7 +57,7 @@ export function createCompanionTextMatcher(bytes) {
   };
 }
 
-export async function checkGoodNotesCompanionOrder(pages, bytes, orderChecks, referenceSizes) {
+export async function checkNotebookCompanionOrder(pages, bytes, orderChecks, referenceSizes, type) {
   const originalPapers=new Map(pages.flatMap(({paper},index)=>paper?.originalBytes ? [[index+1,paper]] : []));
   if (orderChecks.every(check=>check==='unique-background-match')) return orderChecks;
   let matches;
@@ -70,13 +70,29 @@ export async function checkGoodNotesCompanionOrder(pages, bytes, orderChecks, re
     const match=matches?.[index];
     if (!match || check==='unique-background-match') return check;
     if (match.page!==index+1) {
-      const error=objectFailure(index+1,'Goodnotes 配套 PDF',
+      const error=objectFailure(index+1,type,
         '提供的 PDF 对应页正文与原笔记第 '+match.page+' 页相同，请核对页序');
       Object.assign(error.objectIssue,{matchedSourcePage:match.page,pageIdentityMethod:'unique-normalized-pdf-text'});
       throw error;
     }
     return match.confirmedRows>=2 ? 'unique-text-and-baseline-match' : check;
   });
+  if (type==='StarNote 外观 PDF') {
+    let textMatches;
+    try { textMatches=await createCompanionTextMatcher(bytes).matchObjects(pages.map(page=>page.annotations)); }
+    catch { /* Text may be rasterized or lack a character map. */ }
+    for (const [index,match] of (textMatches??[]).entries()) {
+      if (!match) continue;
+      if (match.page!==index+1) {
+        const error=objectFailure(index+1,type,'提供的 PDF 对应页包含原笔记第 '+match.page+' 页的文字，请核对页序');
+        Object.assign(error.objectIssue,{matchedSourcePage:match.page,pageIdentityMethod:'unique-note-text-objects'});
+        throw error;
+      }
+      if (!['unique-background-match','unique-text-and-baseline-match'].includes(checks[index])) {
+        checks[index]='unique-note-text-objects';
+      }
+    }
+  }
   const unresolved=checks.flatMap((check,index)=>
     ['unique-background-match','unique-text-and-baseline-match'].includes(check) ? [] : [index]);
   if (typeof OffscreenCanvas==='undefined' || !unresolved.length || unresolved.length*pages.length>1200) return checks;
@@ -92,9 +108,9 @@ export async function checkGoodNotesCompanionOrder(pages, bytes, orderChecks, re
   try { visual=await matchCompanionVisualPages(scaled,bytes,unresolved); }
   catch { return checks; }
   for (const [index,match] of visual) {
-    assertCompanionVisualAgreement(index,match,'Goodnotes 配套 PDF');
+    assertCompanionVisualAgreement(index,match,type);
     if (match.page!==index+1) {
-      const error=objectFailure(index+1,'Goodnotes 配套 PDF',
+      const error=objectFailure(index+1,type,
         '提供的 PDF 对应页包含原笔记第 '+match.page+' 页的'+(match.hits===undefined?'图片':'笔迹')+'，请核对页序');
       Object.assign(error.objectIssue,{matchedSourcePage:match.page,pageIdentityMethod:match.method});
       throw error;

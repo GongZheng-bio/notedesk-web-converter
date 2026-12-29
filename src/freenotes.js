@@ -437,11 +437,14 @@ function preserveStarCorners(ink,scale) {
   const p=ink.points;
   if(p.length<3 || p.length>33000 || ink.tapePattern || ink.blend) return ink;
   const points=[],widthFactors=[];
+  const sourceWidths=ink.originalPdfInkWidths;
+  const originalPdfInkWidths=sourceWidths && [];
   const factor=i=>ink.widthFactors?.[i]??1;
   function near(i,j,length) {
     const t=Math.min(.25,.15/(length*scale));
     points.push(p[i].map((v,k)=>v+t*(p[j][k]-v)));
     widthFactors.push(factor(i)+t*(factor(j)-factor(i)));
+    if (sourceWidths) originalPdfInkWidths.push(sourceWidths[i]+t*(sourceWidths[j]-sourceWidths[i]));
   }
   for(let i=0;i<p.length;i++) {
     const [x,y]=p[i],a=p[i-1],b=p[i+1];
@@ -450,9 +453,10 @@ function preserveStarCorners(ink,scale) {
       (x-a[0])*(b[0]-x)+(y-a[1])*(b[1]-y)<.97*left*right;
     if(corner) near(i,i-1,left);
     points.push(p[i]);widthFactors.push(factor(i));
+    if (sourceWidths) originalPdfInkWidths.push(sourceWidths[i]);
     if(corner) near(i,i+1,right);
   }
-  return points.length===p.length?ink:{...ink,points,widthFactors};
+  return points.length===p.length?ink:{...ink,points,widthFactors,originalPdfInkWidths};
 }
 
 function encodeFreeGeometry(type,values,width) {
@@ -1801,7 +1805,7 @@ function writeRecordings(model,enabled,include,warnings) {
   return {nativeRecordings:rows.length,...(recordingEncoding.length?{recordingEncoding}:{})};
 }
 
-export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=false,includeRecordings=false} = {}) {
+export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=false,includeRecordings=false,editableText=true} = {}) {
   // The 2.0-unit standard pen sample was visible at 119% on macOS, and
   // whole-stroke erasure persisted after reopening the sample.
   const standardInkFloor=model.sourceFormat==='note' ? 2 : 2.1;
@@ -1956,21 +1960,25 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       const pressureFloor=2.1/scale;
       recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,encoded,
         thinPressure?0:minimum/scale);
+      const targetKind=snap?'shape':tool===4?'tape':'stroke';
+      const compareResampledStroke=sourceItem.kind==='stroke' && sourceItem.line==='solid';
+      const keepOriginalWidths=targetKind==='stroke' && tool===1 && compareResampledStroke &&
+        ink.points===original.points && !original.displayWidth;
+      if (keepOriginalWidths) {
+        const widths=original.originalPdfInkWidths ??
+          (widthChanges.length>previousWidthChanges ? widthChanges.at(-1).before : undefined);
+        if (widths?.length===ink.points.length) ink={...ink,originalPdfInkWidths:widths};
+      }
       // Report width changes at source points before inserting interpolated corner samples.
       if(ink.goodnotesStraight || (!snap && model.sourceFormat==='onenote' && ink.points.length<=16) || (!snap && model.sourceFormat==='starnote' && ink.sourceType===40)) ink=preserveStarCorners(ink,scale);
-      const targetKind=snap?'shape':tool===4?'tape':'stroke';
       if (targetKind==='tape') nativeTapes++;
       if (ink.freeNotesTapeStyle) reusedTapeStyles++;
-      const compareResampledStroke=sourceItem.kind==='stroke' && sourceItem.line==='solid';
       const compareDashSegment=sourceItem.kind==='stroke' && ['dashed','dotted'].includes(sourceItem.line);
       addNative(targetKind,key=>{
         let widthHistory;
-        const keepPdfPaint=targetKind==='stroke' && tool===1 && compareResampledStroke &&
-          ink.points===original.points && !original.displayWidth;
-        if (keepPdfPaint) {
-          const widths=original.originalPdfInkWidths ??
-            (widthChanges.length>previousWidthChanges ? widthChanges.at(-1).before : undefined);
-          if (widths?.length===ink.points.length) widthHistory={original:widths,sampled:[]};
+        const keepPdfPaint=keepOriginalWidths && ink.points===original.points;
+        if (keepOriginalWidths && ink.originalPdfInkWidths?.length===ink.points.length) {
+          widthHistory={original:ink.originalPdfInkWidths,sampled:[]};
         }
         const record=freeStrokeObject(ink,scale,id,now,entries.length,
           minimum,preservePressureWidths,snap,key,targetKind==='stroke' &&
@@ -2082,7 +2090,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         item.opacity<.99 && !item.highlighter && !item.blend && !item.brush && !item.tapePattern;
       const recognitionGlyph = model.sourceFormat==='starnote' && item.kind==='text' && item.sourceType===48 &&
         Array.from(item.text??'').length===1;
-      const forcePdf = item.airbrush || underlayInk || translucentStarInk || recognitionGlyph || flatMarkerLine(item) || translucentShape(item) ||
+      const starTextAppearance = model.sourceFormat==='starnote' && !editableText && item.kind==='text';
+      const forcePdf = item.airbrush || underlayInk || translucentStarInk || recognitionGlyph || starTextAppearance || flatMarkerLine(item) || translucentShape(item) ||
         (vectorShapes && !customGrid && item.kind === 'shape');
       let partial = null;
       if (!forcePdf && item.kind === 'shape') {
@@ -2120,7 +2129,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       }
       const canLift = !forcePdf && (partial?.length || dimensions && (item.opacity??1)===1 ||
         (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && (item.line === 'solid' || item.freeNotesMaskedInk)));
-      return {item,dimensions,partial,canLift,underlayInk,translucentStarInk,recognitionGlyph,fillAsInk};
+      return {item,dimensions,partial,canLift,underlayInk,translucentStarInk,recognitionGlyph,starTextAppearance,fillAsInk};
     });
     // Keep editable objects unless moving them above a later PDF object
     // could change what is visible. Use the planned native width and keep
@@ -2153,7 +2162,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     const columns=model.sourceFormat==='goodnotes' ? planned.filter(({item,pdf})=>
       !pdf && item.kind==='text' && !item.positionedLine && !item.rotation).map(({item})=>item.rect) : [];
     let previousRow;
-    for (const {item,dimensions,partial,canLift,pdf,underlayInk,translucentStarInk,recognitionGlyph,fillAsInk} of planned) {
+    for (const {item,dimensions,partial,canLift,pdf,underlayInk,translucentStarInk,recognitionGlyph,starTextAppearance,fillAsInk} of planned) {
       sourceItem=item;
       const order = entries.length;
       trace={page:i+1,modelObject:objectIndex.get(item),sourceObjectId:item.sourceId,
@@ -2199,6 +2208,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           trace.reason='半透明普通笔迹合入 PDF 底图，避免使用会改变线宽的荧光笔';
         } else if (recognitionGlyph) {
           trace.reason='StarNote 手写识别单字的字形边界无法由普通文本框保留，已按原位置绘入 PDF 底图';
+        } else if (starTextAppearance) {
+          trace.reason='按 StarNote 文本框的排版绘入 PDF 底图，文字无法单独编辑';
         } else if (flatMarkerLine(item)) {
           trace.reason='半透明直线合入 PDF 底图，保留平端、线宽及叠色顺序';
         } else if (translucentShape(item)) {

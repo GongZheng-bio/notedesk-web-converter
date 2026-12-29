@@ -73,7 +73,9 @@ test('MarginNote reopens exported PDF pages without duplicating unchanged cards'
 const node=(id,mindPos,links=[])=>({id,mindPos,links,title:id,ref:'',body:'',drawings:[]});
 test('MarginNote records only applied page gaps in source coordinates',async()=>{
   const pdf=await PDFDocument.create();
-  pdf.addPage([200,300]);
+  const source=pdf.addPage([200,300]);
+  source.node.set(PDFName.of('UserUnit'),pdf.context.obj(2));
+  source.drawRectangle({x:20,y:100,width:80,height:25});
   const page=sheet([200,300],{pdf,index:0});
   assert.equal(await insertBlanks(page,[{at:400,height:20}]),false);
   assert.equal(page.marginNoteGaps,undefined);
@@ -82,6 +84,28 @@ test('MarginNote records only applied page gaps in source coordinates',async()=>
   ]),true);
   assert.deepEqual(page.marginNoteGaps,[{at:60,height:20},{at:180,height:30}]);
   assert.deepEqual(page.size,[200,350]);
+  const reopened=await readPdf(await page.paper.pdf.save());
+  assert.equal(reopened.getPage(0).node.lookup(PDFName.of('UserUnit')).asNumber(),2);
+  assert.deepEqual(reopened.getPage(0).getSize(),{width:200,height:350});
+});
+
+test('MarginNote inserted gaps retain PDF layer state and the page transparency group',async()=>{
+  const pdf=await PDFDocument.create(), {context}=pdf;
+  const source=pdf.addPage([200,300]);
+  const hidden=context.register(context.obj({Type:'OCG',Name:'Hidden'}));
+  pdf.catalog.set(PDFName.of('OCProperties'),context.obj({OCGs:[hidden],D:{OFF:[hidden]}}));
+  source.node.set(PDFName.of('Resources'),context.obj({Properties:{Hidden:hidden}}));
+  source.node.set(PDFName.of('Group'),context.obj({S:'Transparency',CS:'DeviceRGB',I:true}));
+  source.node.addContentStream(context.register(context.flateStream('/OC /Hidden BDC 1 0 0 rg 20 30 40 50 re f EMC')));
+  const page=sheet([200,300],{pdf,index:0});
+  assert.equal(await insertBlanks(page,[{at:60,height:20,lines:[]}]),true);
+  const output=await readPdf(await makePdf(documentModel('Layered paper',[page])));
+  const config=output.catalog.lookup(PDFName.of('OCProperties')).lookup(PDFName.of('D'));
+  const [off]=config.lookup(PDFName.of('OFF')).asArray();
+  const forms=output.getPage(0).node.Resources().lookup(PDFName.of('XObject'));
+  const form=output.context.lookup(forms.entries()[0][1]);
+  assert.equal(form.dict.lookup(PDFName.of('Resources')).lookup(PDFName.of('Properties')).get(PDFName.of('Hidden')),off);
+  assert.equal(String(form.dict.lookup(PDFName.of('Group')).get(PDFName.of('S'))),'/Transparency');
 });
 
 test('MarginNote keeps cropped and annotated source pages intact',async()=>{

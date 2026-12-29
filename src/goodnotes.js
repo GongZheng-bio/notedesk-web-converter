@@ -763,7 +763,7 @@ function encodeInkPath(ink,pencil,fixed,p) {
   return join(fragments);
 }
 
-function encodeInk(ink, author, i, id, sourceFormat, pathPlans) {
+function encodeInk(ink, author, i, id, sourceFormat, pathPlans, sourceInk) {
   const version=join([f(1,2),f(2,i+1)]);
   if (ink.goodNotesTapeReuse) {
     const head=join([f(1,id),f(2,version),f(8,author),f(9,i+10),f(16,24)]);
@@ -780,11 +780,14 @@ function encodeInk(ink, author, i, id, sourceFormat, pathPlans) {
   const p=reuse ? null : ink.points.map(([x,y],n)=>[x,y,ink.width*(ink.widthFactors?.[n]??1)]);
   const fixed=pencil || !ink.goodNotesTape && p.every(point=>point[2]===p[0][2]);
   const packed=reuse ? original.packed : encodeInkPath(ink,pencil,fixed,p);
-  if (ink.tapePattern && !ink.goodNotesTape && p) {
+  const tape=Boolean(ink.tapePattern);
+  const convertedPath=sourceInk.kind==='shape' || sourceInk.points!==ink.points ||
+    ['dashed','dotted'].includes(sourceInk.line);
+  if (!ink.goodNotesTape && p && (tape || convertedPath || p.length===1)) {
     const samples=new Float64Array(Math.max(2,p.length)*3);
     p.forEach((point,index)=>samples.set(point,index*3));
     if (p.length===1) samples.set([p[0][0]+0.001,p[0][1],p[0][2]],3);
-    pathPlans.set(id,{samples,color:ink.color,opacity:ink.opacity});
+    pathPlans.set(id,{samples,color:ink.color,opacity:ink.opacity,tape});
   }
   const offset=reuse ? floats(...original.offset) : empty;
   const nativePen=sourceFormat==='goodnotes' && ink.goodnotesBrushCode===1 && !ink.goodNotesTape && fixed && !ink.brush;
@@ -1002,7 +1005,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     item.goodnotesFill?.signature===outlineSignature(item);
   const oneNoteOutline=item=>model.sourceFormat==='onenote' && item.oneNoteNativePolygon && item.kind==='shape' &&
     item.closed && item.opacity===1 && item.width>0 && !item.fillOpacity;
-  function encodeObject(item, indexOnPage, bytes, targetObjectId) {
+  function encodeObject(item, indexOnPage, bytes, targetObjectId, sourceItem) {
     if (reusableFill(item)) {
       const version=join([f(1,2),f(2,indexOnPage+1)]);
       const header=join([f(1,targetObjectId),f(2,version),f(8,author),f(9,indexOnPage+10),f(16,24)]);
@@ -1031,7 +1034,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
         const shape=encodeNativeOutline(item,author,indexOnPage,targetObjectId);
         if(shape) { nativeShapes++; return {record:shape,kind:'shape'}; }
       }
-      return encodeInk(item,author,indexOnPage,targetObjectId,model.sourceFormat,pathPlans);
+      return encodeInk(item,author,indexOnPage,targetObjectId,model.sourceFormat,pathPlans,sourceItem);
     }
     const id = uuid();
     files.push(['attachments/'+id,bytes]);
@@ -1197,7 +1200,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
         else compressedPhotos++;
       }
       const targetObjectId=nextId();
-      const {record,...encoding}=encodeObject(item,j,bytes,targetObjectId);
+      const {record,...encoding}=encodeObject(item,j,bytes,targetObjectId,page.annotations[trace.modelObject-1]);
       encoded.push(record);
       if (encoding.kind==='stroke') {
         nativeStrokes++;

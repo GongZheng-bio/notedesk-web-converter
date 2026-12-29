@@ -537,7 +537,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     return [{page:index+1,sourcePage,type:'PDF 底图',reason}];
   });
   if (blankBackgrounds.length) throw Object.assign(Error(blankBackgrounds[0].reason),{objectIssues:blankBackgrounds});
-  const brushCodeField={freenotes:'freeNotesToolCode',note:'notabilityCurveStyle',goodnotes:'goodnotesBrushCode',starnote:'sourceType'}[target];
+  const brushCodeField={freenotes:'freeNotesToolCode',note:'notabilityCurveStyle',goodnotes:'goodnotesBrushCode',starnote:'sourceType',hinote:'hinotePenCode'}[target];
   const checkBrushCode=(record,actual)=>{
     if (!brushCodeField || record.expectedBrushCode===undefined || record.expectedBrushCode===actual[brushCodeField]) return;
     objectIssues.push({...record,actualBrushCode:actual[brushCodeField]??null,
@@ -545,7 +545,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   };
   const trackedObjects=objectEncoding?.flatMap(trace=>trace.targetObjects
     .map(item=>{
-      const expectedBrushCode=target==='note'?item.curveStyle:item.brushCode;
+      const expectedBrushCode=target==='note'?item.curveStyle:target==='hinote'?item.penCode:item.brushCode;
       return {page:item.page??trace.page,kind:item.kind,type:item.kind==='stroke'?'笔迹':item.kind==='shape'?'图形':
       item.kind==='text'?'文本':item.kind==='image'?'图片':item.kind==='card'?'MarginNote 卡片':item.kind,
       sourceObjectId:trace.sourceObjectId,targetObjectId:item.targetObjectId,
@@ -1284,11 +1284,11 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
       marginPageErrors.push(error);
     }
   }
-  if (model.sourceFormat==='goodnotes' && referenceBytes &&
+  if (['goodnotes','starnote'].includes(model.sourceFormat) && referenceBytes &&
       orderChecks.some(entry=>entry.backgroundOrderCheck!=='unique-background-match')) {
-    const {checkGoodNotesCompanionOrder}=await import('./margin-paper-match.js');
-    const checks=await checkGoodNotesCompanionOrder(model.pages,referenceBytes,
-      orderChecks.map(entry=>entry.backgroundOrderCheck),orderChecks.map(entry=>entry.size));
+    const {checkNotebookCompanionOrder}=await import('./margin-paper-match.js');
+    const checks=await checkNotebookCompanionOrder(model.pages,referenceBytes,
+      orderChecks.map(entry=>entry.backgroundOrderCheck),orderChecks.map(entry=>entry.size),type);
     orderChecks.forEach((entry,index)=>{entry.backgroundOrderCheck=checks[index];});
   }
   if (marginPageErrors.length) {
@@ -1597,10 +1597,18 @@ async function runConversion(file,target,options,state) {
     state.sourceObjects=model.sourceObjects;
     const unresolved=model.sourceObjects.filter(item=>item.status==='unrecognized' || item.status==='failed');
     state.unidentifiedObjects=unresolved.filter(item=>item.status==='unrecognized').length;
-    if (unresolved.length) {
-      const issues=unresolved.map(item=>item.kind==='paper'
+    const issues=unresolved.map(item=>item.kind==='paper'
         ? {page:item.page,type:'StarNote 纸张底图',reason:item.reason,alreadyCounted:true}
         : {page:item.page,type:'StarNote 对象 '+item.sourceType,sourceObjectId:item.sourceId,reason:item.reason});
+    if (source==='starnote' && target==='freenotes' && options?.appearancePdf && options.editableText===false) {
+      for (const [index,page] of model.pages.entries()) {
+        for (const item of page.annotations) {
+          if (item.kind==='text') issues.push({page:index+1,type:'StarNote 文本框',sourceObjectId:item.sourceId,
+            alreadyCounted:true,reason:'按设置使用配套 PDF 保留文字所在页的排版'});
+        }
+      }
+    }
+    if (issues.length) {
       if (source==='starnote' && options?.appearancePdf && issues.every(issue=>model.pages[issue.page-1])) {
         try { await preserveAppearancePages(model,options.appearancePdf,issues,'StarNote 外观 PDF'); }
         catch (error) {
@@ -2223,6 +2231,8 @@ async function runConversion(file,target,options,state) {
     report.fontVerification.pdfBackgroundTextObjects+' 个；底图原因 '+(report.fontVerification.fallbackReasons.length
       ? report.fontVerification.fallbackReasons.map(item=>item.reason+' '+item.objects+' 个').join('、') : '无')+
     '。客户端字体替换数量未知，尚未实际验证');
+  if (report.fontVerification?.companionPdfTextObjects) details.push(report.fontVerification.companionPdfTextObjects+
+    ' 个文本对象随配套 PDF 保留，转换器未重新绘制文字，页内文字无法单独编辑');
   if (report.fontVerification?.renderedPdfTextObjects) details.push(report.fontVerification.renderedPdfTextObjects+
     ' 个文本对象由转换器重新绘制到 PDF 底图，字体和排版可能与源文件不同');
   if (report.fontVerification?.defaultFontObjects) details.push(report.fontVerification.defaultFontObjects+

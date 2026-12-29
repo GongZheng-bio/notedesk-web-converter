@@ -14,6 +14,8 @@ const preservePdfText=$('preserve-pdf-text');
 const editableHiNote=$('editable-hinote');
 const editablePdf=$('editable-pdf');
 const noteText = $('note-text');
+const supportsNativeTextOption = row => row.target==='note' && !['pdf','onenote'].includes(row.kind) ||
+  row.target==='freenotes' && row.kind==='starnote';
 const vectorShapes = $('vector-shapes');
 const compressPhotos = $('compress-photos');
 const targetButtons = [...$('targets').querySelectorAll('[data-format]')];
@@ -98,7 +100,9 @@ function labelRow(row) {
       : '可选：同一本 Notability 笔记导出的 PDF，须包含全部对象的外观并保持原页序')
     : row.kind==='starnote'
     ? (en ? 'Optional PDF exported from this StarNote notebook with all objects visible and all pages in order'
-      : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序')
+      : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序') + (row.target==='freenotes' ? (en
+        ? '. With native text boxes off, pages containing text use this PDF and their objects cannot be edited individually.'
+        : '。关闭原生文本框时，含文字的页面使用配套 PDF，页内对象不可单独编辑。') : '')
     : row.kind==='freenotes' && row.target==='note'
     ? (en ? 'Optional PDF from this FreeNotes notebook with all pages in order and original text, ink, highlights and tape visible. Pages taken from the PDF keep their appearance, and their objects cannot be edited individually. Separate font assets are used only for FreeNotes to Goodnotes.'
       : '可选：同一本自由笔记导出的 PDF。请按原页序导出全部页面，保留原文字、笔迹、荧光笔和胶带。使用 PDF 保留外观的页面，页内对象不可单独编辑。单独的字体素材只用于自由笔记转 Goodnotes。')
@@ -186,7 +190,7 @@ function updateActions() {
   editableHiNote.indeterminate=hiNoteOverride===undefined && oneCount>0 && oneCount<huaweiRows.length;
   editableHiNote.checked=hiNoteOverride ?? (oneCount>0 && oneCount===huaweiRows.length);
   editableHiNote.disabled=preservePdfText.disabled=editablePdf.disabled=nativeTape.disabled=noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
-  $('note-option').hidden=!queue.some(row=>row.target==='note' && !['pdf','onenote'].includes(row.kind));
+  $('note-option').hidden=!queue.some(supportsNativeTextOption);
   $('vector-option').hidden = !queue.some(row=>row.kind==='goodnotes' && row.target==='freenotes');
   $('photo-option').hidden = !queue.some(row => row.target === 'goodnotes');
   $('appearance-option').hidden = !queue.some(row => row.kind==='freenotes' && row.target==='goodnotes');
@@ -341,7 +345,7 @@ input.addEventListener('change', () => { append(input.files); input.value = ''; 
 $('clear-appearance').addEventListener('click', () => { appearanceFiles.value=''; appearanceFiles.dispatchEvent(new Event('change')); });
 for (const option of [editableHiNote,editablePdf,preservePdfText,compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio,nativeTape]) option.addEventListener('change', () => {
   for (const row of queue.filter(row => row.result || errors.some(error => error.row===row))) {
-    if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf || option===preservePdfText ? !supportsPdfObjectExtraction(row.kind,row.target) : option===nativeTape ? row.kind!=='starnote' || !['note','goodnotes','freenotes'].includes(row.target) : option===noteAudio ? !supportsNoteAudio(row.kind,row.target) : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
+    if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf || option===preservePdfText ? !supportsPdfObjectExtraction(row.kind,row.target) : option===nativeTape ? row.kind!=='starnote' || !['note','goodnotes','freenotes'].includes(row.target) : option===noteAudio ? !supportsNoteAudio(row.kind,row.target) : option===noteText ? !supportsNativeTextOption(row) : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
     release(row);
     updateRow(row, formats[row.kind] + ' · 待转换');
   }

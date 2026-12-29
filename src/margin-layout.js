@@ -1,6 +1,7 @@
-import {PDFDocument,rgb,clip,endPath,pushGraphicsState,popGraphicsState,rectangle} from './vendor/pdf-lib.mjs';
+import {PDFDocument,PDFName,PDFNumber,rgb,clip,endPath,pushGraphicsState,popGraphicsState,rectangle} from './vendor/pdf-lib.mjs';
 import {sheet} from './model.js';
 import {keyedValues} from './objects.js';
+import {copyPdfPageWithLayers} from './pdf.js';
 
 function blankRecords(raw) {
   if(!raw) return [];
@@ -25,8 +26,22 @@ export async function insertBlanks(page,gaps) {
   const height=gaps.reduce((sum,g)=>sum+g.height,h);
   if(height>14000||gaps.some(g=>!(g.at>=0&&g.at<=h))) return false;
   const pdf=await PDFDocument.create(),dest=pdf.addPage([w,height]);
+  // The embedded form uses the original page coordinates. Keep their
+  // physical scale on the expanded page as well.
+  const unitKey=PDFName.of('UserUnit');
+  const unit=source.doc.context.lookup(source.node.get(unitKey));
+  if (unit!==undefined) {
+    if (!(unit instanceof PDFNumber) || !Number.isFinite(unit.asNumber()) || unit.asNumber()<=0) return false;
+    dest.node.set(unitKey,unit);
+  }
   if(source.node.Contents()) {
-    const form=await pdf.embedPage(source);
+    const paper=await copyPdfPageWithLayers(pdf,page.paper.pdf,page.paper.index);
+    const form=await pdf.embedPage(paper);
+    const group=paper.node.get(PDFName.of('Group'));
+    if (group) {
+      await form.embed();
+      pdf.context.lookup(form.ref).dict.set(PDFName.of('Group'),group);
+    }
     let top=0,offset=0;
     for(const {at,height:space} of [...gaps,{at:h,height:0}]) {
       if(at>top) {

@@ -250,6 +250,23 @@ test('PDF-backed images retain the crop, rotation and group opacity',async()=>{
   assert.ok(commands.includes('2 0 0 1 0 0 cm'));
 });
 
+test('PDF-backed images retain the source group color space with and without image opacity',async()=>{
+  const asset=await PDFDocument.create();
+  const art=asset.addPage([120,100]);
+  art.drawRectangle({x:10,y:20,width:80,height:60,opacity:.5});
+  art.node.set(PDFName.of('Group'),asset.context.obj({S:'Transparency',CS:'DeviceGray',I:true,K:true}));
+  const bytes=await asset.save();
+  const pages=[1,.5].map(opacity=>sheet([120,100],null,[{kind:'image',bytes,rect:[0,0,120,100],opacity}]));
+  const reopened=await readPdf(await makePdf(documentModel('Source transparency',[...pages])));
+  for (const page of reopened.getPages()) {
+    const [[,ref]]=page.node.Resources().lookup(PDFName.of('XObject')).entries();
+    const group=reopened.context.lookup(ref).dict.lookup(PDFName.of('Group'));
+    assert.equal(String(group.get(PDFName.of('CS'))),'/DeviceGray');
+    assert.equal(String(group.get(PDFName.of('I'))),'true');
+    assert.equal(String(group.get(PDFName.of('K'))),'true');
+  }
+});
+
 async function sample() {
   const pdf=await PDFDocument.create();
   const page=pdf.addPage([400,300]);

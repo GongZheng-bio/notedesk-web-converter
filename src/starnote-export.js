@@ -560,8 +560,8 @@ async function goodNotesAppearance(model, appearancePdf) {
       orderChecks.push(await checkPaperOrder(index));
     }
     if (orderChecks.some(check=>check!=='unique-background-match')) {
-      const {checkGoodNotesCompanionOrder}=await import('./margin-paper-match.js');
-      orderChecks=await checkGoodNotesCompanionOrder(outputPages,referenceBytes,orderChecks,pdf.getPages().map(pageSize));
+      const {checkNotebookCompanionOrder}=await import('./margin-paper-match.js');
+      orderChecks=await checkNotebookCompanionOrder(outputPages,referenceBytes,orderChecks,pdf.getPages().map(pageSize),'Goodnotes 配套 PDF');
     }
     const renderChecks=[];
     for (const {page,index,objects} of rows) {

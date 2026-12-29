@@ -211,6 +211,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
   files.push([notesId+'.jhinote',await gzip({customNoteContent,fileList})]);
   let nativeText=0,nativeImages=0,nativeStrokes=0,fontSubstitutions=0;
   const objectEncoding=[], brushChanges=[];
+  const pathPlans=new Map();
   const originalPoints=pages.reduce((n,page)=>page.paths.reduce((sum,p)=>sum+p.ink.points.length,n),0);
   const budget={extra:Math.max(0,4000000-originalPoints)};
   for(const [i,{background,paths,elements,strokeCount,orderFallback}] of pages.entries()) {
@@ -260,6 +261,14 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
         }
         if (model.sourceFormat==='starnote' && [2,5,15,46,47,49].includes(source.sourceType) && source.line==='solid') {
           ink=sampleHandwriting(ink,budget);
+        }
+        if (ink.points.length!==source.points.length) {
+          const samples=new Float64Array(ink.points.length*3);
+          const dynamic=pen===1 || pen===3;
+          for (const [index,[x,y]] of ink.points.entries()) {
+            samples.set([x,y,ink.width*(dynamic ? Math.max(0,Math.min(1,ink.widthFactors?.[index]??1)) : 1)],index*3);
+          }
+          pathPlans.set(targetObjectId,{samples});
         }
         return {ink,targetObjectId,pen};
       });
@@ -319,7 +328,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
     page:index+1,resource:'files/'+pdfName,resourcePage:index+1,method,
     flattenedObjects:background.annotations.length,
   }));
-  return {bytes:await zipCompact(files),pdfBackgrounds,pdfResources:new Map([['files/'+pdfName,pdf]]),pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,omittedPdfOutlines,
+  return {bytes:await zipCompact(files),pdfBackgrounds,pdfResources:new Map([['files/'+pdfName,pdf]]),pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,pathPlans,omittedLinks,omittedPageLinks,omittedPdfOutlines,
     fontSubstitutions,approximateObjects:objectEncoding.filter(t=>t.approximate).length,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
     warnings:[...warnings,...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
       ...(editableMarkers?[editableMarkers+' 条底层荧光笔以华为原生笔画写入，宽度可能变化，可能覆盖文字和图片']:[]),

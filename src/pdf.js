@@ -9,7 +9,7 @@ import {PDFDocument, PDFPage, PDFObjectCopier, PDFName, PDFDict, PDFArray, PDFSt
 // The page's resources and the catalog must reference the same layer objects.
 // Use a fresh copier for each page so repeated pages still have independent
 // annotations, scaling and resources.
-async function copyPdfPageWithLayers(pdf, source, index, layersBySource) {
+export async function copyPdfPageWithLayers(pdf, source, index, layersBySource = new Map()) {
   const key=PDFName.of('OCProperties');
   const properties=source.catalog.lookupMaybe(key,PDFDict);
   if (!properties) return (await pdf.copyPages(source,[index]))[0];
@@ -227,10 +227,10 @@ async function isolatePdfPage(source,index,{ignoreLinkAnnotations=false,ignoreFi
   if (contents instanceof PDFArray) {
     const entries=contents.asArray();
     const instruction=ref=>{
-      const stream=pdf.context.lookupMaybe(ref,PDFRawStream);
-      if (!stream || stream.getContentsSize()>4096) return null;
+      const stream=pdf.context.lookup(ref);
+      if (!(stream instanceof PDFRawStream || stream instanceof PDFContentStream) || stream.getContentsSize()>4096) return null;
       try {
-        const bytes=decodePDFRawStream(stream).getBytes(4097);
+        const bytes=stream instanceof PDFContentStream ? stream.getUnencodedContents() : decodePDFRawStream(stream).getBytes(4097);
         if (bytes.length>4096) return null;
         return new TextDecoder('latin1',{ignoreBOM:true}).decode(bytes)
           .replace(/%[^\r\n]*(?=[\r\n])/g,'').trim();
@@ -1388,11 +1388,15 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
                 const image=await pdf.embedPage(imported,{left:cropLeft,bottom:cropBottom,right:cropRight,top:cropTop},matrix);
                 const swapsAxes=rotation===90||rotation===270;
                 const opacity=ink.opacity??1;
-                if (opacity<1) {
+                const sourceGroup=imported.node.lookupMaybe(PDFName.of('Group'),PDFDict);
+                if (sourceGroup || opacity<1) {
                   await image.embed();
-                  pdf.context.lookup(image.ref).dict.set(PDFName.of('Group'),pdf.context.obj({
+                  const group=sourceGroup?.clone(pdf.context) ?? pdf.context.obj({
                     S:'Transparency',CS:'DeviceRGB',I:true,
-                  }));
+                  });
+                  // Apply image opacity to the composite, independent of the notebook paper.
+                  if (opacity<1) group.set(PDFName.of('I'),pdf.context.obj(true));
+                  pdf.context.lookup(image.ref).dict.set(PDFName.of('Group'),group);
                 }
                 output.drawPage(image,{...position([left,bottom]),
                   xScale:(right-left)*dx/(swapsAxes?image.height:image.width),

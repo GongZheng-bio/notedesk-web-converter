@@ -3199,6 +3199,21 @@ test('FreeNotes restores original widths on extra samples inserted along thin st
   assert.deepEqual(pdf.report.restoredPdfInkWidths[0].after,actual.originalPdfInkWidths);
 });
 
+test('FreeNotes preserves source pressure when inserting samples around a sharp corner', async () => {
+  const points=[[20,30],[120,30],[120,130]];
+  const widths=[.05,.10,.20];
+  const pen={...stroke(points,widths,'#123456',1),sourceType:40};
+  const model={...documentModel('Thin corner',[sheet([791,755],null,[pen])]),sourceFormat:'starnote'};
+  const {bytes}=await exportFreeNotes(model);
+  const [actual]=(await importFreeNotes(await unzip(bytes),model.name)).pages[0].annotations;
+  assert.equal(actual.points.length,5);
+  const round=values=>values.map(width=>+width.toFixed(6));
+  assert.deepEqual(round(actual.originalPdfInkWidths),[.05,.099925,.1,.10015,.2]);
+  const pdf=await convert(new File([bytes],'Thin corner.freenotes'),'pdf');
+  assert.equal(pdf.report.readbackVerification.status,'passed');
+  assert.deepEqual(round(pdf.report.restoredPdfInkWidths[0].after),round(actual.originalPdfInkWidths));
+});
+
 test('FreeNotes preserves original widths when the index exceeds five megabytes', async () => {
   const count=20000;
   const points=Array.from({length:count},(_,i)=>[20+i/100,30+i%2]);
@@ -4622,6 +4637,10 @@ test('FreeNotes unknown fonts require a companion PDF for Notability',async()=>{
     assert.equal(result.report.appearancePages[0].objects[0].detail,'font-unverified');
     assert.equal(result.report.fontVerification.companionPdfTextObjects,2);
     assert.equal(result.report.fontVerification.renderedPdfTextObjects,0);
+    assert.match(result.note,/2 个文本对象随配套 PDF 保留/);
+    assert.doesNotMatch(result.note,/个文本对象由转换器重新绘制/);
+    const {english}=await import('../src/language.js');
+    assert.match(english(result.pages+' 页 · '+result.note),/2 text objects were kept in the companion PDF without redrawing/);
     const [page]=(await importNotability(await unzip(result.bytes),'Unknown font')).pages;
     assert.ok(page.paper?.pdf);
     assert.equal(page.annotations.length,0);
@@ -5762,6 +5781,64 @@ test('FreeNotes keeps zero-width pressure tips while calibrating StarNote pen sa
   assert.ok(output.widthChanges[0].after[1]>0);
   assert.ok(output.widthChanges[0].after[2]>1.4);
   assert.ok(output.widthChanges[0].after[3]>2.9);
+});
+
+test('StarNote to FreeNotes can keep text in the PDF while retaining independent native ink',async()=>{
+  const text={kind:'text',text:'Title',fontKey:'Helvetica',fontSize:14,rect:[20,20,100,45],color:'#000000'};
+  const pen=stroke([[20,100],[50,105]],[2,2],'#123456',1);
+  const model=documentModel('Text appearance',[sheet([300,300],null,[text,pen]),sheet([300,300],null,[pen])]);
+  const star=await exportStarNote(model);
+  const source=new File([star.bytes],'Text appearance.note');
+  for (const editableText of [true,false]) {
+    const output=await convert(source,'freenotes',{editableText});
+    assert.equal(output.report.readbackVerification.status,'passed');
+    const [page]=(await importFreeNotes(await unzip(output.bytes),model.name)).pages;
+    assert.equal(page.annotations.filter(item=>item.kind==='text').length,Number(editableText));
+    assert.equal(page.annotations.filter(item=>item.kind==='stroke').length,1);
+    if (!editableText) {
+      assert.ok(page.paper?.pdf);
+      const trace=output.report.objectEncoding.find(item=>item.modelKind==='text');
+      assert.equal(trace.method,'pdf-background');
+      assert.match(trace.reason,/排版/);
+    }
+  }
+  const companion=await convert(source,'pdf');
+  const appearancePdf=new Blob([companion.bytes]);
+  const output=await convert(source,'freenotes',{editableText:false,appearancePdf});
+  assert.equal(output.report.readbackVerification.status,'passed');
+  assert.equal(output.report.objectTraceCoverage.status,'complete');
+  assert.deepEqual(output.report.appearancePages.map(({page,flattenedObjects})=>[page,flattenedObjects]),[[1,2]]);
+  const restored=await importFreeNotes(await unzip(output.bytes),model.name);
+  assert.deepEqual(restored.pages.map(page=>page.annotations.length),[0,1]);
+  assert.ok(await samePdfPage(restored.pages[0].paper,await readPdf(companion.bytes),0));
+});
+
+test('StarNote to FreeNotes rejects a same-size companion PDF with swapped text pages',async()=>{
+  const size=[300,300];
+  const titles=[['Leaf anatomy','Vascular system','Cell membrane'],['Motion analysis','Angular momentum','Energy transfer']];
+  const model=documentModel('Page order',titles.map(lines=>sheet(size,null,lines.map((text,index)=>({
+    kind:'text',text,fontKey:'Helvetica',fontSize:14,rect:[20,20+30*index,200,45+30*index],
+  })))));
+  const star=await exportStarNote(model);
+  const input=new File([star.bytes],'Page order.note');
+  const makeCompanion=async order=>{
+    const pdf=await PDFDocument.create();
+    for (const index of order) {
+      const page=pdf.addPage(size);
+      titles[index].forEach((title,row)=>page.drawText(title,{x:20,y:265-30*row,size:14}));
+    }
+    return new Blob([await pdf.save()]);
+  };
+  const correct=await convert(input,'freenotes',{editableText:false,appearancePdf:await makeCompanion([0,1])});
+  assert.deepEqual(correct.report.appearancePages.map(page=>page.backgroundOrderCheck),
+    ['unique-note-text-objects','unique-note-text-objects']);
+  const swapped=await makeCompanion([1,0]);
+  await assert.rejects(convert(input,'freenotes',{editableText:false,appearancePdf:swapped}),error=>{
+    assert.equal(error.objectIssue.page,1);
+    assert.equal(error.objectIssue.matchedSourcePage,2);
+    assert.equal(error.objectIssue.pageIdentityMethod,'unique-note-text-objects');
+    return true;
+  });
 });
 
 test('StarNote to FreeNotes retains pressure differences below the old sample floor',async()=>{

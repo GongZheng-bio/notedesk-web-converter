@@ -101,6 +101,8 @@ function detail(value) {
   if (fontAudit) return 'Notability text font audit. Source fonts '+fontAudit[1]+'; native text objects '+fontAudit[2]+
     ', PDF background text objects '+fontAudit[3]+'; fallback reasons '+(fontAudit[4]||'none')+
     '. Client font substitutions are unknown. App rendering has not been verified.';
+  const companionText=value.match(/^([0-9]+) 个文本对象随配套 PDF 保留，转换器未重新绘制文字，页内文字无法单独编辑$/);
+  if (companionText) return companionText[1]+' text objects were kept in the companion PDF without redrawing. The text cannot be edited individually.';
   const renderedText=value.match(/^([0-9]+) 个文本对象由转换器重新绘制到 PDF 底图，字体和排版可能与源文件不同$/);
   if (renderedText) return renderedText[1]+' text objects were redrawn into the PDF background. Fonts and layout may differ from the source.';
   const defaultFont=value.match(/^([0-9]+) 个 Notability 文本框至少有一个文字区间使用默认字体，源文件未指定该字体$/);

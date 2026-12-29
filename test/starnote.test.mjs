@@ -1940,6 +1940,8 @@ test('StarNote to HiNote recovers missing size and keeps native ink on blank pap
   const result=await convert(new File([zipStore([...files])],'ink.note'),'hinote',{editableHiNote:true});
   const saved=await importHiNote(await unzip(result.bytes),'ink');
   assert.equal(saved.pages[0].annotations[0].kind,'stroke');
+  assert.equal(result.report.readbackVerification.convertedPathComparison.matchedRecords,1);
+  assert.ok(result.report.readbackVerification.convertedPathComparison.comparedPoints>ink.points.length);
   files.delete([...files.keys()].find(p=>p.includes('/virtual/page/pb/')));
   await assert.rejects(identifyNoteArchive(zipStore([...files])),/第 1 页尺寸无效/);
 });
