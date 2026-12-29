@@ -17,6 +17,30 @@ export function stroke(points, diameters, color, opacity, blend = false) {
   if (!diameters.every(n => n >= 0) || !(peak > 0 && peak < 100000)) throw Error('笔迹宽度无效');
   return {id: uuid(), kind: 'stroke', line: 'solid', color, opacity, blend, width: peak, points, widthFactors: diameters.map(n => n/peak)};
 }
+// Optional archive metadata for ordinary FreeNotes ink carried through another format.
+export const freeNotesInkIndexPath='notedesk/freenotes-standard-ink.v1.json';
+
+export function hasFreeNotesStandardWidth(ink) {
+  return ink.kind==='stroke' && ink.line==='solid' && ink.opacity>=.99 && !ink.blend &&
+    !ink.highlighter && !ink.tapePattern && !ink.displayWidth &&
+    (ink.freeNotesToolCode===1 || ink.freeNotesStandardWidth===true) &&
+    (!ink.brush || ink.brush==='standard-ink' || ink.brush==='fine-pen');
+}
+
+export function restoreFreeNotesStandardWidths(pages, bytes) {
+  if (!bytes?.length || bytes.length>5_000_000) return;
+  let ids;
+  try { ids=JSON.parse(new TextDecoder().decode(bytes)); }
+  catch { return; }
+  if (!Array.isArray(ids)) return;
+  const marked=new Set(ids.filter(id=>typeof id==='string' && id));
+  for (const page of pages) for (const ink of page.annotations) {
+    if (marked.has(ink.sourceId) && hasFreeNotesStandardWidth({...ink,freeNotesStandardWidth:true})) {
+      ink.freeNotesStandardWidth=true;
+    }
+  }
+}
+
 export function objectFailure(page, type, reason) {
   return Object.assign(new Error((page===null?'页码未知':'第 '+page+' 页')+' · '+type+' · '+reason), {objectIssue:{page,type,reason}});
 }

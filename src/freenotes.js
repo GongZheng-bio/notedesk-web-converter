@@ -10,7 +10,7 @@ import md5 from './vendor/md5.js';
 import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipCompact} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
-import {dashRuns,displayPaths,objectFailure,paintBounds,paintBoundsIndex,recordInkChange,documentModel, sampledEllipse, sheet, stroke, hexColor} from './model.js';
+import {hasFreeNotesStandardWidth,dashRuns,displayPaths,objectFailure,paintBounds,paintBoundsIndex,recordInkChange,documentModel, sampledEllipse, sheet, stroke, hexColor} from './model.js';
 import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, createCompanionPaperOrderCheck, sameBytes, samePdfApartFromInfo, sameNotebookPaper, samePdfPage} from './pdf.js';
 
 function templateBytes() {
@@ -1860,15 +1860,17 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       // Tool 5 renders fine writing faintly. Use tool 1 for opaque Goodnotes
       // ink, including variable strokes that cross the fine-pen threshold.
       // 2.26 stored units give a visible floor of about 0.52 canvas units.
-      const goodPen=['goodnotes','starnote','onenote'].includes(model.sourceFormat) && !ink.freeTape && !customGrid && pen && (!ink.brush || ink.brush==='fine-pen');
+      const reuseFreeNotesWidth=!customGrid && ink.freeNotesStandardWidth===true && hasFreeNotesStandardWidth(ink);
+      if (reuseFreeNotesWidth) ink={...ink,brush:undefined};
+      const goodPen=!reuseFreeNotesWidth && ['goodnotes','starnote','onenote'].includes(model.sourceFormat) && !ink.freeTape && !customGrid && pen && (!ink.brush || ink.brush==='fine-pen');
       if (goodPen && ink.brush) ink={...ink,brush:undefined};
       // Leave tips on otherwise visible strokes and retain native FreeNotes widths.
-      const entirelyThinStandardInk = Boolean(model.sourceFormat) && model.sourceFormat !== 'freenotes' &&
+      const entirelyThinStandardInk = !reuseFreeNotesWidth && Boolean(model.sourceFormat) && model.sourceFormat !== 'freenotes' &&
         !customGrid && pen && !ink.brush && !ink.freeTape && ink.kind === 'stroke' && ink.width * scale < standardInkFloor;
       // Keep the PDF visibility compensation for wholly thin standard ink.
       // On a visible stroke the low-width samples may be intentional tips.
       const minimum=goodPen ? 2.26 : marginPen ? 2.3 : entirelyThinStandardInk
-        ? (model.extractedPdf ? REFERENCE_PEN_DIAMETER : standardInkFloor) : model.sourceFormat==='freenotes' ? 0 : 0.01;
+        ? (model.extractedPdf ? REFERENCE_PEN_DIAMETER : standardInkFloor) : model.sourceFormat==='freenotes' || reuseFreeNotesWidth ? 0 : 0.01;
       const peak=ink.width*scale;
       const floorTransition=2*(minimum-2);
       const thinPressure=goodPen && ['goodnotes','starnote'].includes(model.sourceFormat) &&

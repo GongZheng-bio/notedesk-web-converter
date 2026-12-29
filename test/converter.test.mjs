@@ -7,7 +7,7 @@ import {auditObjectTraceCoverage,convert,formats,targets,sourceKind,outputName,z
 import {directionStatus,supportMatrix} from '../src/formats.js';
 import {concat,unzip,zipStore} from '../src/archive.js';
 import {isBlankPdfContent,makePdf,readPdf,pageSize,samePdfPage,readPdfDocumentAttachments} from '../src/pdf.js';
-import {documentModel,sheet,stroke} from '../src/model.js';
+import {documentModel,freeNotesInkIndexPath,sheet,stroke} from '../src/model.js';
 import {exportFreeNotes,importFreeNotes} from '../src/freenotes.js';
 import {exportGoodNotes,importGoodNotes} from '../src/goodnotes.js';
 import {exportNotability,importNotability} from '../src/notability.js';
@@ -3357,6 +3357,24 @@ test('Unavailable appearance resources keep editable text and tape', async () =>
   assert.equal(output.warnings.filter(w=>w.includes('加载失败')).length,2);
 });
 
+test('PDF text raster dimensions are stable after a StarNote round trip', {
+  skip:typeof OffscreenCanvas==='undefined',
+}, async () => {
+  const label={kind:'text',text:'ABC',rect:[822,39,1128,69],fontKey:'Helvetica',fontSize:12};
+  const model=documentModel('Text raster dimensions',[sheet([1560,100],null,[label])]);
+  const exported=await exportStarNote(model);
+  const reopened=await importStarNote(await unzip(exported.bytes),model.name);
+  assert.equal(reopened.pages[0].annotations[0].text,label.text);
+  for (const input of [model,reopened]) {
+    const pdf=await readPdf(await makePdf(input));
+    const images=pdf.getPage(0).node.Resources().lookup(PDFName.of('XObject'));
+    assert.equal(images.keys().length,1);
+    const {dict}=images.lookup(images.keys()[0]);
+    assert.equal(dict.lookup(PDFName.of('Width')).asNumber(),612);
+    assert.equal(dict.lookup(PDFName.of('Height')).asNumber(),60);
+  }
+});
+
 test('rotated image PDF placement keeps its center fixed', async () => {
   const png=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
   const item={kind:'image',bytes:png,rect:[35,40,75,60],rotation:90};
@@ -5605,6 +5623,41 @@ for (const sourceFormat of ['goodnotes','starnote']) {
       change.after.map(width=>+width.toFixed(6)));
   });
 }
+
+test('FreeNotes standard ink keeps its encoded widths through Goodnotes and StarNote',async()=>{
+  const ink=stroke([[10,20],[20,24],[30,20]],[1.14,1.24,1.11],'#1647a0',1);
+  const model=documentModel('Width round trip',[sheet([791,900],null,[ink])]);
+  const original=await exportFreeNotes(model);
+  const [expected]=(await importFreeNotes(await unzip(original.bytes),model.name)).pages[0].annotations;
+  const widths=item=>item.points.map((_,i)=>+(item.width*(item.widthFactors?.[i]??1)).toFixed(4));
+  for (const [target,extension] of [['goodnotes','goodnotes'],['starnote','note']]) {
+    const intermediate=await convert(new File([original.bytes],'QA.freenotes'),target);
+    assert.equal(intermediate.report.readbackVerification.status,'passed');
+    const result=await convert(new File([intermediate.bytes],'QA.'+extension),'freenotes');
+    assert.equal(result.report.readbackVerification.status,'passed');
+    assert.equal(result.report.rendererCompensatedStrokeObjects,0);
+    const actual=(await importFreeNotes(await unzip(result.bytes),model.name)).pages[0].annotations;
+    assert.equal(actual.length,1);
+    assert.deepEqual(widths(actual[0]),widths(expected));
+    assert.equal(actual[0].freeNotesToolCode,1);
+
+    // Older archives and client re-exports may lack the optional index.
+    const files=await unzip(intermediate.bytes);
+    const indexPath=[...files.keys()].find(path=>path.endsWith(freeNotesInkIndexPath));
+    assert.ok(indexPath);
+    files.delete(indexPath);
+    const legacy=await convert(new File([zipStore([...files])],'QA.'+extension),'freenotes');
+    assert.equal(legacy.report.readbackVerification.status,'passed');
+    assert.equal(legacy.report.nativeObjects.stroke,1);
+    assert.equal(legacy.report.rendererCompensatedStrokeObjects,1);
+
+    files.set(indexPath,new TextEncoder().encode('{'));
+    const malformed=await convert(new File([zipStore([...files])],'QA.'+extension),'freenotes');
+    assert.equal(malformed.report.readbackVerification.status,'passed');
+    assert.deepEqual(malformed.report.widthChanges.map(change=>change.after),
+      legacy.report.widthChanges.map(change=>change.after));
+  }
+});
 
 test('StarNote to FreeNotes distinguishes the width floor from renderer compensation',async()=>{
   const lines=[.4,.52,.586].map((width,index)=>{

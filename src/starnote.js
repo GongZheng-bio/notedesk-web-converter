@@ -3,7 +3,7 @@ import {backplate,ruledPaper,sealCover} from './starnote-art.js';
 import {vectorImage} from './starnote-svg.js';
 import {unzip,jsonValue} from './archive.js';
 import {Wire} from './wire.js';
-import {documentModel,sheet,stroke,hexColor,objectFailure} from './model.js';
+import {freeNotesInkIndexPath,restoreFreeNotesStandardWidths,documentModel,sheet,stroke,hexColor,objectFailure} from './model.js';
 import {drawFeatures} from './starnote-geometry.js';
 import {PDFDocument,rgb} from './vendor/pdf-lib.mjs';
 import {imageSize} from './image-size.js';
@@ -581,6 +581,7 @@ export async function importStarNote(outer,name,{collectObjectFailures=false,col
   }
   const model=documentModel(name,sheets,originalPdf);
   model.sourceFormat='starnote';
+  restoreFreeNotesStandardWidths(sheets,files.get(root+freeNotesInkIndexPath));
   model.sourceObjects=sourceObjects;
   model.recordings=recordings;
   const missing=sourceObjects.filter(o=>o.kind==='visual' && !o.outputs).length;

@@ -2044,7 +2044,10 @@ async function runConversion(file,target,options,state) {
     .map(({page,backgroundOrderCheck})=>({page,method:backgroundOrderCheck}));
   const uncheckedPageOrder=(appearancePages??[]).filter(page=>!hasPageOrderEvidence(page)).map(({page})=>page);
   const verifiedMarginInkPages=(appearancePages??[]).filter(page=>page.verifiedBlankInk>0);
+  const backgroundOnlyPdf=source==='pdf' && target!=='pdf' && nativeTotal===0 &&
+    readback.pdfBackgroundReferencePages?.length===state.pages;
   const report={version:1,status:'exported',...state,
+    ...(backgroundOnlyPdf ? {pdfPageContentMode:'background-only'} : {}),
     ...(recognitionText ? {recognitionText} : {}),
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
     ...(output.nativeCards===undefined?{}:{nativeCards:output.nativeCards}),
@@ -2064,6 +2067,7 @@ async function runConversion(file,target,options,state) {
     }} : {}),
     ...(output.pdfLinkTargetPagesAdded?.length ? {pdfLinkTargetPagesAdded:output.pdfLinkTargetPagesAdded} : {}),
     ...(model.pdfInkFallbacks?.length ? {pdfInkFallbacks:model.pdfInkFallbacks} : {}),
+    ...(model.pdfContentFallbacks?.length ? {pdfContentFallbacks:model.pdfContentFallbacks} : {}),
     pdfLayerObjects:flattened,
     unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:[],widthUnit:'page-pt',widthChanges:widthChangesWithOutput,widthQuantization,
     adjustedStrokeObjects:countWidthObjects(widthChanges),
@@ -2146,6 +2150,7 @@ async function runConversion(file,target,options,state) {
     ? ' 项附件已嵌入 PDF 并通过回读，尚未在 PDF 阅读器中验证打开'
     : ' 项附件已写入目标归档并可由 NoteDesk 回读，目标客户端页面内的原生附件显示尚未验证'));
   if (readback.pdfBackgroundReferencePages) details.push('回读确认 '+readback.pdfBackgroundReferencePages.length+' 页有有效的 PDF 底图引用');
+  if (backgroundOnlyPdf) details.push('页面内容随 PDF 底图保留，原有文字、图片和笔迹无法在目标笔记中单独编辑');
   if (readback.verifiedCompanionPageAttachments) details.push('回读确认 '+readback.verifiedCompanionPageAttachments.length+
     ' 项配套 PDF 页面附件，客户端打开尚未验证');
   const paths=readback.convertedPathComparison;
@@ -2220,7 +2225,8 @@ async function runConversion(file,target,options,state) {
     ' 组笔迹原本的最大线宽不同，调整后最大线宽相同，详见报告');
   if (report.visibilityAdjustedStrokeObjects) details.push(report.visibilityAdjustedStrokeObjects+
     ' 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告');
-  if (report.rendererCompensatedStrokeObjects) details.push(report.rendererCompensatedStrokeObjects+' 个笔迹对象使用渲染补偿线宽，详见报告');
+  if (report.rendererCompensatedStrokeObjects) details.push(report.rendererCompensatedStrokeObjects+
+    ' 个笔迹对象的写入线宽包含笔刷渲染补偿，实际显示线宽需在目标软件中测量');
   if (report.quantizedStrokeObjects) details.push(report.quantizedStrokeObjects+' 个笔迹对象有编码精度差异，详见报告');
   return {bytes:output.bytes??output,...(output.companionPdf ? {companionPdf:output.companionPdf} : {}),pages:state.pages,note:[...details,...warnings].join(' · '),report};
 }

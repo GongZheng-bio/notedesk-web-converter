@@ -3,9 +3,9 @@ import {tapePaths} from './starnote-ink.js';
 import {applyAppearance} from './appearance.js';
 import {nativePaths} from './freenotes.js';
 import {frame, readRtf, writeRtf} from './objects.js';
-import {concat as join, zipCompact} from './archive.js';
+import {concat as join, jsonBytes, zipCompact} from './archive.js';
 import {empty, field as f, floats, real, packet, records, uuid, Wire} from './wire.js';
-import {objectFailure,displayPaths, documentModel, sheet, stroke, hexColor, partitionNative,paintBounds,mayOverlap} from './model.js';
+import {freeNotesInkIndexPath,hasFreeNotesStandardWidth,restoreFreeNotesStandardWidths,objectFailure,displayPaths, documentModel, sheet, stroke, hexColor, partitionNative,paintBounds,mayOverlap} from './model.js';
 import {makePdf, pageSize, readPdf} from './pdf.js';
 
 const triples = 'vA(v)A(u)A(u)A(v)A(v)A(u)A(u)A(u)A(u)A(v)';
@@ -674,6 +674,7 @@ export async function importGoodNotes(files, name, {collectObjectFailures=false}
   }
   const model=documentModel(name,pages);
   model.sourceFormat='goodnotes';
+  restoreFreeNotesStandardWidths(pages,files.get(root+freeNotesInkIndexPath));
   if (objectIssues.length) model.objectIssues=objectIssues;
   model.warnings = [];
   if (flowCount) model.warnings.push('Goodnotes 全页文字按段落顺序和行距近似排版，换行和位置可能有差异');
@@ -980,6 +981,7 @@ async function photoAsJpeg(bytes) {
 export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat==='starnote',nativeTape=false, reuseSourceTape=false, compressPhotos = false, appearanceFiles = []} = {}) {
   const doc=uuid(), author=Date.now(), now=Date.now(), files=[], notes=[], assets=[], events=[];
   const pathPlans=new Map();
+  const freeNotesInkIds=[];
   const stamp=()=>join([real(10,now),f(11,uuid())]);
   const version=f(2,join([f(1,1),f(2,1)]));
   const ver=value=>join([f(1,value),version]);
@@ -1197,7 +1199,10 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
       const targetObjectId=nextId();
       const {record,...encoding}=encodeObject(item,j,bytes,targetObjectId);
       encoded.push(record);
-      if (encoding.kind==='stroke') nativeStrokes++;
+      if (encoding.kind==='stroke') {
+        nativeStrokes++;
+        if (hasFreeNotesStandardWidth(item)) freeNotesInkIds.push(targetObjectId);
+      }
       if (encoding.kind==='tape') nativeTapes++;
       trace.method='native-layer';
       trace.targetObjects.push({page:i+1,targetObjectId,...encoding});
@@ -1232,5 +1237,6 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   if (omittedPdfOutlines) warnings.push('Goodnotes 独立 PDF 底图中有 '+omittedPdfOutlines+' 次目录跳转无法保留在同一底图内');
   if (omittedLinks) warnings.push('Goodnotes 第 '+omittedPageLinks.map(({page})=>page).join('、')+
     ' 页有 '+omittedLinks+' 条页面跳转链接无法保留。每页使用独立的 PDF 底图，详细位置见转换报告');
+  if (freeNotesInkIds.length) files.push([freeNotesInkIndexPath,jsonBytes(freeNotesInkIds)]);
   return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes,nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources,pdfBackgroundPages:pdfBackgrounds.length,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,pathPlans,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
 }

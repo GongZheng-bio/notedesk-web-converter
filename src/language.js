@@ -72,6 +72,7 @@ const counts = new Map(Object.entries({
   '段录音未随笔记导出':'recordings omitted', '页未提取对象，保留原页':'pages kept as backgrounds',
   '个笔迹对象的线宽被调整，调整前后宽度见报告':'strokes have adjusted widths. Before and after values are in the report.',
   '个笔迹对象使用渲染补偿线宽，详见报告':'strokes have renderer-compensated widths. See the report.',
+  '个笔迹对象的写入线宽包含笔刷渲染补偿，实际显示线宽需在目标软件中测量':'strokes have encoded widths that compensate for brush rendering. Measure the displayed widths in the target app.',
   '个图片资源缺失':'missing images', '条遮字胶带转为普通笔迹，无法点击揭开':'tapes converted to static strokes',
   '条自由笔记胶带无法点击揭开，未提供印花的胶带按纯色显示':'static tapes (solid color if no pattern provided)',
   '条笔迹按自由笔记的显示效果调整了笔宽，极细线可能偏粗':'stroke widths calibrated for FreeNotes. Very fine lines may appear thicker.',
@@ -144,6 +145,9 @@ function detail(value) {
   if (strokes) return 'Matched ' + strokes[1] + ' stroke records by page.';
   const backgroundReferences = value.match(/^回读确认 ([0-9]+) 页有有效的 PDF 底图引用$/);
   if (backgroundReferences) return 'Readback found valid PDF background references on ' + backgroundReferences[1] + ' pages.';
+  if (value==='页面内容随 PDF 底图保留，原有文字、图片和笔迹无法在目标笔记中单独编辑') {
+    return 'Page content is preserved in the PDF backgrounds. Original text, images, and ink cannot be edited individually in the target notebook.';
+  }
   const comparison = value.match(/^与源笔迹逐点对照 ([0-9]+) 条、([0-9]+) 个采样点，最大坐标偏差 ([<0-9.]+) pt，最大(?:编码)?线宽差 ([<0-9.]+) pt（含线宽补偿）$/);
   if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum encoded width difference ' + comparison[4] + ' pt, including width adjustments.';
   const encodedWidths = value.match(/^按导出计划核对 ([0-9]+) 个采样点的编码线宽，最大偏差 ([<0-9.]+) pt$/);

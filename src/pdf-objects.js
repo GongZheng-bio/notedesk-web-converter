@@ -172,7 +172,7 @@ async function picture(obj) {
 // Only accept a small graphics language. Any unknown command aborts the page
 // before replacing Contents. Each token's byte offset maps to the original stream.
 function* tokens(s) {
-  const token=/%[^\r\n]*|[\x00\t\n\f\r ]+|<([0-9a-fA-F\s]*)>|\((?:[^()\\]|\\[()\\])*\)|\[(?:\s*<[0-9a-fA-F\s]*>(?:[+-]?[0-9.]+)?)*\s*\]|\[(?:[\s0-9.+-])*\]|\/?[a-zA-Z0-9_.+*-]+/y;
+  const token=/%[^\r\n]*|[\x00\t\n\f\r ]+|<<\s*\/ActualText\s*(?:<[0-9a-fA-F\s]{0,8192}>|\((?:[^()\\]|\\[\s\S]){0,8192}\))\s*>>|<([0-9a-fA-F\s]*)>|\((?:[^()\\]|\\[()\\])*\)|\[(?:<[0-9a-fA-F\s]*>|[\s0-9.+-])*\]|\/?[a-zA-Z0-9_.+*-]+/y;
   let pos=0,count=0;
   while(pos<s.length) {
     const match=token.exec(s);
@@ -181,7 +181,8 @@ function* tokens(s) {
     pos=token.lastIndex;
     if(raw.startsWith('%')||!raw.trim()||raw.startsWith('\0')) continue;
     let value=raw;
-    if(match[1]!==undefined) {
+    if(raw.startsWith('<<')) value={actualText:true};
+    else if(match[1]!==undefined) {
       const hex=match[1].replace(/\s/g,'');
       check(hex.length<=8192 && hex.length%2===0);
       value={text:hex.replace(/../g,x=>String.fromCharCode(parseInt(x,16)))};
@@ -290,9 +291,12 @@ async function lift(pdf,page,cache,contentInk) {
   const resource=(type,key)=>get(get(resources,type),key.slice(1));
   const stack=[],items=[],shows=[],fontOps=[];
 
-  let g={sx:1,sy:1,b:0,c:0,x:0,y:0,alpha:1,fillAlpha:1,ink:'#000000',fill:'#000000',width:1,dashed:false};
-  let args=[],start,textStart=null,shown=false,tm,path=[],simple=true;
-  let localClip=false,clipPending=false,rectangularPath=false;
+  let g={sx:1,sy:1,b:0,c:0,x:0,y:0,alpha:1,fillAlpha:1,ink:'#000000',fill:'#000000',
+    inkComponents:1,fillComponents:1,width:1,dashed:false,cap:0,join:0,Tc:0,Tw:0,Tz:100,Ts:0};
+  let args=[],start,textStart=null,liftedShow=null,shown=false,tm,path=[],simple=true;
+  let clipPending=false,rectangularPath=false,hasLocalClip=false,hasIccColor=false,hasNonNormalBlend=false;
+  let markedDepth=0,hasMarkedContent=false;
+  const requiresStrokeSuffix=()=>hasLocalClip || hasIccColor || hasNonNormalBlend || hasMarkedContent;
   const point=(x,y)=>[g.x+x*g.sx+y*g.c,box.height-g.y-y*g.sy-x*g.b];
   const inside=([x,y])=>x>=0 && y>=0 && x<=box.width && y<box.height;
   // PDF /Rotate turns the entire sheet clockwise. Native frames rotate about
@@ -304,7 +308,7 @@ async function lift(pdf,page,cache,contentInk) {
     return [x,y];
   };
   const add=(item,from,to)=>{
-    if(localClip || (cache.preservePdfText && item.kind==='text')) return;
+    if(markedDepth || g.localClip || g.nonNormalBlend || (requiresStrokeSuffix() && item.kind!=='stroke') || (cache.preservePdfText && item.kind==='text')) return;
     check(items.length<20000);
     if(rotation && item.rect) {
       const [l,t,r,b]=item.rect, w=(r-l)/2,h=(b-t)/2;
@@ -326,10 +330,19 @@ async function lift(pdf,page,cache,contentInk) {
       check(args.length<6); args.push(op); continue;
     }
     const a=args;args=[];
-    if(clipPending && op!=='n') localClip=true;
+    if(clipPending && op!=='n') return null;
+    const candidatesBefore=items.length;
     const nums=n=>check(a.length===n && a.every(x=>Number.isFinite(x)&&Math.abs(x)<1e7));
     const [x,y,z,t,u,v]=a;
     switch(op) {
+      case 'BMC': case 'BDC':
+        check(a.length===(op==='BDC'?2:1) && typeof x==='string' && x.startsWith('/') &&
+          (op==='BMC' || (x==='/Span' && y?.actualText===true)) && markedDepth<100);
+        markedDepth++;
+        hasMarkedContent=true;
+        items.length=0;
+        break;
+      case 'EMC': nums(0);check(markedDepth);markedDepth--;break;
       case 'q': nums(0);check(stack.length<100);stack.push({...g});break;
       case 'Q': nums(0);check(stack.length);g=stack.pop();break;
       case 'cm':
@@ -339,15 +352,62 @@ async function lift(pdf,page,cache,contentInk) {
         break;
       case 'gs': {
         const state=resource('ExtGState',x);
-        check(state && state.keys().every(k=>['/Type','/CA','/ca'].includes(String(k))));
+        check(state && state.keys().every(k=>['/Type','/CA','/ca','/BM'].includes(String(k))));
+        const blend=get(state,'BM');
+        if(blend!==undefined) {
+          check(blend instanceof PDFName);
+          g.nonNormalBlend=!['/Normal','/Compatible'].includes(String(blend));
+          if(g.nonNormalBlend) {
+            hasNonNormalBlend=true;
+            items.length=0;
+          }
+        }
         g.alpha=get(state,'CA')?.asNumber()??g.alpha;
         g.fillAlpha=get(state,'ca')?.asNumber()??g.fillAlpha;
         break;
       }
-      case 'scn': case 'SCN':
-      case 'rg': case 'RG': case 'g': case 'G':
-        nums(op.length===1?1:3);check(a.every(n=>n>=0&&n<=1));
-        g[op===op.toLowerCase()?'fill':'ink']=hex(a.length===1?[x,x,x]:a);break;
+      case 'cs': case 'CS': {
+        check(a.length===1 && typeof x==='string' && x.startsWith('/'));
+        const channel=op==='cs'?'fill':'ink';
+        const definition=resource('ColorSpace',x);
+        const space=String(definition??x);
+        if(String(definition?.lookup?.(0))==='/ICCBased') {
+          const profile=definition.lookup(1);
+          const components=get(profile?.dict,'N')?.asNumber();
+          check(profile instanceof PDFRawStream && [1,3,4].includes(components));
+          // DeviceRGB alternates do not describe the ICC transform. Keep
+          // profile-managed paints in the PDF with their original resources.
+          hasIccColor=true;
+          items.length=0;
+          g[channel+'Components']=components;
+          g[channel]=null;
+          break;
+        }
+        const components=space==='/DeviceRGB'?3:space==='/DeviceGray'?1:0;
+        if(!components) throw Object.assign(Error('Unsupported PDF color space'),{pdfOperator:op});
+        check(!resource('ColorSpace',components===3?'/DefaultRGB':'/DefaultGray'));
+        g[channel+'Components']=components;
+        g[channel]='#000000';
+        break;
+      }
+      case 'ri':
+        // Keep the intent operator in the PDF. Profile-managed paints stay
+        // in that same stream, and device-color strokes use raw components.
+        check(a.length===1 && ['/AbsoluteColorimetric','/RelativeColorimetric','/Saturation','/Perceptual'].includes(x));
+        break;
+      case 'sc': case 'SC': case 'scn': case 'SCN':
+      case 'rg': case 'RG': case 'g': case 'G': {
+        const channel=op===op.toLowerCase()?'fill':'ink';
+        if(op.length===1 || op.toLowerCase()==='rg') {
+          const components=op.length===1?1:3;
+          check(!resource('ColorSpace',components===3?'/DefaultRGB':'/DefaultGray'));
+          g[channel+'Components']=components;
+          g[channel]='#000000';
+        }
+        nums(g[channel+'Components']);check(a.every(n=>n>=0&&n<=1));
+        if(g[channel]!==null) g[channel]=hex(a.length===1?[x,x,x]:a);
+        break;
+      }
       case 'w': nums(1);g.width=x;break;
       case 'd': {
         check(a.length===2 && typeof x==='string' && x.startsWith('[') && Number.isFinite(y));
@@ -357,7 +417,9 @@ async function lift(pdf,page,cache,contentInk) {
         g.dashed=lengths.length>0;
         break;
       }
-      case 'J': case 'j': case 'M': nums(1);break;
+      case 'J': case 'j':
+        nums(1);check([0,1,2].includes(x));g[op==='J'?'cap':'join']=x;break;
+      case 'M': nums(1);break;
       case 'm': nums(2);rectangularPath=false;if(path.length>1) simple=false;if(simple) path=[];path.push(point(x,y));break;
       case 'l': nums(2);check(path.length);path.push(point(x,y));break;
       case 're':
@@ -379,8 +441,13 @@ async function lift(pdf,page,cache,contentInk) {
         const fullPage=rectangularPath && path.length===5 &&
           Math.min(path[0][0],path[2][0])<=0 && Math.max(path[0][0],path[2][0])>=box.width &&
           Math.min(path[0][1],path[2][1])<=0 && Math.max(path[0][1],path[2][1])>=box.height;
-        if(!fullPage && !scanInk) return null;
-        localClip ||= !fullPage;
+        if(!fullPage) {
+          // Keep clipped content and all earlier candidates in the PDF. Once
+          // Q restores the unclipped state, later candidates can be lifted.
+          g.localClip=true;
+          hasLocalClip=true;
+          items.length=0;
+        }
         clipPending=true;
         break;
       }
@@ -395,23 +462,42 @@ async function lift(pdf,page,cache,contentInk) {
             check(contentInk.size<20000);
             contentInk.add(pathKey(path.map(display)));
           }
-          if(!g.dashed) add(stroke(path,path.map(()=>width),g.ink,g.alpha),at,end);
+          // Native ink uses rounded ends and turns. Preserve incompatible
+          // outlines in the PDF when lifting strokes from clipped pages.
+          const rounded=g.cap===1 && (path.length===2 || g.join===1);
+          const radius=width/2;
+          const withinPage=()=>path.every(([x,y])=>x>=radius && x<=box.width-radius &&
+            y>=radius && y<=box.height-radius);
+          if(g.ink!==null && !g.dashed && (!requiresStrokeSuffix() || rounded && withinPage())) {
+            add(stroke(path,path.map(()=>width),g.ink,g.alpha),at,end);
+          }
         }
         path=[];simple=true;rectangularPath=false;clipPending=false;break;
       }
-      case 'BT': nums(0);check(textStart===null);textStart=at;shown=false;tm=null;break;
+      case 'BT': nums(0);check(textStart===null);textStart=at;liftedShow=null;shown=false;tm=null;break;
       case 'Tf': check(a.length===2&&x.startsWith('/')&&y>0);g.font=resource('Font',x);g.fontOp={key:x,start,end};fontOps.push(g.fontOp);g.size=y;break;
       case 'TL': nums(1);break;
-      case 'Tm': nums(6);tm=a;break;
-      case 'T*': nums(0);tm=null;break;
+      case 'Tc': case 'Tw': case 'Tz': case 'Ts':
+        nums(1);g[op]=x;break;
+      case 'Tm': nums(6);tm=a;liftedShow=null;break;
+      case 'T*': nums(0);tm=null;liftedShow=null;break;
       case 'TJ': case 'Tj': {
         shows.push({start,font:g.fontOp});
-        if(cache.preservePdfText) break;
+        // A retained show inherits the text advance from the preceding show.
+        // Keep that preceding operator too if nothing reset the text matrix.
+        if(liftedShow!==null) {
+          while(items.at(-1)?.from===liftedShow) items.pop();
+          liftedShow=null;
+        }
+        // The native text model cannot represent these PDF layout controls.
+        // Leave both their operators and the affected text in the background.
+        if(cache.preservePdfText || g.Tc!==0 || g.Tw!==0 || g.Tz!==100 || g.Ts!==0) break;
         if(g.font && String(get(g.font,'Encoding'))==='/Identity-H') {
           if(op==='TJ' && (typeof x!=='string'||!x.startsWith('['))) break;
           check(textStart!==null && a.length===1); if(shown && !tm) break;
           shown=true;
-          const raw=op==='TJ'?x.replace(/>[+-]?[0-9.]+/g,'>').replace(/[\[\]<>\s]/g,''):Array.from(x.text,c=>c.charCodeAt(0).toString(16).padStart(2,'0')).join('');
+          if(op==='TJ' && (x.length>16384 || !/^\[(?:\s|<\s*(?:[\da-f]{4}\s*)*>)*\]$/i.test(x))) break;
+          const raw=op==='TJ'?x.replace(/[\[\]<>\s]/g,''):Array.from(x.text,c=>c.charCodeAt(0).toString(16).padStart(2,'0')).join('');
           if(!tm || tm[0]!==1||tm[1]||tm[2]||Math.abs(tm[3])!==1||g.b||g.c||g.sx!==g.sy*tm[3]||g.fillAlpha!==1||!raw.length||raw.length%4||raw.length>8192) break;
           if(!cache.fonts.has(g.font)) cache.fonts.set(g.font,await cidMetrics(g.font).catch(()=>null));
           const metrics=cache.fonts.get(g.font);
@@ -419,15 +505,22 @@ async function lift(pdf,page,cache,contentInk) {
           const ids=raw.match(/.{4}/g).map(h=>parseInt(h,16));
           if(!ids.every(id=>metrics.chars.has(id))) break;
           const fontSize=g.size*g.sx,[left,baseline]=point(tm[4],tm[5]),top=baseline-.88*fontSize;
-          let run=[],cursor=left;
+          // One text-show operator is removed as a unit. If any glyph or
+          // run cannot be represented, leave the entire operator in the PDF.
+          const firstItem=items.length;
+          let complete=true,run=[],cursor=left;
           const flush=()=>{if(!run.length)return;const text=run.map(x=>x.text).join(''),right=cursor;
-            if(text.trim()&&right>run[0].x&&fontSize>=2&&fontSize<=200&&run[0].x>=0&&right<=box.width&&top>=box.width/100&&baseline+.3*fontSize<=box.height)
+            if(!text.trim()) {run=[];return;}
+            const before=items.length;
+            if(right>run[0].x&&fontSize>=2&&fontSize<=200&&run[0].x>=0&&right<=box.width&&top>=box.width/100&&baseline+.3*fontSize<=box.height)
               add({kind:'text',text,fontSize,fontKey:run[0].font,pdfCid:true,pdfFontMatched:!!run[0].font,color:g.fill,opacity:1,rect:[run[0].x,top,right+.12*fontSize,top+1.25*fontSize]},start,end);
+            if(items.length===before) complete=false;
             run=[];};
           for(const id of ids){const width=(metrics.widths.get(id)??metrics.fallback)*fontSize/1000,unicode=metrics.chars.get(id),font=metrics.fontFor?.get(id)??metrics.fontKey??'PingFangSC-Regular';
-            if(!unicode||!Number.isFinite(width)||width<=0||width>fontSize*4){flush();cursor+=Math.max(0,width);continue;}
+            if(!unicode||!Number.isFinite(width)||width<=0||width>fontSize*4){complete=false;break;}
             if(run.length&&font!==run[0].font)flush();if(!run.length)run.push({x:cursor,font,text:unicode});else run.push({font,text:unicode});cursor+=width;}
-          flush(); tm=null;
+          if(complete) flush();
+          if(!complete) items.length=firstItem;
           break;
         }
         if(op==='TJ' || shown) { shown=true;break; }
@@ -445,13 +538,13 @@ async function lift(pdf,page,cache,contentInk) {
           if(fontSize>=2 && fontSize<=200 && top>=box.width/100 && left>=0 && right<=box.width && baseline+.3*fontSize<=box.height)
             add({kind:'text',text:x.text,fontSize,fontKey:family,color:g.fill,opacity:1,bold:family.includes('Bold'),italic:family.includes('Oblique'),rect:[left,top,right,top+1.25*fontSize]},start,end);
         }
-        tm=null;break;
+        break;
       }
       case 'ET': nums(0);check(textStart!==null);textStart=null;break;
       case 'Do': {
         check(a.length===1&&x.startsWith('/'));
         const obj=resource('XObject',x);
-        if(!g.b&&!g.c&&g.sx>0&&g.sy>0&&g.fillAlpha===1&&String(get(obj.dict,'Subtype'))==='/Image' && inside(point(0,1)) && g.x+g.sx<=box.width && g.y>=0) {
+        if(!requiresStrokeSuffix()&&!g.b&&!g.c&&g.sx>0&&g.sy>0&&g.fillAlpha===1&&String(get(obj?.dict,'Subtype'))==='/Image' && inside(point(0,1)) && g.x+g.sx<=box.width && g.y>=0) {
           check(cache.remaining>0);
           if(!cache.images.has(obj)) {
             const data=await picture(obj).catch(()=>null);
@@ -466,16 +559,25 @@ async function lift(pdf,page,cache,contentInk) {
         break;
       }
       default:
-        check(false);
+        throw Object.assign(Error('Unsupported PDF graphics operator'),{pdfOperator:op});
     }
+    if(op==='TJ' || op==='Tj') {
+      if(items.at(-1)?.from===start) liftedShow=start;
+      tm=null;
+    }
+    // Native ink sits above the PDF. On pages with clipping, ICC or blending, lift only a suffix
+    // of strokes with no subsequent drawing left in the background.
+    if(requiresStrokeSuffix() && items.length===candidatesBefore &&
+        /^(?:[SsFfBb]|[fBb]\*|T[Jj]|Do)$/.test(op)) items.length=0;
   }
-  check(!stack.length && !args.length && textStart===null);
+  check(!stack.length && !args.length && !markedDepth && textStart===null);
   // A local clip can change what would be visible after moving content above the paper.
-  return localClip || clipPending ? null : {items,bytes,resources,shows,fontOps,annotationCount};
+  return clipPending ? null : {items,bytes,resources,shows,fontOps,annotationCount,
+    strokeSuffixOnly:requiresStrokeSuffix(),hasIccColor,hasNonNormalBlend,hasMarkedContent};
 }
 
 function applyContentLift(pdf,page,cache,plan,coincident) {
-  if(!plan) return [];
+  if(!plan || (plan.strokeSuffixOnly && coincident.size)) return [];
   const {bytes,resources,shows,fontOps,annotationCount,items:planned}=plan;
   const items=coincident.size?planned.filter(({item})=>item.kind!=='stroke'||!coincident.has(pathKey(item.points))):planned;
   if(!items.length) return [];
@@ -505,9 +607,18 @@ export async function liftPdfObjects(model,pdf,{preservePdfText=false,trimFonts=
   let unchanged=0;
   model.warnings=[];
   model.pdfInkFallbacks=[];
+  model.pdfContentFallbacks=[];
   for(const [i,page] of model.pages.entries()) {
     const pdfPage=pdf.getPage(i), contentInk=new Set(), coincident=new Set();
-    const plan=await lift(pdf,pdfPage,cache,contentInk).catch(()=>null);
+    const plan=await lift(pdf,pdfPage,cache,contentInk).catch(error=>{
+      const operator=error?.pdfOperator;
+      model.pdfContentFallbacks.push({page:i+1,reason:operator ? 'unsupported-operator' : 'unsupported-content',
+        ...(/^[A-Za-z][A-Za-z*]{0,15}$/.test(operator??'') ? {operator} : {})});
+      return null;
+    });
+    if(plan?.hasIccColor) model.pdfContentFallbacks.push({page:i+1,reason:'icc-color-preserved-in-background'});
+    if(plan?.hasMarkedContent) model.pdfContentFallbacks.push({page:i+1,reason:'marked-content-preserved-in-background'});
+    if(plan?.hasNonNormalBlend) model.pdfContentFallbacks.push({page:i+1,reason:'blend-mode-preserved-in-background'});
     let annotations=[];
     try {
       annotations=liftAnnotations(pdf,pdfPage,20000-(plan?.items.length??0),contentInk,coincident);

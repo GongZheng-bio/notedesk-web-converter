@@ -1,6 +1,6 @@
 import {concat,jsonBytes,zipCompact,zipStore} from './archive.js';
 import {field,uuid} from './wire.js';
-import {styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sampledEllipse,sheet} from './model.js';
+import {freeNotesInkIndexPath,hasFreeNotesStandardWidth,styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sampledEllipse,sheet} from './model.js';
 import {hasCompletePictureData,imageSize,jpeg2000Size} from './image-size.js';
 import {hasCharacterHighlight} from './text-render.js';
 import {foldPdfAnnotationAppearances,isBlankPdfContent,matchesGoodNotesAppearanceSize,makePdf,pageSize,pdfLinkTargetPages,readPdf,createCompanionPaperOrderCheck,sameNotebookPaper} from './pdf.js';
@@ -630,6 +630,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   files.push([doc+'/'+doc+'.png',coverPng]);
   const objectEncoding=[], widthQuantization=[], widthChanges=[], brushChanges=[], resources=[], omittedPageLinks=[];
   let approximateObjects=0, fontSubstitutions=0;
+  const freeNotesInkIds=[];
   const virtualPages=[], pdfResources=new Map(), reusablePdfs=reusablePdfResources(outputPages);
   let nativeStrokes=0, nativeImages=0, nativeShapes=0, nativeText=0, nativeTags=0, nativeTapes=0;
   let pdfBackgroundPages=0, flattenedObjects=0;
@@ -917,6 +918,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       for (const path of paths) {
         const targetObjectId=identifier();
         trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'stroke'});
+        if (penType===2 && hasFreeNotesStandardWidth(path)) freeNotesInkIds.push(targetObjectId);
         const width=Math.fround(path.width*units)/units;
         const widthFactors=path.widthFactors?.map(factor=>Math.max(.1,Math.round(factor*32767)/32767));
         recordInkChange(widthQuantization,pageNumber,i+1,path,{...path,width,widthFactors});
@@ -955,6 +957,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     field(5,1,5),json(9,{sizeFormat:'CUSTOM',contentType:'geo_layout',
       contentPageSize:{left:0,top:0,right:first.width,bottom:first.height}})])]);
   files.push([doc+'/extra/pb/extra',concat([field(1,1),field(4,doc)])]);
+  if (freeNotesInkIds.length) files.push([doc+'/'+freeNotesInkIndexPath,jsonBytes(freeNotesInkIds)]);
   const bytes=await zipCompact(files);
   const omittedLinks=omittedPageLinks.reduce((sum,{count})=>sum+count,0);
   const warnings=['请在支持本地笔记导入的 StarNote 客户端中导入此文件。macOS StarNote 1.0.0 未提供本地导入入口'];

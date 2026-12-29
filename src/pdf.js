@@ -1414,7 +1414,11 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
                 const textWidth=right-left, textHeight=bottom-top;
                 const glyph=ink.sourceType===48 && Array.from(ink.text).length===1 && ink.text.trim() && !highlighted && !ink.runs?.length;
                 const scale=Math.min(glyph?6:2,4096/Math.max(textWidth,textHeight),Math.sqrt(750000/(textWidth*textHeight)));
-                canvas.width=Math.max(glyph?4:1,Math.ceil(textWidth*scale)); canvas.height=Math.max(glyph?4:1,Math.ceil(textHeight*scale));
+                // Unit conversions can put an integral pixel extent just above
+                // its boundary. Avoid adding a blank column or row that would
+                // rescale the entire text image when placed back in the PDF.
+                const canvasExtent=length=>Math.max(glyph?4:1,Math.ceil(length*scale-1e-9));
+                canvas.width=canvasExtent(textWidth); canvas.height=canvasExtent(textHeight);
                 if (!ctx) throw Error('浏览器无法绘制文字');
                 ctx.scale(scale,scale);
                 ctx.textBaseline='alphabetic';
