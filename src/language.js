@@ -48,7 +48,7 @@ const phrases = new Map(Object.entries({
   '页面书签未随笔记导出':'Page bookmarks were omitted.', '尚未识别此纸张样式，线格可能缺失':'Unrecognized paper style. Grid lines may be missing.',
   '原生对象与底图内容重叠时，遮挡顺序可能改变':'Layer order may change where objects overlap the background.',
   '原字体需在目标设备可用，否则自由笔记可能替换字体':'FreeNotes may substitute fonts missing on the destination device.',
-  'MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF':'MarginNote export creates an experimental single-document package. You may need to relink the source PDF on first open.',
+  '如果 MarginNote 提示找不到 PDF，请点「重新链接源文件」，并选择本次转换下载的配套 PDF。仅在确认选中的是同一转换结果的配套 PDF 后，再继续绑定。':'If MarginNote cannot find the PDF, choose Relink Source File and select the companion PDF downloaded for this conversion. Continue only after confirming that it belongs to this conversion result.',
   '未识别对象未全面统计。视觉效果及选择、擦除和编辑能力未完成实际软件验证':'Unrecognized objects were not fully counted. Appearance, selection, erasing and editing have not been verified in the target app.',
   '原字体需在目标设备可用，否则 Goodnotes 可能替换字体':'Goodnotes may substitute fonts missing on the destination device.',
   'Notability 文本字体审计：源字体 ':'Notability text font audit. Source fonts ',
@@ -152,6 +152,8 @@ function detail(value) {
   const widthOutput=value.match(/^线宽调整对象去向：原生 (\d+) 个，PDF 底图 (\d+) 个，原生与底图混合 (\d+) 个，无法分类 (\d+) 个$/);
   if (widthOutput) return 'Width change output. Native '+widthOutput[1]+' objects, PDF background '+widthOutput[2]+
     ' objects, mixed native and PDF background '+widthOutput[3]+' objects, unclassified '+widthOutput[4]+' objects.';
+  const minimumShapes = value.match(/^(\d+) 个图形的轮廓应用了最小线宽，详见报告$/);
+  if (minimumShapes) return 'Applied the minimum width to outlines from '+minimumShapes[1]+' shapes. See the report for details.';
   const minimum = value.match(/^(\d+) 个笔迹对象的 (\d+) 个极细采样点由 ([\d.–]+) pt 调至 ([\d.–]+) pt，详见报告$/);
   if (minimum) return minimum[2] + ' very fine sample points across ' + minimum[1] + ' strokes changed from ' + minimum[3] + ' pt to ' + minimum[4] + ' pt.';
   const visibility = value.match(/^([0-9]+) 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告$/);

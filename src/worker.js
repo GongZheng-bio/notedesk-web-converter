@@ -1,5 +1,5 @@
 import {zipBlobs} from './archive.js';
-import {convert} from './converter.js?v=10';
+import {convert} from './converter.js?v=11';
 self.addEventListener('message', async ({data}) => {
   const {file, target, options, results} = data;
   try {

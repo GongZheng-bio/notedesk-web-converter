@@ -364,6 +364,15 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   referencePaper.addPage([300,200]).drawText('Other page');
   const scaledOutput=await convert(scaledSource,'goodnotes',{appearancePdf:new Blob([await referencePaper.save()])});
   assert.equal(scaledOutput.report.appearancePages[0].backgroundOrderCheck,'unique-text-and-baseline-match');
+  assert.deepEqual(scaledOutput.report.companionPdfVerification.pageOrderEvidence,[{
+    page:1,method:'unique-text-and-baseline-match',
+  }]);
+  assert.deepEqual(scaledOutput.report.companionPdfVerification.uncheckedPageOrder,[]);
+  assert.equal(scaledOutput.report.companionPdfVerification.sourceObjectAppearance,'not-compared');
+  assert.deepEqual(scaledOutput.report.appearancePages[0].marginPageGeometry,{
+    unit:'pt',originalPaperSize:[200,300],reconstructedSize:[200,300],companionSize:[400,600],
+    plannedSize:[200,300],sizing:'source-layout',
+  });
   const scaledReadback=await importGoodNotes(await unzip(scaledOutput.bytes),'scaled');
   assert.ok(scaledReadback.pages[0].size.every((value,axis)=>Math.abs(value-[200,300][axis])<0.02));
   scaledText.translateContent(30,0);
@@ -373,6 +382,35 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   await assert.rejects(convert(scaledSource,'pdf',{appearancePdf:new Blob([await referencePaper.save()])}),error=>{
     assert.deepEqual(error.report.failureObjects.filter(issue=>issue.actualSize).map(issue=>issue.page),[1,2]);
     assert.match(error.message,/另有 1 页待核对/);
+    return true;
+  });
+  const equalWidthReference=await PDFDocument.create();
+  equalWidthReference.addPage([200,340]).drawText('Companion page without matching body text');
+  const misplaced=equalWidthReference.addPage([300,240]);
+  for (const [i,line] of lines.entries()) misplaced.drawText(line,{x:10,y:210-i*35,size:7});
+  await assert.rejects(convert(scaledSource,'pdf',{appearancePdf:new Blob([await equalWidthReference.save()])}),error=>{
+    assert.equal(error.objectIssue?.page,2);
+    assert.equal(error.objectIssue?.matchedSourcePage,1);
+    assert.equal(error.objectIssue?.pageIdentityMethod,'unique-normalized-pdf-text');
+    return true;
+  });
+  const equalSizeReference=await PDFDocument.create();
+  equalSizeReference.addPage([200,300]).drawText('Companion page without matching body text');
+  const misplacedAtSameSize=equalSizeReference.addPage([300,200]);
+  for (const [i,line] of lines.entries()) misplacedAtSameSize.drawText(line,{x:10,y:170-i*35,size:7});
+  await assert.rejects(convert(scaledSource,'pdf',{appearancePdf:new Blob([await equalSizeReference.save()])}),error=>
+    error.objectIssue?.page===2 && error.objectIssue?.matchedSourcePage===1 &&
+    error.objectIssue?.pageIdentityMethod==='unique-normalized-pdf-text');
+  const duplicatePage=await PDFDocument.create();
+  for (const height of [300,200]) {
+    const page=duplicatePage.addPage([height===300?200:300,height]);
+    for (const [i,line] of lines.entries()) page.drawText(line,{x:10,y:height-30-i*35,size:7});
+    page.drawRectangle({x:20,y:35,width:50,height:10});
+  }
+  await assert.rejects(convert(scaledSource,'pdf',{appearancePdf:new Blob([await duplicatePage.save()])}),error=>{
+    assert.equal(error.objectIssue?.page,2);
+    assert.equal(error.objectIssue?.matchedSourcePage,1);
+    assert.equal(error.objectIssue?.pageIdentityMethod,'unique-normalized-pdf-text');
     return true;
   });
   const sameSize=await PDFDocument.load(originalBytes);
@@ -499,4 +537,25 @@ test('MarginNote pen calibration preserves distinct widths across page scales an
     assert.equal(line.color,'#112233');
     expected.forEach((d,j)=>assert.ok(Math.abs(line.width*line.widthFactors[j]-d)<0.001));
   }
+});
+
+test('MarginNote checks visible color along the full path of inserted-space ink',async()=>{
+  const {matchesBlankStroke}=await import('../src/margin-paper-match.js');
+  const width=80,height=80;
+  const brush={color:'#7b1fa2',marginNoteBlankSource:{points:[[5,10],[35,10]],sourcePageTop:20,rebuiltPageTop:25}};
+  const pixels=new Uint8ClampedArray(width*height*4).fill(255);
+  const paint=(from,to,y,color)=>{
+    for(let x=from;x<=to;x++) pixels.set(color,(y*width+x)*4);
+  };
+  const purple=[123,31,162];
+  assert.equal(matchesBlankStroke(brush,1,pixels,width,height),false);
+  paint(10,70,30,[20,120,200]);
+  assert.equal(matchesBlankStroke(brush,1,pixels,width,height),false);
+  paint(10,70,30,purple);
+  assert.equal(matchesBlankStroke(brush,1,pixels,width,height),true);
+  assert.equal(matchesBlankStroke(brush,1.5,pixels,width,height),false);
+  paint(31,49,30,[255,255,255]);
+  assert.equal(matchesBlankStroke(brush,1,pixels,width,height),false);
+  for (let y=12;y<=48;y++) paint(0,79,y,purple);
+  assert.equal(matchesBlankStroke(brush,1,pixels,width,height),false);
 });

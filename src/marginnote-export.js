@@ -48,7 +48,7 @@ function insert(db, table, columns, values) {
 export async function exportMarginNote(model, {title = model.name, nativeText = false} = {}) {
   const hasCard = item => item.kind === 'text' && Boolean(item.text);
   const pdfModel = nativeText ? {...model,pages:model.pages.map(page=>({...page,annotations:page.annotations.filter(item=>!hasCard(item))}))} : model;
-  const {bytes:pdf,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings}=await makePdfWithLinkReport(pdfModel,pdfModel.pageOrder,{preserveOutlines:true});
+  const {bytes:pdf,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings,pdfPageRecords}=await makePdfWithLinkReport(pdfModel,pdfModel.pageOrder,{preserveOutlines:true,verifyPages:true});
   const bytes = new Uint8Array(pdf);
   const short = md5hex(bytes);
   const long = short;
@@ -97,12 +97,12 @@ export async function exportMarginNote(model, {title = model.name, nativeText = 
   db.close();
   const folder = 'MN4Sample';
   const pdfName = `${folder}/${title}.pdf`;
-  const dbName = `${folder}/${title}.marginnotes`;
+  const dbName = `${title}.marginnotes`;
   const archive = await zipCompact([[pdfName,bytes],[dbName,database]]);
   const method=pdf===model.originalPdf ? 'original-bytes' : 'rebuilt';
   const pdfBackgrounds=model.pageOrder.map((sourcePage,index)=>({
     page:index+1,resource:pdfName,resourcePage:index+1,method,
     flattenedObjects:pdfModel.pages[sourcePage-1].annotations.length,
   }));
-  return {bytes:archive,pdfBackgrounds,pdfResources:new Map([[pdfName,bytes]]),pdfBackgroundPages:pdfBackgrounds.length,nativeCards,flattenedObjects,objectEncoding,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings:[...warnings,'MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF']};
+  return {bytes:archive,companionPdf:bytes,pdfPageRecords,pdfBackgrounds,pdfResources:new Map([[pdfName,bytes]]),pdfBackgroundPages:pdfBackgrounds.length,nativeCards,flattenedObjects,objectEncoding,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings:[...warnings,'如果 MarginNote 提示找不到 PDF，请点「重新链接源文件」，并选择本次转换下载的配套 PDF。仅在确认选中的是同一转换结果的配套 PDF 后，再继续绑定。']};
 }

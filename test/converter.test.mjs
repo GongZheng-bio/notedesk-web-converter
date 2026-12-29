@@ -977,8 +977,13 @@ test('MarginNote rejects a missing referenced PDF even when another PDF is prese
   const pdf=await matrixPdf;
   const files=new Map();
   for (const name of ['first','second']) {
-    const {bytes}=await convert(new File([pdf],name+'.pdf'),'marginpkg');
-    for (const entry of await unzip(bytes)) files.set(...entry);
+    const {bytes,companionPdf,report}=await convert(new File([pdf],name+'.pdf'),'marginpkg');
+    const archive=await unzip(bytes);
+    assert.ok(archive.has(name+'.marginnotes'));
+    assert.deepEqual(companionPdf,archive.get('MN4Sample/'+name+'.pdf'));
+    assert.equal((await readPdf(companionPdf)).getPageCount(),2);
+    assert.ok(report.warnings.some(warning=>warning.includes('重新链接源文件')));
+    for (const entry of archive) files.set(...entry);
   }
   const convertBackup=()=>convert(new File([zipStore([...files])],'combined.marginpkg'),'pdf');
   assert.equal((await convertBackup()).pages,4);

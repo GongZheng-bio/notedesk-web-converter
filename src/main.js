@@ -33,6 +33,7 @@ const element = (tag, text, className = '') => {
 const completed = () => queue.filter(row => row.result);
 const release = row => {
   if (row.result) URL.revokeObjectURL(row.result.url);
+  if (row.result?.companionPdf) URL.revokeObjectURL(row.result.companionPdf.url);
   if (row.reportUrl) URL.revokeObjectURL(row.reportUrl);
   for (let index=errors.length-1; index>=0; index--) if (errors[index].row===row) errors.splice(index,1);
   row.result = null;
@@ -85,6 +86,7 @@ function labelRow(row) {
   row.remove.textContent = en ? 'Remove' : '移除';
   row.reportLink.textContent = en ? 'Report' : '报告';
   row.download.textContent = en ? 'Download' : '下载';
+  row.companionLink.textContent = en ? 'Linking PDF' : '配套 PDF';
   if (row.appearanceLabel) row.appearanceLabel.textContent = row.kind==='goodnotes'
     ? (en ? 'Optional PDF from the same Goodnotes notebook. Export all pages in order with annotations, and confirm the PDF shows tape in the cover or reveal state you want to keep.'
       : '可选：同一本 Goodnotes 笔记导出的 PDF。请按原页序导出全部页面及批注，并确认 PDF 中的胶带处于需要保留的遮盖或揭开状态。')
@@ -210,6 +212,12 @@ function updateRow(row, message) {
   row.message = message;
   row.status.textContent = localized(message);
   row.download.hidden = !row.result;
+  const companion = row.result?.companionPdf;
+  row.companionLink.hidden = !companion;
+  if (companion) {
+    row.companionLink.href = companion.url;
+    row.companionLink.download = companion.name;
+  } else row.companionLink.removeAttribute('href');
   row.reportLink.hidden = !row.reportUrl;
   if (row.result) {
     row.download.href = row.result.url;
@@ -251,7 +259,8 @@ async function append(files) {
     const reportLink = element('a', '报告', 'download');
     const download = element('a', '下载', 'download');
     select.value = defaultTarget(kind, selectedTarget,targetOptions);
-    const row = {file, kind, select, remove, download, reportLink, status, target:select.value, result:null};
+    const companionLink = element('a', '配套 PDF', 'download');
+    const row = {file, kind, select, remove, download, companionLink, reportLink, status, target:select.value, result:null};
     if (['freenotes','goodnotes','starnote','note','marginpkg'].includes(kind)) {
       const label=element('label','');
       row.appearanceInput=label;
@@ -296,7 +305,7 @@ async function append(files) {
       updateActions();
       showStatus('');
     });
-    node.append(details, select, download, reportLink, remove);
+    node.append(details, select, download, companionLink, reportLink, remove);
     items.append(node);
     updateRow(row, notice || recognitionError || (kind ? (row.target ? formats[kind] + ' · 待转换' : '已是目标格式') : '格式暂不支持'));
   }
@@ -304,7 +313,7 @@ async function append(files) {
   updateActions();
 }
 function workerTask(payload) {
-  const worker = new Worker(new URL('./worker.js?v=10', import.meta.url), {type:'module'});
+  const worker = new Worker(new URL('./worker.js?v=11', import.meta.url), {type:'module'});
   return new Promise((resolve, reject) => {
     const finish = (action, value) => {
       worker.terminate();
@@ -360,6 +369,10 @@ $('convert').addEventListener('click', async () => {
       const mime=row.target==='pdf' ? 'application/pdf' : row.target==='onenote' ? 'application/onenote' : 'application/zip';
       const blob = new Blob([result.bytes], {type:mime});
       row.result = {name, url:URL.createObjectURL(blob), blob};
+      if (result.companionPdf) {
+        const pdf = new Blob([result.companionPdf], {type:'application/pdf'});
+        row.result.companionPdf = {name:name.replace(/\.marginpkg$/i,'.pdf'), blob:pdf, url:URL.createObjectURL(pdf)};
+      }
       attachReport(row,result.report);
       const direction=result.report.directionStatus?.label ?? '目标软件视觉及编辑实测：未进行';
       updateRow(row, result.pages + ' 页 · ' + result.note + ' · ' + direction);
@@ -395,6 +408,7 @@ $('download-all').addEventListener('click', async () => {
   try {
     const results = completed().flatMap(({result, reportFile}) => [
       {name:result.name, blob:result.blob},
+      ...(result.companionPdf ? [{name:'companion-pdfs/'+result.companionPdf.name, blob:result.companionPdf.blob}] : []),
       {name:`reports/${reportFile.name}`, blob:reportFile.blob},
     ]);
     const {zip} = await workerTask({results});

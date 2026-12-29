@@ -402,7 +402,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   }
   const pdfPageGeometryVerifiedPages=[];
   const pdfPageRecordVerifiedPages=[];
-  if (target==='pdf' && !originalStandalonePdf) {
+  if ((target==='pdf' && !originalStandalonePdf) || (target==='marginpkg' && pdfPageRecords?.length)) {
     for (const [index,{paper}] of restored.pages.entries()) {
       const sourcePage=pdfExportModel.pageOrder?.[index]??index+1;
       const actual=paper.pdf.getPage(paper.index);
@@ -954,7 +954,9 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       if (record.kind!=='card') continue;
       const actual=cardRecords.get(record.targetObjectId);
       const original=model.pages[trace.sourcePage-1]?.annotations[trace.modelObject-1];
-      const [x,y,right,bottom]=original?.rect??[0,0,0,0];
+      const emitted=pdfExportModel.pages[trace.sourcePage-1]?.annotations.find(item=>
+        pdfExportModel.appearanceRetainedSources?.get(item)===original)??original;
+      const [x,y,right,bottom]=emitted?.rect??[0,0,0,0];
       if (actual?.page===record.page && actual.endPage===record.page && actual.text===original?.text &&
           actual.start===x+','+y && actual.end===right+','+bottom) {
         matchedCardRecords++;
@@ -1094,12 +1096,12 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
   });
   // Native MarginNote exports may re-encode every PDF stream. A unique text
   // match can establish page order independently of the page-size check.
-  let textMatches;
-  if (originalPapers && referenceBytes && model.pages.slice(0,pageCount).some((page,index)=>
-    Math.abs(page.size[0]-pageSize(pdf.getPage(index))[0])>0.5)) {
+  let textMatches, checkMarginBlankInk;
+  if (originalPapers && referenceBytes) {
     try {
-      const {matchMarginPaperText}=await import('./margin-paper-match.js');
-      textMatches=await matchMarginPaperText(originalPapers,referenceBytes,model.pages);
+      const paperMatch=await import('./margin-paper-match.js');
+      checkMarginBlankInk=paperMatch.checkMarginBlankInk;
+      textMatches=await paperMatch.matchMarginPaperText(originalPapers,referenceBytes,model.pages);
     } catch {
       // Without readable text, keep the existing paper and geometry checks.
     }
@@ -1111,7 +1113,7 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
       throw error;
     }
   }
-  const orderChecks=[], marginPageErrors=[];
+  const orderChecks=[], marginPageErrors=[], inkChecks=[];
   for (const [index,page] of model.pages.slice(0,pageCount).entries()) {
     const reference=pdf.getPage(index), number=index+1;
     const size=pageSize(reference);
@@ -1128,9 +1130,11 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     const matchedMarginGeometry=original && textMatch?.page===number && textMatch.confirmedRows>=3 &&
       textMatch.confirmedBands===gaps.length+1 &&
       reference.getRotation().angle===original.pdf.getPage(original.index).getRotation().angle &&
-      Math.abs(size[1]-scaledHeight)<=0.5*widthScale;
+      (Math.abs(size[1]-scaledHeight)<=0.5*widthScale ||
+        (gaps.length && textMatch.extraHeight>0 && textMatch.misalignedRows===0));
     const scaledMarginPaper=matchedMarginGeometry && !gaps.length;
-    if (!expand && !sizeMatches && !scaledMarginPaper) {
+    const nativeGaps=matchedMarginGeometry && gaps.length>0;
+    if (!expand && !sizeMatches && !scaledMarginPaper && !nativeGaps) {
       const reason=matchedMarginGeometry && gaps.length
         ? '留白位置与页高已核对，仍需确认批注 PDF 中的留白笔迹'
         : '页面尺寸或方向与原笔记不一致';
@@ -1152,7 +1156,11 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     try {
       // Check all original pages before folding annotations or expanding paper.
       const paperOrder=await checkPaperOrder(index);
-      orderChecks.push({index,size,expand,backgroundOrderCheck:scaledMarginPaper ? 'unique-text-and-baseline-match' : paperOrder});
+      if (nativeGaps && byPage.has(number)) {
+        const ink=page.annotations.filter(item=>item.marginNoteBlankInk);
+        if (ink.length) inkChecks.push({number,widthScale,ink});
+      }
+      orderChecks.push({index,size,expand,nativeGaps,backgroundOrderCheck:scaledMarginPaper || nativeGaps ? 'unique-text-and-baseline-match' : paperOrder});
     } catch (cause) {
       const error=objectFailure(number,type,cause.message);
       if (!originalPapers) throw error;
@@ -1164,7 +1172,22 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     if (marginPageErrors.length>1) first.message+='（另有 '+(marginPageErrors.length-1)+' 页待核对，详见转换报告）';
     throw Object.assign(first,{objectIssues:marginPageErrors.map(error=>error.objectIssue)});
   }
-  for (const {index,size,expand,backgroundOrderCheck} of orderChecks) {
+  let inkEvidence=new Map();
+  if (inkChecks.length) {
+    try { inkEvidence=await checkMarginBlankInk(referenceBytes,inkChecks); }
+    catch (cause) { throw objectFailure(inkChecks[0].number,type,'无法核对留白笔迹：'+cause.message); }
+    const unverified=inkChecks.flatMap(({number,ink})=>{
+      const hits=inkEvidence.get(number);
+      return ink.flatMap((item,index)=>hits?.[index] ? [] : [{page:number,type:'MarginNote 留白笔迹',
+        objectIndex:index+1,reason:'批注 PDF 中未确认此留白笔迹的路径和颜色',
+        blankPageNo:item.marginNoteBlankSource?.blankPageNo}]);
+    });
+    if (unverified.length) {
+      const first=unverified[0];
+      throw Object.assign(objectFailure(first.page,first.type,first.reason),{objectIssues:unverified});
+    }
+  }
+  for (const {index,size,expand,nativeGaps,backgroundOrderCheck} of orderChecks) {
     const page=model.pages[index], number=index+1;
     const objects=byPage.get(number);
     if (!objects) continue;
@@ -1182,7 +1205,7 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
         throw Error('提供的 PDF 对应页与原底图相同');
       }
       const blankInk=originalPapers ? page.annotations.filter(item=>item.marginNoteBlankInk) : [];
-      if (!expand && blankInk.length) {
+      if (!expand && blankInk.length && !inkEvidence.has(number)) {
         const error=objectFailure(number,type,'无法确认已扩展页面的批注 PDF 是否包含留白笔迹。请提供原文档尺寸的批注 PDF，以便重新插入留白并保留笔迹');
         error.objectIssue.blankInkObjects=blankInk.length;
         throw error;
@@ -1198,11 +1221,37 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
         }
         retained=blankInk.length;
         expandedPapers.set(number,{...expanded,annotations:[...blankInk,...labels],originalHeight:page.originalHeight});
+      } else if (nativeGaps) {
+        // The native export scales the original paper but inserts gaps in its own units.
+        // Keep its page dimensions so neither the handwriting nor extra content is stretched.
+        const scale=size[0]/page.size[0];
+        const nativeLabels=labels.map(label=>{
+          const gaps=page.marginNoteGaps;
+          const toNativeY=y=>{
+            let inserted=0;
+            for (const gap of gaps) {
+              inserted+=Math.min(gap.height,Math.max(0,y-gap.at-inserted));
+            }
+            return (y-inserted)*scale+inserted;
+          };
+          const [x1,y1,x2,y2]=label.rect;
+          const nativeLabel={...label,rect:[x1*scale,toNativeY(y1),x2*scale,toNativeY(y2)],fontSize:label.fontSize*scale};
+          (model.appearanceRetainedSources??=new WeakMap()).set(nativeLabel,label);
+          return nativeLabel;
+        });
+        expandedPapers.set(number,sheet(size,{pdf,index},nativeLabels));
       } else if (labels.length) {
         expandedPapers.set(number,sheet(page.size,{pdf,index},labels));
       }
       replacements.push({page:number,objects,backgroundOrderCheck,foldedAnnotations:foldedAnnotationCount>0,
-        foldedAnnotationCount,...(expand ? {retainedBlankInk:retained} : {}),flattenedObjects:page.annotations.length-retained-labels.length+(parsedObjects ? 0 :
+        foldedAnnotationCount,
+        ...(original ? {marginPageGeometry:{
+          unit:'pt',originalPaperSize:pageSize(original.pdf.getPage(original.index)),
+          reconstructedSize:page.size,companionSize:size,
+          plannedSize:expandedPapers.get(number)?.size??page.size,
+          sizing:expand ? 'reconstructed-inserted-space' : nativeGaps ? 'companion-page' : 'source-layout',
+        }} : {}),...(inkEvidence.has(number) ? {verifiedBlankInk:blankInk.length,
+          blankInkVerification:'rendered-path-and-color'} : {}),...(expand ? {retainedBlankInk:retained} : {}),flattenedObjects:page.annotations.length-retained-labels.length+(parsedObjects ? 0 :
           objects.filter(issue=>!issue.alreadyCounted && issue.type!=='Goodnotes 胶带').length)});
     } catch (error) { throw error.objectIssue ? error : objectFailure(number,type,error.message); }
   }
@@ -1323,6 +1372,8 @@ async function runConversion(file,target,options,state) {
       throw error;
     }
     model.warnings.push('第 '+model.appearancePages.map(page=>page.page).join('、')+' 页使用提供的 MarginNote 批注 PDF。PDF 内的内容无法单独编辑，卡片保留在附页，批注外观尚未逐项核对');
+    const verified=model.appearancePages.reduce((count,page)=>count+(page.verifiedBlankInk??0),0);
+    if(verified) model.warnings.push(verified+' 条留白笔迹已核对路径和颜色，保留在 PDF 底图中，无法单独编辑');
     const retained=model.appearancePages.reduce((count,page)=>count+(page.retainedBlankInk??0),0);
     if(retained) model.warnings.push(retained+' 条留白笔迹保留为独立笔迹，目标格式的编辑能力以实际软件为准');
   }
@@ -1570,9 +1621,13 @@ async function runConversion(file,target,options,state) {
   const appearanceObjects=appearanceObjectCountKnown
     ? appearancePages?.reduce((n,page)=>n+page.flattenedObjects,0)??0 : null;
   const appearanceCounts=new Map(appearancePages?.map(({page,flattenedObjects})=>[page,flattenedObjects]));
-  const pdfBackgrounds=output.pdfBackgrounds?.map(entry=>({...entry,
-    flattenedObjects:appearanceCounts.get(entry.page)===null ? null :
-      entry.flattenedObjects+(appearanceCounts.get(entry.page)??0)}));
+  const pdfBackgrounds=output.pdfBackgrounds?.map(entry=>{
+    // Exporters report output positions. Replacements in the model use source pages.
+    const appearancePage=output.appearancePages ? entry.page : model.pageOrder[entry.page-1];
+    const appearanceCount=appearanceCounts.get(appearancePage);
+    return {...entry,flattenedObjects:appearanceCount===null ? null :
+      entry.flattenedObjects+(appearanceCount??0)};
+  });
   const parsedRecordings=model.recordings?.length??0;
   const rasterizedSvgObjects=model.sourceObjects?.filter(item=>item.representation==='rasterized-svg').length??0;
   const exportedRecordings=output.nativeRecordings??0;
@@ -1630,9 +1685,9 @@ async function runConversion(file,target,options,state) {
       if (!replacedPages.has(output.appearancePages?.length ? page : sourcePage)) return [];
       const original=traceModel.pages[sourcePage-1].annotations;
       const current=output.appearancePages?.length ? [] : model.pages[sourcePage-1].annotations;
-      // Retained annotations are the same model objects in the replacement page.
+      // A retained label may have moved into the companion page coordinate space.
       const indices=new Map(original.map((item,i)=>[item,i+1]));
-      const retainedIndices=current.map(item=>indices.get(item));
+      const retainedIndices=current.map(item=>indices.get(model.appearanceRetainedSources?.get(item)??item));
       retained.set(page,retainedIndices);
       const retainedSet=new Set(retainedIndices);
       const traces=backgroundTrace(page,sourcePage).filter(trace=>!retainedSet.has(trace.modelObject));
@@ -1815,6 +1870,11 @@ async function runConversion(file,target,options,state) {
     clientSubstitutedObjects:null,
     reason:'字体替换数量未知，Notability 客户端显示和编辑尚未实际验证',
   } : null;
+  const minimumWidthChanges=widthChanges.filter(change=>change.minimumAppliedPoints>0);
+  const minimumWidthStrokeChanges=minimumWidthChanges.filter(change=>change.sourceKind==='stroke');
+  const minimumWidthShapeChanges=minimumWidthChanges.filter(change=>change.sourceKind==='shape');
+  const hasPageOrderEvidence=page=>['unique-background-match','unique-text-and-baseline-match'].includes(page.backgroundOrderCheck);
+  const verifiedMarginInkPages=(appearancePages??[]).filter(page=>page.verifiedBlankInk>0);
   const report={version:1,status:'exported',...state,
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
     ...(output.nativeCards===undefined?{}:{nativeCards:output.nativeCards}),
@@ -1824,6 +1884,11 @@ async function runConversion(file,target,options,state) {
     ...(appearancePages ? {appearancePages,companionPdfVerification:{
       sourcePageOrder:'not-confirmed',sourceObjectAppearance:'not-compared',
       replacementPages:appearancePages.map(({page})=>page),
+      ...(source==='marginpkg' ? {
+        pageOrderEvidence:appearancePages.filter(hasPageOrderEvidence).map(({page,backgroundOrderCheck})=>({page,method:backgroundOrderCheck})),
+        uncheckedPageOrder:appearancePages.filter(page=>!hasPageOrderEvidence(page)).map(({page})=>page),
+        verifiedBlankInkPages:verifiedMarginInkPages.map(({page,verifiedBlankInk})=>({page,objects:verifiedBlankInk})),
+      } : {}),
     }} : {}),
     ...(output.pdfLinkTargetPagesAdded?.length ? {pdfLinkTargetPagesAdded:output.pdfLinkTargetPagesAdded} : {}),
     ...(model.pdfInkFallbacks?.length ? {pdfInkFallbacks:model.pdfInkFallbacks} : {}),
@@ -1835,7 +1900,8 @@ async function runConversion(file,target,options,state) {
     pressureVariationFlattenedStrokeObjects:countWidthObjects(widthChanges.filter(change=>change.pressureVariationFlattenedByMinimum)),
     visibilityAdjustedStrokeObjects:state.visibilityAdjustedStrokeObjects,
     ...(target==='freenotes'?{
-      minimumWidthStrokeObjects:countWidthObjects(widthChanges.filter(change=>change.minimumAppliedPoints>0)),
+      minimumWidthStrokeObjects:countWidthObjects(minimumWidthStrokeChanges),
+      minimumWidthShapeObjects:countWidthObjects(minimumWidthShapeChanges),
     }:{}),
     ...(target==='freenotes' || target==='note'?{
       rendererCompensatedStrokeObjects:countWidthObjects(widthChanges.filter(change=>change.rendererCompensation)),
@@ -1887,7 +1953,7 @@ async function runConversion(file,target,options,state) {
   if (report.pdfByteVerification) details.push(source==='pdf'
     ? '导出 PDF 与输入 PDF 字节一致' : '导出 PDF 与配套 PDF 字节一致');
   if (report.companionPdfVerification) {
-    const uncertain=appearancePages.filter(page=>page.backgroundOrderCheck!=='unique-background-match').map(page=>page.page);
+    const uncertain=appearancePages.filter(page=>!hasPageOrderEvidence(page)).map(page=>page.page);
     details.unshift('请对照原笔记核实配套 PDF 的页序及批注。输出回读无法确认两者一致'+
       (uncertain.length ? '。第 '+uncertain.join('、')+' 页无法通过底图区分或确认页序' : ''));
   }
@@ -1953,8 +2019,7 @@ async function runConversion(file,target,options,state) {
     ' 个，无法分类 '+report.widthChangeOutput.unclassifiedObjects+' 个');
   if (report.minimumWidthStrokeObjects) {
     let count=0, before=Infinity, beforeMax=-Infinity, after=Infinity, afterMax=-Infinity;
-    for (const change of widthChanges) {
-      if (!change.minimumAppliedPoints) continue;
+    for (const change of minimumWidthStrokeChanges) {
       for (const [index,width] of change.before.entries()) {
         const encoded=change.after[index];
         if (width>=change.minimum-1e-8 || !(Math.abs(encoded-change.minimum)<1e-8)) continue;
@@ -1972,6 +2037,7 @@ async function runConversion(file,target,options,state) {
     if (count) details.push(report.minimumWidthStrokeObjects+' 个笔迹对象的 '+count+
       ' 个极细采样点由 '+range(before,beforeMax)+' pt 调至 '+range(after,afterMax)+' pt，详见报告');
   }
+  if (report.minimumWidthShapeObjects) details.push(report.minimumWidthShapeObjects+' 个图形的轮廓应用了最小线宽，详见报告');
   if (report.pressureVariationFlattenedStrokeObjects) details.push(report.pressureVariationFlattenedStrokeObjects+
     ' 个笔迹对象因最小线宽限制丢失了粗细变化');
   if (equalizedMinimumWidths.length) details.push(equalizedMinimumWidths.length+
@@ -1980,7 +2046,7 @@ async function runConversion(file,target,options,state) {
     ' 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告');
   if (report.rendererCompensatedStrokeObjects) details.push(report.rendererCompensatedStrokeObjects+' 个笔迹对象使用渲染补偿线宽，详见报告');
   if (report.quantizedStrokeObjects) details.push(report.quantizedStrokeObjects+' 个笔迹对象有编码精度差异，详见报告');
-  return {bytes:output.bytes??output,pages:state.pages,note:[...details,...warnings].join(' · '),report};
+  return {bytes:output.bytes??output,...(output.companionPdf ? {companionPdf:output.companionPdf} : {}),pages:state.pages,note:[...details,...warnings].join(' · '),report};
 }
 
 export function zipDownloads(results) {

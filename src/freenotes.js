@@ -1880,6 +1880,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         change.rendererCompensation=gridAdjusted || penAdjusted || Boolean(ink.freeTape) ||
           candidate.width!==original.width || candidate.widthFactors!==original.widthFactors;
         change.sourcePage=physical;
+        change.sourceKind=sourceItem.kind;
         if (sourceItem.sourceId) change.sourceObjectId=sourceItem.sourceId;
         change.targetObjectId=trace.targetObjects.at(-1).targetObjectId;
         if (!thinPressure && entirelyThinStandardInk && !model.extractedPdf &&
