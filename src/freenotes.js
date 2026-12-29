@@ -1014,7 +1014,7 @@ function eraseStrokeFragments(points,diameters,erasers) {
   return fragments;
 }
 
-export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false,preserveTextAppearance=false,requireTapeTextureAppearance=false,preserveHighlighterAppearance=false,textFallback,reuseTapeStyle=false,reuseErasure=false,reuseRecordingFiles=false} = {}) {
+export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false,preserveTextAppearance=false,requireTapeTextureAppearance=false,preserveHighlighterAppearance=false,textFallback,imageNeedsSourceAppearance,reuseTapeStyle=false,reuseErasure=false,reuseRecordingFiles=false} = {}) {
   const roots = [...files.keys()].filter(path => path.endsWith('.frnote/document.dat'));
   if (roots.length !== 1) throw Error('自由笔记文档目录无效');
   const root = roots[0].slice(0, -'document.dat'.length);
@@ -1426,6 +1426,14 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             'FreeNotes 字体未验证，无法确认 Notability 或浏览器能按原字体绘制' : '使用配套 PDF 保留源字体及文字排版'});
       }
     }
+    if (appearancePdf && imageNeedsSourceAppearance) {
+      for (const [index,{item}] of annotations.entries()) {
+        if (item.kind!=='image' || !imageNeedsSourceAppearance(item,size,pageNumber-1)) continue;
+        appearanceIssues.push({page:pageNumber,type:'FreeNotes 图片',object:index+1,sourceObjectId:item.sourceId,
+          status:'appearance-unsupported',alreadyCounted:true,detail:'image-page-origin',
+          reason:'图片靠近后续页的页首，使用配套 PDF 保留原始位置和外观'});
+      }
+    }
     const page = sheet(size, paper, annotations.map(({item})=>item));
     const paperStyle = entry.sub(5).sub(3);
     const style = paperStyle.num(1);
@@ -1453,7 +1461,9 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       if (!size.every((value,axis)=>Math.abs(value-pdfSize[axis])<=0.5)) {
         throw objectFailure(pageNumber,'FreeNotes 手写 PDF','页面尺寸或方向与原笔记不一致');
       }
-      if (preserveAllPdfPages || appearanceIssues.length>firstIssue) {
+      // With no editable objects to retain, use the original export for styled paper.
+      const paperOnly=annotations.length===0 && (page.paperTemplate || page.paperBackgroundColor);
+      if (preserveAllPdfPages || appearanceIssues.length>firstIssue || paperOnly) {
         const objects=appearanceIssues.slice(firstIssue);
         const objectCountKnown=objects.every(issue=>issue.objectCountKnown!==false);
         const needsObjectAppearance=objects.length>0 || annotations.length>0;
@@ -1599,6 +1609,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     const highlightPages=appearancePages.filter(page=>page.objects.some(issue=>issue.detail==='character-highlight'));
     const markerPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 荧光笔'));
     const tapePages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 印花胶带'));
+    const imagePages=appearancePages.filter(page=>page.objects.some(issue=>issue.detail==='image-page-origin'));
     if (maskedPages.length) model.warnings.push('第 '+maskedPages.map(item=>item.page).join('、')+' 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹');
     if (unresolvedPages.length) model.warnings.push('第 '+unresolvedPages.map(item=>item.page).join('、')+' 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象');
     if (glyphPages.length) model.warnings.push('第 '+glyphPages.map(item=>item.page).join('、')+' 页的旧版字形使用配套 PDF 保留外观，页内对象不可单独编辑');
@@ -1607,6 +1618,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     if (layoutPages.length) model.warnings.push('第 '+layoutPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留原字体及文字排版，页内对象不可单独编辑');
     if (markerPages.length) model.warnings.push('第 '+markerPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留荧光笔叠色及笔尖外观');
     if (tapePages.length) model.warnings.push('第 '+tapePages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留胶带印花及遮盖外观，页内对象不可单独编辑');
+    if (imagePages.length) model.warnings.push('第 '+imagePages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留页首图片外观，页内对象不可单独编辑');
     if (highlightPages.length) model.warnings.push('第 '+highlightPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留字符高亮及排版，页内对象不可单独编辑，尚未逐项核对外观');
   }
   if (tapeCount && !reuseTapeStyle) model.warnings.push(tapeCount+' 条自由笔记胶带无法点击揭开');

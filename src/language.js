@@ -158,6 +158,8 @@ function detail(value) {
   if (textLayout) return 'Pages '+textLayout[1].replaceAll('、', ', ')+' use the supplied PDF to preserve the original fonts and text layout. Page objects cannot be edited separately.';
   const fontUnverified=value.match(/^第 (\d+(?:、\d+)*) 页含未验证的自由笔记字体，已用配套 PDF 保留外观，文字不可作为 Notability 原生对象编辑$/);
   if (fontUnverified) return 'Pages '+fontUnverified[1].replaceAll('、', ', ')+' contain unverified FreeNotes fonts. The supplied PDF preserves their appearance. The text is not editable as native Notability text.';
+  const pageHeaderImage=value.match(/^第 ([0-9]+(?:、[0-9]+)*) 页使用配套 PDF 保留页首图片外观，页内对象不可单独编辑$/);
+  if (pageHeaderImage) return 'Pages '+pageHeaderImage[1].replaceAll('、', ', ')+' use the supplied PDF to preserve images at the top of the page. Page objects cannot be edited individually.';
   const n = value.match(/^(\d+) (.+)$/);
   if (n && counts.has(n[2])) return n[1] + ' ' + counts.get(n[2]);
   return phrases.get(value) ?? value;

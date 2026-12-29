@@ -816,6 +816,10 @@ export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,all
   if (!(originY>=0 && originY<size[1])) return 'text-page-origin';
 }
 
+export function notabilityImageAtPageBoundary(item,size,pageIndex,pageWidth=defaultPageWidth) {
+  return pageIndex>0 && item.rect[1]>=0 && item.rect[1]<4*size[0]/pageWidth;
+}
+
 export async function exportNotability(model, {editableText = false, includeRecordings = false, nativeTape = false} = {}) {
   for (const pageNumber of model.pageOrder) {
     const unsupportedDash=model.pages[pageNumber-1].annotations.find(item=>item.notabilityUnknownDashStyle);
@@ -862,12 +866,12 @@ export async function exportNotability(model, {editableText = false, includeReco
     const page=model.pages[n-1], scale=page.size[0]/width;
     const pageEnd=top+page.size[1]*width/page.size[0];
     // The client may reset native images placed at later PDF page boundaries.
-    const safeImageTop=pageIndex===0 ? 0 : 4*scale;
     const planned=page.annotations.map((ink,objectIndex)=>{
       const text=Boolean(editableText && ink.kind==='text' && ink.text &&
         !notabilityTextFallback(ink,page.size,{pageWidth:width,allowHighlight:model.sourceFormat==='onenote'}));
       const pixels=ink.kind==='image' && (ink.opacity??1)===1 &&
-        ink.rect[1]>=safeImageTop && ink.rect[1]<page.size[1] && imageSize(ink.bytes);
+        ink.rect[1]>=0 && ink.rect[1]<page.size[1] &&
+        !notabilityImageAtPageBoundary(ink,page.size,pageIndex,width) && imageSize(ink.bytes);
       const outsidePage=([x,y])=>x<0 || x>page.size[0] || y<0 || y>=page.size[1];
       const nativeDash=model.sourceFormat==='note' && !ink.dashPattern && !ink.dashPhase && !ink.parallelSpacing && !ink.tapePattern &&
         ((ink.line==='dashed' && ink.notabilityDashPattern===1) || (ink.line==='dotted' && ink.notabilityDashPattern===2));
@@ -928,7 +932,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         else if(ink.kind==='image') {
           if ((ink.opacity??1)!==1) trace.reason='原生图片无法保留透明度，已合入 PDF 底图';
           else if (ink.rect[1]<0 || ink.rect[1]>=page.size[1]) trace.reason='图片起点超出本页，已合入 PDF 底图以保留裁切位置';
-          else if (ink.rect[1]<safeImageTop) trace.reason='图片靠近后续页的页首，已按原位置合入 PDF 底图，避免原生图片移位';
+          else if (notabilityImageAtPageBoundary(ink,page.size,pageIndex,width)) trace.reason='图片靠近后续页的页首，已按原位置合入 PDF 底图，避免原生图片移位';
           else trace.reason='图片格式无法写入原生图片记录，已合入 PDF 底图';
         }
         else if(ink.kind==='text') {

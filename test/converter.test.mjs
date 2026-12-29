@@ -2106,6 +2106,28 @@ test('FreeNotes rejects an adjacent original PDF page substituted for a text pag
   });
 });
 
+test('FreeNotes to Notability uses the source PDF for a later page header image',async()=>{
+  const png=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
+  const size=[300,400];
+  const image={kind:'image',bytes:png,rect:[40,1,120,70]};
+  const model=documentModel('Header images',[sheet(size,null,[image]),sheet(size,null,[image])]);
+  const source=await exportFreeNotes(model);
+  const reference=await PDFDocument.create();
+  reference.addPage(size);
+  const second=reference.addPage(size);
+  second.drawRectangle({x:40,y:330,width:80,height:69,color:rgb(.1,.2,.3)});
+  const file=new File([source.bytes],'headers.freenotes');
+  const pdfBytes=await reference.save();
+  const {bytes,report}=await convert(file,'note',{appearancePdf:new Blob([pdfBytes])});
+  assert.equal(report.nativeObjects.image,1);
+  assert.equal(report.pdfBackgroundObjects,1);
+  assert.deepEqual(report.appearancePages.map(page=>[page.page,page.objects[0].detail]),[[2,'image-page-origin']]);
+  const {pages}=await importNotability(await unzip(bytes),'Header images');
+  assert.equal(pages[0].annotations[0].kind,'image');
+  assert.equal(pages[1].annotations.length,0);
+  assert.ok(await samePdfPage({pdf:await readPdf(pdfBytes),index:1},pages[1].paper.pdf,pages[1].paper.index));
+});
+
 test('FreeNotes to Notability keeps safe text native when other pages need their original PDF appearance',async()=>{
   const size=[321,456];
   const text={kind:'text',text:'Editable text',fontSize:18,fontKey:'Helvetica',rect:[20,25,175,65]};

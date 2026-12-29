@@ -8,7 +8,7 @@ import {matchesPdfAttachment,readPdfDocumentAttachments} from './pdf.js';
 import {importFreeNotes, exportFreeNotes, restampMaskedInk} from './freenotes.js';
 
 import {importGoodNotes, exportGoodNotes} from './goodnotes.js';
-import {importNotability, exportNotability, notabilityTextFallback} from './notability.js';
+import {importNotability, exportNotability, notabilityTextFallback, notabilityImageAtPageBoundary} from './notability.js';
 import {importMarginNote, exportMarginNote} from './marginnote.js';
 import {insertBlanks} from './margin-layout.js';
 import {importStarNote} from './starnote.js';
@@ -952,6 +952,7 @@ async function runConversion(file,target,options,state) {
         preserveHighlighterAppearance:target==='pdf' || target==='note',
         textFallback:target==='note'
           ? (item,size)=>notabilityTextFallback(item,size,{sourceFormat:source,editableText:options?.editableText===true}) : undefined,
+        imageNeedsSourceAppearance:target==='note' ? notabilityImageAtPageBoundary : undefined,
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});
     } else if (source==='goodnotes') {
       model=await importGoodNotes(archive,name,{collectObjectFailures:true});
