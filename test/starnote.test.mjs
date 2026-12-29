@@ -514,7 +514,7 @@ test('StarNote SVG object uses a companion PDF while other page objects remain e
     field(9,jsonBytes({textSize:24,fontFace:'Helvetica'})),field(10,'Editable')]));
   const vector=field(1,concat([field(1,'vector'),field(12,35),field(7,jsonBytes({left:300,top:200,right:500,bottom:400})),
     field(14,jsonBytes({relativePath:'asset.svg'}))]));
-  const svg=new TextEncoder().encode('<svg width="50" height="50"><circle cx="25" cy="25" r="24" fill="#123456"/></svg>');
+  const svg=new TextEncoder().encode('<svg width="50" height="50"><circle cx="0" cy="0" r="24" fill="#123456" transform="translate(25 25)"/></svg>');
   const archive=zipStore([['doc/note/pb/note_info',index],['doc/resource/data/asset.svg',svg],
     ['doc/shape/p#r#1.zip',zipStore([['rows',vector]])],
     ['doc/shape/q#r#1.zip',zipStore([['rows',caption]])]]);
@@ -522,7 +522,14 @@ test('StarNote SVG object uses a companion PDF while other page objects remain e
   const page=pdf.addPage([1000*72/254,1000*72/254]);
   page.drawCircle({x:400*72/254,y:600*72/254,size:70,color:{type:'RGB',red:0.07,green:0.2,blue:0.34}});
   pdf.addPage([1000*72/254,1000*72/254]).drawText('Editable',{font:await pdf.embedFont(StandardFonts.Helvetica),x:20,y:260,size:18});
-  const result=await convert(new File([archive],'SVG fallback.note'),'freenotes',{
+  const source=new File([archive],'SVG fallback.note');
+  await assert.rejects(convert(source,'freenotes'),error=>{
+    const [issue]=error.report.failureObjects;
+    assert.deepEqual([issue.page,issue.sourceObjectId,issue.type],[1,'vector','StarNote 对象 35']);
+    assert.match(issue.reason,/无法保留的绘图指令或属性/);
+    return true;
+  });
+  const result=await convert(source,'freenotes',{
     appearancePdf:new File([await pdf.save()],'appearance.pdf'),editableText:true});
   assert.equal(result.report.readbackVerification.status,'passed');
   assert.equal(result.report.appearancePages[0].objects[0].type,'StarNote 对象 35');
