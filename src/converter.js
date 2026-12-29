@@ -2,7 +2,7 @@ import {exportHiNote} from './hinote-export.js';
 import {importHiNote} from './hinote.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
-import {foldPdfAnnotationAppearances, isBlankPdfContent, matchesGoodNotesAppearanceSize, makePdfWithLinkReport, readPdf, pageSize, rejectAdjacentCompanionPaper, sameBytes, sameNotebookPaper} from './pdf.js';
+import {foldPdfAnnotationAppearances, isBlankPdfContent, matchesGoodNotesAppearanceSize, makePdf, makePdfWithLinkReport, matchesPdfPaperGeometry, readPdf, pageSize, pdfPageRecord, rejectAdjacentCompanionPaper, reusableOriginalPdf, sameBytes, sameNotebookPaper} from './pdf.js';
 import {sheet, documentModel, objectFailure} from './model.js';
 import {importFreeNotes, exportFreeNotes} from './freenotes.js';
 
@@ -12,11 +12,14 @@ import {importMarginNote, exportMarginNote} from './marginnote.js';
 import {insertBlanks} from './margin-layout.js';
 import {importStarNote} from './starnote.js';
 import {exportStarNote,starNoteTextAppearanceIssues} from './starnote-export.js';
+import {importOneNote,importOneNotePackage} from './onenote.js';
+import {analyzeOneNoteExport} from './onenote-export.js';
+export {exportOneNote,exportOneNoteInPlace,exportOneNotePackage,exportOneNotePackageInPlace,appendOneNoteText,appendOneNoteTexts,appendOneNoteStrokes,appendOneNoteModelObjects,analyzeOneNoteExport,inspectOneNotePageTrees,inspectOneNoteWritePlan,inspectOneNoteRevisionWritePlan,inspectOneNoteStorageLayout,inspectOneNoteTextEdit,reviseOneNoteText,verifyPreservedOneNote,verifyPreservedOneNotePackage} from './onenote-export.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {sourceKind, targets, supportsNoteAudio} from './formats.js';
 
 const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote], starnote: [importStarNote, exportStarNote]};
-export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName} from './formats.js';
+export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName, formatCapabilities} from './formats.js';
 
 async function readExportedModel(bytes,target,name,cardRecords) {
   if (target==='pdf') {
@@ -162,6 +165,7 @@ export function readbackDifferenceDetails(readback) {
   const stroke=readback.strokeComparison;
   if (stroke?.attributeDifferences.length) details.push('回读发现 '+stroke.attributeDifferences.length+' 项笔迹属性差异，详见报告');
   if (stroke?.pressureDifferences.length) details.push('回读发现 '+stroke.pressureDifferences.length+' 项逐点压感差异或无法一一比较的笔迹，详见报告');
+  if (stroke?.encodedWidthDifferences?.length) details.push('回读发现 '+stroke.encodedWidthDifferences.length+' 条笔迹的实际线宽与导出计划不同，详见报告');
   const objectDifferences=readback.nativeObjectComparison?.attributeDifferences??[];
   if (objectDifferences.length) {
     const text=objectDifferences.filter(item=>item.kind==='text').length;
@@ -178,7 +182,7 @@ function isNativeTape(target,item) {
   return ['goodnotes','freenotes'].includes(target) && item.brush==='tape';
 }
 
-export async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds,attachments=[],recordingEncoding=[],widthChanges=[],pdfResources) {
+export async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds,attachments=[],recordingEncoding=[],widthChanges=[],pdfResources,pdfExportModel=model,pdfPageRecords,pathPlans) {
   const cardRecords=target==='marginpkg' ? new Map() : undefined;
   const restored=await readExportedModel(bytes,target,name,cardRecords);
   const byPath=new Map(restored.embeddedFiles?.map(file=>[file.archivePath,file]));
@@ -214,6 +218,37 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     }
   }
   if (mismatches.length) throw Object.assign(Error('导出回读页面尺寸不一致'),{pageMismatches:mismatches});
+  const originalStandalonePdf=target==='pdf' && reusableOriginalPdf(pdfExportModel);
+  if (originalStandalonePdf && !sameBytes(bytes,originalStandalonePdf)) {
+    throw Error('导出回读与原始 PDF 字节不一致');
+  }
+  const pdfPageGeometryVerifiedPages=[];
+  const pdfPageRecordVerifiedPages=[];
+  if (target==='pdf' && !originalStandalonePdf) {
+    for (const [index,{paper}] of restored.pages.entries()) {
+      const sourcePage=pdfExportModel.pageOrder?.[index]??index+1;
+      const actual=paper.pdf.getPage(paper.index);
+      if (pdfPageRecords) {
+        const expected=pdfPageRecords[index], record=pdfPageRecord(actual);
+        if (!expected || expected.pageRef!==record.pageRef || expected.contents.length!==record.contents.length ||
+            expected.contents.some((ref,i)=>ref!==record.contents[i])) {
+          const error=objectFailure(index+1,'PDF 页面','回读页序或内容流引用不一致');
+          error.objectIssue.sourcePage=sourcePage;
+          throw error;
+        }
+        pdfPageRecordVerifiedPages.push(index+1);
+      }
+      const source=pdfExportModel.pages[sourcePage-1];
+      if (!source.paper) continue;
+      const matches=matchesPdfPaperGeometry(source,actual);
+      if (matches===false) {
+        const error=objectFailure(index+1,'PDF 底图','回读页面的裁切框或旋转不一致');
+        error.objectIssue.sourcePage=sourcePage;
+        throw error;
+      }
+      if (matches) pdfPageGeometryVerifiedPages.push(index+1);
+    }
+  }
   const backgroundPages=[];
   const missingBackgrounds=[];
   const generatedBackgroundPages=new Set(pdfBackgrounds?.map(entry=>entry.page));
@@ -370,10 +405,11 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   const compareEncodedWidths=target==='note'||target==='freenotes';
   const strokeComparison={comparedRecords:0,comparedPoints:0,uncomparedRecords:0,
     maxPositionDeltaPt:null,maxWidthDeltaPt:null,maxPositionSample:null,maxWidthSample:null,
-    ...(compareEncodedWidths ? {comparedEncodedWidthPoints:0,maxEncodedWidthDeltaPt:null,maxEncodedWidthSample:null} : {}),
+    ...(compareEncodedWidths ? {comparedEncodedWidthPoints:0,maxEncodedWidthDeltaPt:null,maxEncodedWidthSample:null,encodedWidthDifferences:[]} : {}),
     attributeDifferences:[],pressureDifferences:[],uncomparedPointRecords:[]};
   const plannedWidths=new Map(widthChanges.filter(change=>change.targetObjectId)
     .map(change=>[JSON.stringify([change.page,change.targetObjectId]),change.after]));
+  const convertedPathComparison={matchedRecords:0,comparedPoints:0,maxPositionDeltaPt:0,maxWidthDeltaPt:0};
   const reportedSplitObjects=new Set();
   let verifiedNativeBrushRecords=0;
   const shapeComparison={matchedRecords:0,comparedRecords:0,uncomparedRecords:0,geometryMismatches:0,
@@ -433,7 +469,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       const pointsMatch=sourcePoints && targetPoints && sourcePoints.length===targetPoints.length &&
         sourcePoints.every((point,index)=>point.length===targetPoints[index].length &&
           point.every((value,axis)=>numericClose(value,targetPoints[index][axis])));
-      const unpaintedFill=starShapePath && (original?.fillOpacity??(original?.fill?1:0))===0;
+      const unpaintedFill=(starShapePath || original?.oneNoteNativePolygon) &&
+        (original?.fillOpacity??(original?.fill?1:0))===0 && (actual.fillOpacity??(actual.fill?1:0))===0;
       const shapeProperties=[['closed',original?.closed??Boolean(original?.starGeometry && original.starGeometry!=='line'),actual.closed??false],
         ['color',original?.color??'#000000',actual.color??'#000000'],['opacity',original?.opacity??1,actual.opacity??1],
         ...(!unpaintedFill ? [['fill',original?.fill,actual.fill],['fillOpacity',original?.fillOpacity,actual.fillOpacity]] : []),
@@ -441,13 +478,14 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         ['shadow',original?.shadow,actual.shadow],['behindContent',!!original?.behindContent,!!actual.behindContent],
         ['width',original?.width,actual.width]];
       const mappedShapeType=original?.shapeType??original?.starGeometry;
-      if (mappedShapeType!==undefined) shapeProperties.push(['shapeType',mappedShapeType,actual.shapeType??actual.starGeometry]);
+      if (mappedShapeType!==undefined && !original?.oneNoteNativePolygon)
+        shapeProperties.push(['shapeType',mappedShapeType,actual.shapeType??actual.starGeometry]);
       const differences=shapeProperties.flatMap(([property,before,after])=>{
         const equal=typeof before==='number' && typeof after==='number'?numericClose(before,after):before===after;
         return equal?[]:[{property,before,after}];
       });
       const geometryCompared=(original?.kind==='shape' || (starShapePath && original?.starGeometry)) &&
-        (actual.kind==='shape' || starShapePath) &&
+        (actual.kind==='shape' || starShapePath || snappedShape && Boolean(actual.freeNotesPolygon)) &&
         Array.isArray(original.points) && Array.isArray(actual.points);
       if (geometryCompared) {
         shapeComparison.comparedRecords++;
@@ -494,6 +532,27 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
           modelObject:record.modelObject,sample:index+1,before:sourceFactors[index],after:targetFactors[index]});
       }
     }
+    const plannedPath=pathPlans?.get(record.targetObjectId);
+    if (plannedPath) {
+      const points=actual.points??[];
+      let maxPosition=0,maxWidth=0;
+      for (const [index,[x,y]] of points.entries()) {
+        const at=index*3;
+        maxPosition=Math.max(maxPosition,Math.hypot(x-plannedPath[at],y-plannedPath[at+1]));
+        const width=actual.width*(actual.widthFactors?.[index]??1);
+        maxWidth=Math.max(maxWidth,Math.abs(width-plannedPath[at+2]));
+      }
+      if (points.length*3!==plannedPath.length || !(maxPosition<=0.001 && maxWidth<=0.001)) {
+        objectIssues.push({...record,sourcePage,reason:'回读的轮廓笔迹采样数、位置或线宽与导出计划不一致',
+          expectedPoints:plannedPath.length/3,actualPoints:points.length,maxPositionDeltaPt:maxPosition,maxWidthDeltaPt:maxWidth});
+      } else {
+        convertedPathComparison.matchedRecords++;
+        convertedPathComparison.comparedPoints+=points.length;
+        convertedPathComparison.maxPositionDeltaPt=Math.max(convertedPathComparison.maxPositionDeltaPt,maxPosition);
+        convertedPathComparison.maxWidthDeltaPt=Math.max(convertedPathComparison.maxWidthDeltaPt,maxWidth);
+      }
+    }
+    if (plannedPath) continue;
     const sourcePoints=original?.points?.length??null;
     const targetPoints=actual.points?.length??0;
     const nativeDashRoundTrip=target==='note' && model.sourceFormat==='note' &&
@@ -515,6 +574,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     const planned=plannedWidths.get(JSON.stringify([record.page,record.targetObjectId]));
     const comparableEncodedWidths=compareEncodedWidths && (!planned || planned.length===targetPoints);
     if (comparableEncodedWidths) strokeComparison.comparedEncodedWidthPoints+=targetPoints;
+    let largestEncodingDifference;
     for (const [i,[x,y]] of actual.points.entries()) {
       const [sourceX,sourceY]=original.points[i];
       const width=actual.width*(actual.widthFactors?.[i]??1);
@@ -528,6 +588,11 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         strokeComparison.maxEncodedWidthDeltaPt=encodingDelta;
         strokeComparison.maxEncodedWidthSample={...record,sourcePage,sample:i+1,expected,actual:width};
       }
+      // Ignore sub-millipoint serialization noise in the per-record warning.
+      if (comparableEncodedWidths && encodingDelta>0.001 &&
+          (!largestEncodingDifference || encodingDelta>largestEncodingDifference.deltaPt)) {
+        largestEncodingDifference={...record,sourcePage,sample:i+1,expected,actual:width,deltaPt:encodingDelta};
+      }
       if (strokeComparison.maxPositionDeltaPt===null || positionDelta>strokeComparison.maxPositionDeltaPt) {
         strokeComparison.maxPositionDeltaPt=positionDelta;
         strokeComparison.maxPositionSample={...record,sourcePage,sample:i+1,before:[sourceX,sourceY],after:[x,y]};
@@ -537,6 +602,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         strokeComparison.maxWidthSample={...record,sourcePage,sample:i+1,before:sourceWidth,after:width};
       }
     }
+    if (largestEncodingDifference) strokeComparison.encodedWidthDifferences.push(largestEncodingDifference);
   }
   if (Array.isArray(objectEncoding) && target!=='pdf' && target!=='marginpkg') {
     for (const [index,page] of restored.pages.entries()) for (const item of page.annotations) {
@@ -572,7 +638,11 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     ...(backgroundPages.length ? {pdfBackgroundReferencePages:backgroundPages} : {}),
     ...(verifiedPdfBackgroundPages.size ? {pdfBackgroundMappings:[...verifiedPdfBackgroundPages.values()]} : {}),
     ...(originalPdfVerifiedPages.length ? {originalPdfVerifiedPages} : {}),
+    ...(originalStandalonePdf ? {originalPdfBytesVerified:true} : {}),
+    ...(pdfPageGeometryVerifiedPages.length ? {pdfPageGeometryVerifiedPages} : {}),
+    ...(pdfPageRecordVerifiedPages.length ? {pdfPageRecordVerifiedPages} : {}),
     ...(packagedPdfVerifiedPages.length ? {packagedPdfVerifiedPages} : {}),
+    ...(convertedPathComparison.matchedRecords ? {convertedPathComparison} : {}),
     ...(trackedStrokes.some(item=>item.kind==='stroke') ? {strokeComparison} : {}),
     ...(trackedStrokes.some(item=>item.kind==='shape') ? {shapeComparison} : {}),
     ...(trackedObjects.some(item=>['text','image'].includes(item.kind)) ? {nativeObjectComparison} : {}),
@@ -585,7 +655,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     readbackRecordings:restored.recordings?.length??0};
 }
 
-// Object IDs are local to a source page. Only count a matching native recording.
+// Object IDs are local to a OneNote page. Only count a matching native recording.
 export function describeEmbeddedFiles(model,recordingEncoding=[],embeddedFileEncoding=[]) {
   const key=(page,id)=>JSON.stringify([page,id]);
   const traces=new Map(recordingEncoding.filter(t=>t.sourceObjectId!=null)
@@ -610,6 +680,7 @@ export function describeEmbeddedFiles(model,recordingEncoding=[],embeddedFileEnc
 export async function convert(file, target, options) {
   const state={source:sourceKind(file.name),target};
   try {
+    if(target==='onenote')throw Error('OneNote 仅支持显式调用实验性对象追加 API，通用转换和其他笔记格式写入尚未开放');
     return await runConversion(file,target,options,state);
   }
   catch (error) {
@@ -733,6 +804,11 @@ async function runConversion(file,target,options,state) {
     } else if (options?.editablePdf) {
       await liftPdfObjects(model,pdf,options);
     }
+  } else if (source === 'onenote') {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    model = file.name.toLowerCase().endsWith('.onepkg')
+      ? await importOneNotePackage(bytes, name)
+      : importOneNote(bytes, name);
   } else {
     const archive=await unzip(file);
     if (source==='freenotes') {
@@ -745,7 +821,9 @@ async function runConversion(file,target,options,state) {
       }
       model=await importFreeNotes(archive,name,{appearancePdf,appearanceBytes,preserveAllPdfPages,
         recoverErasedInk:options?.recoverErasedInk===true,preserveLegacyGlyphAppearance:target==='note',
-        preserveTextAppearance:target==='note' && options?.editableText!==true,
+        preserveTextAppearance:target==='pdf' || (target==='note' && options?.editableText!==true),
+        requireTapeTextureAppearance:target==='pdf',
+        preserveHighlighterAppearance:target==='pdf',
         textFallback:target==='note' && options?.editableText===true ? notabilityTextFallback : undefined,
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});
     } else if (source==='goodnotes') {
@@ -754,7 +832,20 @@ async function runConversion(file,target,options,state) {
       model = source==='starnote' ? await importStarNote(archive,name,{collectObjectFailures:true,collectPaperFailures:!!options?.appearancePdf}) : source==='marginpkg' ? await importMarginNote(archive, name, {linkedPdf:true,editable:['freenotes','note','goodnotes'].includes(target),collectAppearanceIssues:!!options?.appearancePdf}) : await adapters[source][0](archive, name);
     }
   }
+  if(source==='onenote' && model.sections) state.sections=model.sections;
   model.sourceFormat ??= source;
+  if (source==='onenote') {
+    state.oneNoteExportAnalysis=analyzeOneNoteExport(model);
+    // Notebook exporters already preserve PDF paper separately from editable objects.
+    for (const [index,page] of model.pages.entries()) {
+      if (!page.backgroundImages?.length) continue;
+      const originalBytes=await makePdf({...model,pages:[{...page,annotations:[],
+        edits:[],links:[],linkSource:undefined}],pageOrder:[1]});
+      const pdf=await readPdf(originalBytes);
+      model.pages[index]={...page,paper:{pdf,index:0,originalBytes},backgroundImages:undefined,
+        paperTemplate:undefined,paperBackgroundColor:undefined,paperBackgroundOpacity:undefined};
+    }
+  }
   state.pages=model.pages.length;
   if (model.marginAppearanceIssues?.length) {
     const issues=model.marginAppearanceIssues;
@@ -891,17 +982,17 @@ async function runConversion(file,target,options,state) {
   if(target==='note') {
     const editablePdf=source==='pdf' && !!options?.editablePdf;
     exportOptions={editablePdf,
-      editableText:source==='pdf' ? editablePdf : (sameFormat && options?.editableText!==false) || source==='marginpkg' ||
+      editableText:source==='pdf' ? editablePdf : (sameFormat && options?.editableText!==false) || ['onenote','marginpkg'].includes(source) ||
         (source==='starnote' ? options?.editableText!==false : options?.editableText===true),
       nativeTape:source==='starnote' && options?.nativeTape===true,
       includeRecordings:sameFormat ? options?.includeRecordings!==false : supportsNoteAudio(source) && options?.includeRecordings===true};
   } else if(target==='freenotes' && supportsNoteAudio(source,target)) {
     exportOptions={...(source==='starnote' ? options : {}),includeRecordings:options?.includeRecordings===true};
-  } else if(target==='marginpkg') exportOptions={title:name};
+  } else if(target==='marginpkg') exportOptions={title:name,nativeText:source==='onenote'};
   else if(target==='goodnotes' && sameFormat) exportOptions={...options,reuseSourceTape:true};
   else if(['hinote','starnote','goodnotes'].includes(target) ||
     (target==='freenotes' && ['goodnotes','starnote'].includes(source))) exportOptions=options;
-  const output=target==='pdf' ? await makePdfWithLinkReport(model) : await adapters[target][1](model,exportOptions);
+  const output=target==='pdf' ? await makePdfWithLinkReport(model,model.pageOrder,{verifyPages:true}) : await adapters[target][1](model,exportOptions);
   const appearancePages=output.appearancePages??model.appearancePages;
   const replacedPages=new Set(appearancePages?.map(({page})=>page));
   const sourceAnnotations=new Map(model.appearanceSourceAnnotations);
@@ -1029,7 +1120,7 @@ async function runConversion(file,target,options,state) {
   state.omittedLinks=output.omittedLinks??null;
   state.readbackVerification='failed';
   const readback=await verifyExportReadback(output.bytes??output,target,name,traceModel,objectEncoding,pdfBackgrounds,
-    output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources??new Map());
+    output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources??new Map(),model,output.pdfPageRecords,output.pathPlans);
   delete state.readbackVerification;
   const objectEncodingSummary=objectEncoding?.reduce((counts,{modelKind,targetObjects})=>{
     if (targetObjects.length) counts.sourceObjectsWithNativeRecords++;
@@ -1096,12 +1187,19 @@ async function runConversion(file,target,options,state) {
     ...(pdfBackgrounds ? {pdfBackgrounds} : {}),
     visualPreservation:'not-compared',readbackVerification:readback,appVerification:'not-tested',
     editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'}, warnings};
+  if (readback.originalPdfBytesVerified) {
+    report.pdfByteVerification={reference:source==='pdf'?'source-pdf':'companion-pdf',status:'identical'};
+  }
   const details=[
     '转换模型对象 '+total+' 个（笔迹 '+modelObjects.stroke+'、文本 '+modelObjects.text+'、图片 '+modelObjects.image+'、图形 '+modelObjects.shape+'）',
     (encodedObjects===null?'原生对象 '+nativeTotal+' 个':'原生对象写入 '+encodedObjects+' 条记录（含拆分）')+(flattened>0?'，完整合入 PDF 底图 '+flattened+' 个':'')+(partlyFlattenedObjects?'，另有 '+partlyFlattenedObjects+' 个对象部分保留在 PDF 底图':''),
     (state.unidentifiedObjects==null?'未识别对象未全面统计':'未识别对象 '+state.unidentifiedObjects+' 个')+'。视觉效果及选择、擦除和编辑能力未完成实际软件验证',
     '输出已重新解析并核对 '+readback.pages+' 页的页面尺寸，回读模型对象 '+readback.modelObjects+' 个',
   ];
+  if (report.pdfByteVerification) details.push(source==='pdf'
+    ? '导出 PDF 与输入 PDF 字节一致' : '导出 PDF 与配套 PDF 字节一致');
+  if (readback.pdfPageRecordVerifiedPages) details.push('回读核对 '+readback.pdfPageRecordVerifiedPages.length+' 页的 PDF 页序与内容流引用');
+  if (readback.pdfPageGeometryVerifiedPages) details.push('回读核对 '+readback.pdfPageGeometryVerifiedPages.length+' 页的 PDF 底图裁切框和旋转');
   if (readback.readbackObjectKinds) details.push('回读对象分类：笔迹 '+readback.readbackObjectKinds.stroke+'、文本 '+readback.readbackObjectKinds.text+'、图片 '+readback.readbackObjectKinds.image+'、图形 '+readback.readbackObjectKinds.shape);
   if (readback.readbackRecordings) details.push('回读录音 '+readback.readbackRecordings+' 段');
   if (rasterizedSvgObjects) details.push(rasterizedSvgObjects+' 个 StarNote SVG 对象已按位图保留，路径无法单独编辑，详见报告');
@@ -1110,6 +1208,8 @@ async function runConversion(file,target,options,state) {
   const unverifiedClientFiles=embeddedFiles.filter(file=>file.status==='exported' && file.clientVisible==='unverified');
   if (unverifiedClientFiles.length) warnings.push(unverifiedClientFiles.length+' 项附件已写入目标归档并可由 NoteDesk 回读，目标客户端页面内的原生附件显示尚未验证');
   if (readback.pdfBackgroundReferencePages) details.push('回读确认 '+readback.pdfBackgroundReferencePages.length+' 页有有效的 PDF 底图引用');
+  const outlines=readback.convertedPathComparison;
+  if (outlines) details.push('按导出计划核对 '+outlines.matchedRecords+' 条轮廓笔迹的 '+outlines.comparedPoints+' 个采样点');
   const comparison=readback.strokeComparison;
   if (comparison?.comparedPoints) {
     const formatDelta=value=>value>0 && value<0.000001?'<0.000001':String(Number(value.toFixed(6)));

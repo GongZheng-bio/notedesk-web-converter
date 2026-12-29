@@ -1,7 +1,7 @@
 import {wellnoteStatus} from './wellnote.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {english} from './language.js';
-import {inputFormats as formats, supportsNoteAudio, defaultTarget, sourceKind, targets, outputName} from './formats.js';
+import {inputFormats as formats, inputExtensions, supportsNoteAudio, defaultTarget, sourceKind, targets, outputName} from './formats.js';
 
 const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
@@ -104,7 +104,7 @@ $('language').addEventListener('click', () => {
   history.replaceState(history.state, '', url);
 });
 
-input.accept = [...Object.keys(formats),'wellnote'].map(extension => '.' + extension).join(',');
+input.accept = inputExtensions.map(extension => '.' + extension).join(',');
 for (const button of targetButtons) {
   button.addEventListener('click', () => chooseDestination(button.dataset.format));
 }
@@ -122,6 +122,8 @@ function chooseDestination(target) {
 }
 
 // A mixed queue uses each source's default until the user chooses a batch override.
+let hiNoteOverride;
+editableHiNote.addEventListener('change',()=>{hiNoteOverride=editableHiNote.checked;});
 function updateActions() {
   $('queue').hidden = queue.length === 0;
   $('starnote-export-hint').hidden = !queue.some(row => row.target === 'starnote');
@@ -134,9 +136,14 @@ function updateActions() {
   $('audio-option').hidden=!queue.some(row=>supportsNoteAudio(row.kind,row.target));
   $('pdf-option').hidden=!queue.some(row=>row.kind==='pdf' && row.target && row.target!=='starnote');
   $('pdf-layout-option').hidden=$('pdf-option').hidden || !editablePdf.checked;
-  $('hinote-option').hidden=!queue.some(row=>row.target==='hinote');
+  const huaweiRows=queue.filter(row=>row.target==='hinote');
+  $('hinote-option').hidden=!huaweiRows.length;
+  if(!queue.length) hiNoteOverride=undefined;
+  const oneCount=huaweiRows.filter(row=>row.kind==='onenote').length;
+  editableHiNote.indeterminate=hiNoteOverride===undefined && oneCount>0 && oneCount<huaweiRows.length;
+  editableHiNote.checked=hiNoteOverride ?? (oneCount>0 && oneCount===huaweiRows.length);
   editableHiNote.disabled=preservePdfText.disabled=editablePdf.disabled=nativeTape.disabled=noteAudio.disabled=noteText.disabled=vectorShapes.disabled=batchBusy;
-  $('note-option').hidden=!queue.some(row=>row.target==='note' && row.kind!=='pdf');
+  $('note-option').hidden=!queue.some(row=>row.target==='note' && !['pdf','onenote'].includes(row.kind));
   $('vector-option').hidden = !queue.some(row=>row.kind==='goodnotes' && row.target==='freenotes');
   $('photo-option').hidden = !queue.some(row => row.target === 'goodnotes');
   $('appearance-option').hidden = !queue.some(row => row.kind==='freenotes' && row.target==='goodnotes');
@@ -302,7 +309,7 @@ $('convert').addEventListener('click', async () => {
     showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
     updateRow(row, '转换中…');
     try {
-      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.appearanceInput && !row.appearanceInput.hidden ? row.appearancePdf.files[0] : undefined,preserveAllPdfPages:row.preserveAllPdfPages?.checked===true && Boolean(row.appearancePdf.files.length),recoverErasedInk:row.recoverErasedInk?.checked===true,editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.appearanceInput && !row.appearanceInput.hidden ? row.appearancePdf.files[0] : undefined,preserveAllPdfPages:row.preserveAllPdfPages?.checked===true && Boolean(row.appearancePdf.files.length),recoverErasedInk:row.recoverErasedInk?.checked===true,editableHiNote:hiNoteOverride,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
       if (run !== generation) return;
       const name = outputName(row.file.name, row.target, used);
       const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});

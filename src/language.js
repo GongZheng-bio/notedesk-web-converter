@@ -6,6 +6,7 @@ const phrases = new Map(Object.entries({
   '已识别 Wellnote，暂不支持直接转换。请从 Wellnote 导出含批注的 PDF，再添加 PDF。':'Wellnote detected. Direct conversion is unavailable. Export a PDF with annotations from Wellnote and add the PDF here.',
   '检测到多个 Goodnotes 笔记目录，请分别导出每本笔记后再转换。':'Multiple Goodnotes folders found. Export each notebook separately and try again.',
   '未找到完整的 Goodnotes 页面索引，请从 Goodnotes 重新导出单本 .goodnotes 文件。':'Missing Goodnotes page indexes. Export a single notebook from Goodnotes as a .goodnotes file and try again.',
+  'OneNote（实验） · 待转换':'OneNote (experimental) · Ready',
   '华为笔记 · 待转换':'Huawei Notes · Ready',
   '华为文字的字体和换行可能变化':'Fonts and wrapping may change.',
   '喷枪、铅笔或特殊笔刷以近似笔迹呈现':'Airbrush, pencil and special brushes are approximated.',
@@ -97,6 +98,12 @@ function detail(value) {
   if (unknown) return unknown[1] + ' unrecognized objects. Appearance, selection, erasing and editing have not been verified in the target app.';
   const readback = value.match(/^输出已重新解析并核对 (\d+) 页的页面尺寸，回读模型对象 (\d+) 个$/);
   if (readback) return 'Re-imported output, checked dimensions for ' + readback[1] + ' pages and read ' + readback[2] + ' model objects.';
+  if (value==='导出 PDF 与输入 PDF 字节一致') return 'The exported PDF is byte-for-byte identical to the source PDF.';
+  if (value==='导出 PDF 与配套 PDF 字节一致') return 'The exported PDF is byte-for-byte identical to the companion PDF.';
+  const pdfRecords=value.match(/^回读核对 (\d+) 页的 PDF 页序与内容流引用$/);
+  if (pdfRecords) return 'Checked PDF page order and content stream references for '+pdfRecords[1]+' pages.';
+  const pdfPaperGeometry=value.match(/^回读核对 (\d+) 页的 PDF 底图裁切框和旋转$/);
+  if (pdfPaperGeometry) return 'Checked PDF background crop boxes and rotation for '+pdfPaperGeometry[1]+' pages.';
   const strokes = value.match(/^按页核对 (\d+) 条笔迹记录$/);
   if (strokes) return 'Matched ' + strokes[1] + ' stroke records by page.';
   const backgroundReferences = value.match(/^回读确认 ([0-9]+) 页有有效的 PDF 底图引用$/);
@@ -105,6 +112,10 @@ function detail(value) {
   if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum width difference ' + comparison[4] + ' pt, including width adjustments.';
   const encodedWidths = value.match(/^按导出计划核对 ([0-9]+) 个采样点的编码线宽，最大偏差 ([<0-9.]+) pt$/);
   if (encodedWidths) return 'Checked encoded widths at '+encodedWidths[1]+' sample points against the export plan. Maximum difference '+encodedWidths[2]+' pt.';
+  const outlines=value.match(/^按导出计划核对 ([0-9]+) 条轮廓笔迹的 ([0-9]+) 个采样点$/);
+  if (outlines) return 'Checked '+outlines[2]+' samples across '+outlines[1]+' outline strokes against the export plan.';
+  const widthMismatches=value.match(/^回读发现 ([0-9]+) 条笔迹的实际线宽与导出计划不同，详见报告$/);
+  if (widthMismatches) return 'Readback found '+widthMismatches[1]+' strokes with widths that differ from the export plan. See the report.';
   const minimum = value.match(/^(\d+) 个笔迹对象的 (\d+) 个极细采样点由 ([\d.–]+) pt 调至 ([\d.–]+) pt，详见报告$/);
   if (minimum) return minimum[2] + ' very fine sample points across ' + minimum[1] + ' strokes changed from ' + minimum[3] + ' pt to ' + minimum[4] + ' pt.';
   const visibility = value.match(/^([0-9]+) 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告$/);

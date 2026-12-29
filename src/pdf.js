@@ -1,8 +1,8 @@
 import {jpeg2000Size} from './image-size.js';
 import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
 import {canvasTextFont,drawRichText} from './text-render.js';
-import {drawEllipsePath,closePath,fillAndStroke,setFillingColor,setStrokingColor,setLineWidth,setGraphicsState,PDFContentStream} from './vendor/pdf-lib.mjs';
-import {PDFDocument, PDFPage, PDFObjectCopier, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFNumber, PDFNull, PDFOperator, PDFRawStream, PDFRef, rgb, LineCapStyle, degrees, StandardFonts, drawImage, decodePDFRawStream, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject} from './vendor/pdf-lib.mjs';
+import {drawEllipsePath,clip,endPath,rectangle,closePath,fillAndStroke,setFillingColor,setStrokingColor,setLineWidth,setGraphicsState,PDFContentStream} from './vendor/pdf-lib.mjs';
+import {PDFDocument, PDFPage, PDFObjectCopier, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFNumber, PDFNull, PDFOperator, PDFRawStream, PDFRef, rgb, LineCapStyle, degrees, StandardFonts, decodePDFRawStream, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject} from './vendor/pdf-lib.mjs';
 
 // The page's resources and the catalog must reference the same layer objects.
 // Use a fresh copier for each page so repeated pages still have independent
@@ -724,17 +724,25 @@ export function originalPdfForPages(pages) {
     ? first.originalBytes : null;
 }
 
-export async function makePdfWithLinkReport(model, pages = model.pageOrder) {
-  const stats={omitted:0,byPage:pages.map(()=>0)};
-  const bytes=await makePdf(model,pages,1,stats);
-  const omittedPageLinks=stats.byPage.flatMap((count,index)=>count ? [{page:index+1,count}] : []);
-  const warnings=stats.omitted ? [stats.omitted+' 条页面跳转链接未随笔记导出'] : [];
-  return {bytes,omittedLinks:stats.omitted,omittedPageLinks,warnings};
+// Object references are stable across pdf-lib's save and load.
+export function pdfPageRecord(page) {
+  const contents=page.node.Contents();
+  return {pageRef:String(page.ref),contents:(contents instanceof PDFArray ? contents.asArray() :
+    contents ? [page.node.get(PDFName.of('Contents'))] : []).map(String)};
 }
 
-export async function makePdf(model, pages = model.pageOrder, outputScale = 1, linkStats) {
+export async function makePdfWithLinkReport(model, pages = model.pageOrder, {verifyPages=false} = {}) {
+  const stats={omitted:0,byPage:pages.map(()=>0)};
+  const pdfPageRecords=verifyPages ? [] : undefined;
+  const bytes=await makePdf(model,pages,1,stats,pdfPageRecords);
+  const omittedPageLinks=stats.byPage.flatMap((count,index)=>count ? [{page:index+1,count}] : []);
+  const warnings=stats.omitted ? [stats.omitted+' 条页面跳转链接未随笔记导出'] : [];
+  return {bytes,omittedLinks:stats.omitted,omittedPageLinks,warnings,pdfPageRecords};
+}
+
+export function reusableOriginalPdf(model, pages = model.pageOrder) {
   const original = model.pages[0]?.paper?.pdf;
-  if (outputScale === 1 && model.originalPdf && original &&
+  if (model.originalPdf && original &&
       model.pages[0].paper.originalBytes === model.originalPdf && pages.length === original.getPageCount() &&
       pages.every((number,index)=>{
         const page = model.pages[number-1];
@@ -743,6 +751,33 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
           !page.paperTemplate && !page.paperBackgroundColor && !page.backgroundImages?.length &&
           pageSize(original.getPage(index)).every((size,axis)=>Math.abs(size-page.size[axis])<1e-7);
       })) return model.originalPdf;
+  return null;
+}
+
+function paperScale(page, source) {
+  const [width,height]=pageSize(source);
+  const swapped=Math.abs(source.getRotation().angle%180)===90;
+  const sx=page.size[swapped?1:0]/(swapped?height:width);
+  const sy=page.size[swapped?0:1]/(swapped?width:height);
+  return Math.abs(sx-1)>1e-7 || Math.abs(sy-1)>1e-7 ? [sx,sy] : null;
+}
+
+export function matchesPdfPaperGeometry(page, actual) {
+  const source=page.paper.pdf.getPage(page.paper.index);
+  if ((source.getRotation().angle-actual.getRotation().angle)%360!==0) return false;
+  // Template resizing uses pdf-lib's setSize rules instead of scaling the paper.
+  if (page.paper.preserveTemplateScale) return null;
+  const [sx,sy]=paperScale(page,source)??[1,1];
+  return ['MediaBox','CropBox'].every(name=>{
+    const before=source['get'+name](), after=actual['get'+name]();
+    return ['x','y','width','height'].every(key=>
+      Math.abs(before[key]*(['x','width'].includes(key)?sx:sy)-after[key])<=0.02);
+  });
+}
+
+export async function makePdf(model, pages = model.pageOrder, outputScale = 1, linkStats, pdfPageRecords) {
+  const originalBytes=outputScale===1 ? reusableOriginalPdf(model,pages) : null;
+  if (originalBytes) return originalBytes;
   const pdf = await PDFDocument.create();
   const copiesByDocument = new Map();
   const linkTargetsByDocument = new Map();
@@ -766,14 +801,11 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
       copiesByDocument.get(source).push({original,output,pageNumber});
       // Some native paper assets use a different unit size from their page.
       // Bring the artwork and page boxes into the same space as the objects.
-      const [width, height] = pageSize(output);
-      const swapped = Math.abs(output.getRotation().angle % 180) === 90;
-      const sx = page.size[swapped ? 1 : 0] / (swapped ? height : width);
-      const sy = page.size[swapped ? 0 : 1] / (swapped ? width : height);
       if (page.paper.preserveTemplateScale) {
         output.setSize(...page.size);
-      } else if (Math.abs(sx-1) > 1e-7 || Math.abs(sy-1) > 1e-7) {
-        scalePage(output,sx,sy);
+      } else {
+        const scale=paperScale(page,output);
+        if (scale) scalePage(output,...scale);
       }
     }
     const linkSource=page.linkSource ?? page.paper?.linkSource;
@@ -792,6 +824,19 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
     const rgbHex = hex => rgb(...hex.slice(1).match(/../g).map(n => parseInt(n,16)/255));
     if (page.paperBackgroundColor) {
       output.drawRectangle({x,y,width,height,color:rgbHex(page.paperBackgroundColor),opacity:page.paperBackgroundOpacity});
+    }
+    if (page.paperTemplate==='onenote-ruled') {
+      const [w,h]=page.size,step=page.paperSpacing;
+      const first=page.paperFirstLine??6*step;
+      if(!Number.isFinite(step) || !(step>0) || h/step>10000 || !Number.isFinite(first))
+        throw objectFailure(pageNumber,'纸张模板','横线间距或起始位置无效');
+      const color=rgbHex(page.paperLineColor??'#caebfd');
+      // Skip off-page lines without spending time traversing an invisible range.
+      const start=first<0 ? ((first%step)+step)%step : first;
+      for(let row=start;row<h;row+=step)
+        output.drawLine({start:point([0,row]),end:point([w,row]),thickness:.5,color});
+      const margin=page.paperMargin;
+      if(margin>0 && margin<w) output.drawLine({start:point([margin,0]),end:point([margin,h]),thickness:.5,color:rgbHex(page.paperMarginColor??'#ff5050')});
     }
     if (page.paperTemplate === 'notability-legacy-grid') {
       const [pageWidth, pageHeight] = page.size;
@@ -863,8 +908,10 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
       }
     }
     const entries=page.annotations.entries();
-    const ordered=(model.sourceFormat==='starnote' || model.sourceFormat==='goodnotes') && page.annotations.some(a=>a.behindContent)
+    const foreground=(model.sourceFormat==='starnote' || model.sourceFormat==='goodnotes') && page.annotations.some(a=>a.behindContent)
       ? Array.from(entries).sort(([,a],[,b])=>Number(!!b.behindContent)-Number(!!a.behindContent)) : entries;
+    const ordered=page.backgroundImages?.length
+      ? [...page.backgroundImages.map((item,index)=>[index,item]),...foreground] : foreground;
     for (const [index,item] of ordered) {
       try {
         for (const ink of displayPaths(item)) {
@@ -943,7 +990,20 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
                 const image=await embedPicture(pdf,ink.bytes);
                 const placement={...position([left,bottom]),
                   width:(right-left)*dx,height:(bottom-top)*dy,rotate,opacity:ink.opacity??1};
-                if (image.imageRef) output.pushOperators(...drawImage(output.node.newXObject('Image',image.imageRef),{...placement,xSkew:degrees(0),ySkew:degrees(0)}));
+                if (image.imageRef) {
+                  const {x,y,width,height,opacity}=placement;
+                  const theta=rotate.angle*Math.PI/180;
+                  const cos=Math.cos(theta), sin=Math.sin(theta);
+                  const name=output.node.newXObject('Image',image.imageRef);
+                  output.pushOperators(pushGraphicsState(),
+                    concatTransformationMatrix(width*cos,width*sin,-height*sin,height*cos,x,y),
+                    rectangle(0,0,1,1),clip(),endPath());
+                  if (opacity!==1) {
+                    const state=output.node.newExtGState('ImageOpacity',pdf.context.obj({Type:'ExtGState',ca:opacity}));
+                    output.pushOperators(setGraphicsState(state));
+                  }
+                  output.pushOperators(drawObject(name),popGraphicsState());
+                }
                 else {
                   await image.embed();
                   output.drawImage(image,placement);
@@ -1112,5 +1172,6 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
         {Dest:[dest.ref,'FitR',...box(dest,link.area)]})});
     outputs[i].node.addAnnot(pdf.context.register(annot));
   }
+  if (pdfPageRecords) pdfPageRecords.push(...pdf.getPages().map(pdfPageRecord));
   return pdf.save();
 }

@@ -30,7 +30,7 @@ function readTextSpans(html,item,textScale) {
     const match=spans.exec(wrapper[2]);
     if (!match) throw unsupported();
     const [,face,size,css,value]=match;
-    const style=css.match(/^font-size:([\d.e+-]+)px;(?:font-family:[^;]+;)?color:#([\da-f]{8});(font-weight:bold;)?(font-style:italic;)?(?:text-decoration:(underline line-through|underline|line-through);)?$/i);
+    const style=css.match(/^font-size:([\d.e+-]+)px;(?:font-family:[^;]+;)?color:#([\da-f]{8});(font-weight:bold;)?(font-style:italic;)?(?:text-decoration:(underline line-through|underline|line-through);)?(?:background-color:(#[\da-f]{6});)?$/i);
     const fontSize=Number(size)*textScale;
     if (!style || Number(size)!==Number(style[1]) ||
         !Number.isFinite(fontSize) || fontSize<=0) throw unsupported();
@@ -40,7 +40,8 @@ function readTextSpans(html,item,textScale) {
     const decoration=style[5]?.toLowerCase().split(' ')??[];
     const properties={fontKey:unescape(face),fontSize,color:hexColor(tint&0xffffff),opacity:alpha(tint),
       bold:!!style[3],italic:!!style[4],
-      underline:decoration.includes('underline'),strikethrough:decoration.includes('line-through')};
+      underline:decoration.includes('underline'),strikethrough:decoration.includes('line-through'),
+      ...(style[6] ? {highlightColor:style[6].toLowerCase()} : {})};
     const differences=Object.fromEntries(Object.entries(properties).filter(([key,value])=>{
       const base=item[key]??false;
       return key==='fontSize' ? Math.abs(base-value)>1e-7 : base!==value;

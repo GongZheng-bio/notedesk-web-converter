@@ -47,7 +47,7 @@ function tagRecord(item,id,page,key,time) {
 
 function canEncodeText(item) {
   const {text,rect,fontKey,fontSize}=item;
-  if (hasCharacterHighlight(item)) return false;
+  if (item.highlightColor!=null && !/^#[0-9a-f]{6}$/i.test(item.highlightColor)) return false;
   const opacity=item.opacity??1, inkColor=item.color??'#000000';
   return Boolean(text && rect?.length===4 && rect.every(v=>Number.isFinite(v) && Math.abs(v*units)<1e7) &&
     rect[0]<rect[2] && rect[1]<rect[3] && Number.isFinite(fontSize) && fontSize>0 &&
@@ -77,6 +77,7 @@ function textRecord(item,id,page,key,time) {
     if(part.italic) css.push('font-style:italic');
     const decoration=[part.underline&&'underline',part.strikethrough&&'line-through'].filter(Boolean);
     if(decoration.length) css.push('text-decoration:'+decoration.join(' '));
+    if(part.highlightColor) css.push('background-color:'+part.highlightColor);
     spans.push('<font face="'+escapeText(face)+'" data-size="'+size+'px" style="'+escapeText(css.join(';'))+';">'+
       escapeText(value).replaceAll('\n','<br>')+'</font>');
   }
@@ -113,8 +114,13 @@ function polygonRecord(item,id,page,time) {
     j===i || j===(i+1)%n || orientation*(dx*(y-vertices[i][1])-dy*(x-vertices[i][0]))>0))) return;
   let type={3:'triangle',5:'pentagon',6:'hexagon'}[n];
   if (n===4) {
-    if (!turns.every(t=>Math.abs(t)>1-1e-12)) return;
-    type=Math.abs(distance(vertices[0],vertices[1])-distance(vertices[1],vertices[2]))<1e-7?'square':'rectangle';
+    const equalSides=Math.abs(distance(vertices[0],vertices[1])-distance(vertices[1],vertices[2]))<
+      (item.oneNoteNativePolygon?1e-4:1e-7);
+    if (turns.every(t=>Math.abs(t)>1-1e-12)) type=equalSides?'square':'rectangle';
+    else if (item.oneNoteNativePolygon && Math.hypot(edges[0][0]+edges[2][0],edges[0][1]+edges[2][1])<1e-4 &&
+        Math.hypot(edges[1][0]+edges[3][0],edges[1][1]+edges[3][1])<1e-4) {
+      type=equalSides?'rhombus':'parallelogram';
+    } else return;
   }
   if (item.starGeometry && item.starGeometry!==type &&
       !(['rectangle','square'].includes(type) && ['rectangle','square'].includes(item.starGeometry))) return;
@@ -415,7 +421,8 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
   const paintingOrder=[...underlay,...foreground];
   const requiresPdf=new Set();
   for (const [i,item] of page.annotations.entries()) {
-    if (!canDrawOnPdf(item) || canEncodeInk(item,sourceFormat) || (item.kind==='image' && pictureExtension(item) && canEncodePicture(item))) continue;
+    if (!canDrawOnPdf(item) || canEncodeInk(item,sourceFormat) || (item.kind==='text' && canEncodeText(item)) ||
+        (item.kind==='image' && pictureExtension(item) && canEncodePicture(item))) continue;
     if (!shapeRecord(item,'','',0,sourceFormat,'')) {
       requiresPdf.add(i);
     }

@@ -832,9 +832,11 @@ function goodNotesBrushChange(source, trace, format) {
 }
 
 // Schema 35 drawing objects have a normalized outline and an editable
-// empty caption. Other source formats keep their existing export path.
-function encodeStarShape(ink,author,index,id) {
-  const primitive=starPrimitive(ink,p=>p);
+// empty caption.
+function encodeNativeOutline(ink,author,index,id) {
+  const primitive=ink.oneNoteNativePolygon && ink.kind==='shape'
+    ? {kind:'polygon',geometry:{points:ink.points},bounds:ink.points}
+    : starPrimitive(ink,p=>p);
   if(!primitive || primitive.kind==='line') return;
   const {kind,geometry,bounds}=primitive;
   const [x,y]=[0,1].map(i=>Math.min(...bounds.map(p=>p[i])));
@@ -989,6 +991,8 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     (!item.goodnotesOutline.caption || pairedCaptions.has(item));
   const reusableFill=item=>model.sourceFormat==='goodnotes' && item.kind==='shape' &&
     item.goodnotesFill?.signature===outlineSignature(item);
+  const oneNoteOutline=item=>model.sourceFormat==='onenote' && item.oneNoteNativePolygon && item.kind==='shape' &&
+    item.closed && item.opacity===1 && item.width>0 && !item.fillOpacity;
   function encodeObject(item, indexOnPage, bytes, targetObjectId) {
     if (reusableFill(item)) {
       const version=join([f(1,2),f(2,indexOnPage+1)]);
@@ -996,6 +1000,12 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
       const shape=join([f(1,targetObjectId),...item.goodnotesFill.fields,f(15,version),f(18,24)]);
       nativeShapes++;
       return {record:join([packet(header),packet(f(9,shape))]),kind:'shape',nativeFillReused:true};
+    }
+    if (oneNoteOutline(item)) {
+      const record=encodeNativeOutline(item,author,indexOnPage,targetObjectId);
+      if (!record) throw Error('OneNote 图形尺寸无法写入 Goodnotes');
+      nativeShapes++;
+      return {record,kind:'shape'};
     }
     if (reusableOutline(item)) {
       const version=join([f(1,2),f(2,indexOnPage+1)]);
@@ -1009,7 +1019,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     if (item.kind === 'text') return {record:encodeText(item,author,indexOnPage,targetObjectId),kind:'text'};
     if (item.kind === 'stroke') {
       if(nativeGeometry && model.sourceFormat==='starnote' && item.starGeometry) {
-        const shape=encodeStarShape(item,author,indexOnPage,targetObjectId);
+        const shape=encodeNativeOutline(item,author,indexOnPage,targetObjectId);
         if(shape) { nativeShapes++; return {record:shape,kind:'shape'}; }
       }
       return encodeInk(item,author,indexOnPage,targetObjectId,model.sourceFormat);
@@ -1076,7 +1086,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     return boundsCache.get(item);
   };
   const canWriteNative=item=>{
-    if (item.kind==='shape') return reusableOutline(item)||reusableFill(item);
+    if (item.kind==='shape') return reusableOutline(item)||reusableFill(item)||oneNoteOutline(item);
     if (pairedOutlines.has(item)) return true;
     if (item.kind==='image') return item.bytes?.length>0 && (item.opacity??1)===1;
     if (item.kind==='text') return item.text.length>0 && Number.isFinite(item.fontSize) && (item.opacity??1)===1 &&

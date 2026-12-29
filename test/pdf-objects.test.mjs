@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {deflateSync,inflateSync} from 'node:zlib';
-import {PDFDocument,PDFName,degrees,rgb,decodePDFRawStream} from '../src/vendor/pdf-lib.mjs';
+import {PDFArray,PDFDocument,PDFName,degrees,rgb,decodePDFRawStream} from '../src/vendor/pdf-lib.mjs';
 import {convert} from '../src/converter.js';
 import {isBlankPdfContent,makePdf,readPdf,samePdfPage} from '../src/pdf.js';
 import {documentModel,sheet} from '../src/model.js';
@@ -47,7 +47,7 @@ test('PDF backgrounds retain 16-bit PNG samples and the embedded color profile',
   const png=(compressed,icc=deflateSync(profile))=>Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',header),
     chunk('iCCP',Buffer.concat([Buffer.from([82,71,66,0,0]),icc])),
     chunk('IDAT',compressed.subarray(0,4)),chunk('IDAT',compressed.subarray(4)),chunk('IEND',Buffer.alloc(0))]);
-  const picture={kind:'image',bytes:png(deflateSync(row)),rect:[5,5,40,40]};
+  const picture={kind:'image',bytes:png(deflateSync(row)),rect:[5,5,40,40],opacity:.4};
   const model=documentModel('Image',[sheet([60,60],null,[picture])]);
   const pdf=await readPdf(await makePdf(model));
   const images=pdf.getPage(0).node.Resources().lookup(PDFName.of('XObject'));
@@ -59,6 +59,12 @@ test('PDF backgrounds retain 16-bit PNG samples and the embedded color profile',
   const colors=image.dict.lookup(PDFName.of('ColorSpace'));
   assert.equal(colors.get(0).toString(),'/ICCBased');
   assert.deepEqual(inflateSync(colors.lookup(1).getContents()),profile);
+  const page=pdf.getPage(0), contents=page.node.Contents();
+  const streams=contents instanceof PDFArray ? contents.asArray().map(ref=>pdf.context.lookup(ref)) : [contents];
+  const operators=streams.map(stream=>new TextDecoder().decode(decodePDFRawStream(stream).decode())).join('');
+  assert.match(operators,/0 0 1 1 re\s+W\s+n\s+\/ImageOpacity-\d+ gs/);
+  const states=page.node.Resources().lookup(PDFName.of('ExtGState'));
+  assert.equal(states.lookup(states.keys()[0]).lookup(PDFName.of('ca')).asNumber(),.4);
   const invalidFilter=Buffer.from(row);
   invalidFilter[0]=5;
   for (const compressed of [Buffer.from([1,2,3]),deflateSync(row.subarray(0,6)),deflateSync(invalidFilter)]) {

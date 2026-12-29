@@ -1,9 +1,11 @@
 export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', freenotes: '自由笔记', marginpkg: 'MarginNote（实验）', hinote:'华为笔记（实验）', starnote:'StarNote（实验）'};
-export const inputFormats = formats;
+export const experimentalFormats = {onenote:'OneNote（实验）'};
+export const inputFormats = {...formats, ...experimentalFormats};
+export const inputExtensions = [...Object.keys(formats),'one','onepkg','wellnote'];
 export const supportsNoteAudio = (kind,target='note') => target==='note'
-  ? ['freenotes','hinote','starnote'].includes(kind)
-  : target==='freenotes' && ['note','hinote','starnote'].includes(kind);
-export const preferredTarget = {hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes', marginpkg:'goodnotes',starnote:'goodnotes'};
+  ? ['freenotes','hinote','starnote','onenote'].includes(kind)
+  : target==='freenotes' && ['note','hinote','starnote','onenote'].includes(kind);
+export const preferredTarget = {onenote:'goodnotes', hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes', marginpkg:'goodnotes',starnote:'goodnotes'};
 export function defaultTarget(kind, selectedTarget) {
   if (!kind) return '';
   const target = selectedTarget ?? preferredTarget[kind];
@@ -11,9 +13,15 @@ export function defaultTarget(kind, selectedTarget) {
 }
 export function sourceKind(name) {
   const extension = name.split('.').pop().toLowerCase();
-  return name.includes('.') && extension!=='note' && Object.hasOwn(inputFormats, extension) ? extension : null;
+  return name.includes('.') && ['one','onepkg'].includes(extension) ? 'onenote' : name.includes('.') && extension!=='note' && Object.hasOwn(formats, extension) ? extension : null;
 }
-export function targets(kind) { return Object.keys(inputFormats).filter(target => target !== kind); }
+export function targets(kind) { return Object.keys(formats).filter(target => target !== kind); }
+
+export const formatCapabilities = Object.freeze({
+  onenote: Object.freeze({import:true,export:false,nativeRoundTrip:false,editableModel:true,experimental:true,
+    nativeTextAppend:true,nativeInkAppend:true,nativeImages:false,nativeDelete:false,
+    nativePageCreation:false,packageWrite:false,clientVerified:false}),
+});
 
 export function outputName(name, target, used) {
   const dot = name.lastIndexOf('.');

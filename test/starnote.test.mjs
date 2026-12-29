@@ -1187,6 +1187,21 @@ test('StarNote preserves a fullwidth period stored in a native rich-text span',a
   await assert.rejects(importStarNote(archive('.Different'),'Punctuation'),/内容不一致/);
 });
 
+test('OneNote to StarNote retains editable character highlights in overlapping text boxes',async()=>{
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const text={kind:'text',text:'甲😀乙',fontSize:12,fontKey:'Arial',color:'#101010',rect:[15,20,120,40]};
+  const marked={...text,rect:[15,35,120,55],runs:[{start:1,end:3,highlightColor:'#ffcc00',bold:true}]};
+  const doc=documentModel('Character highlight',[sheet([200,200],null,[text,marked])]);
+  doc.sourceFormat='onenote';
+  const out=await exportStarNote(doc);
+  assert.equal(out.nativeText,2);
+  assert.equal(out.flattenedObjects,0);
+  const actual=(await importStarNote(await unzip(out.bytes),doc.name)).pages[0].annotations;
+  assert.deepEqual(actual.map(item=>item.text),[text.text,marked.text]);
+  assert.deepEqual(actual.map(item=>item.runs),[undefined,marked.runs]);
+  assert.deepEqual(out.objectEncoding.map(row=>row.targetObjects[0].targetObjectId),actual.map(item=>item.sourceId));
+});
+
 test('StarNote keeps a distant editable text box above a PDF fallback without changing paint order',async()=>{
   const {exportStarNote}=await import('../src/starnote-export.js');
   const {stroke}=await import('../src/model.js');

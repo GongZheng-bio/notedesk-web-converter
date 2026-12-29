@@ -658,14 +658,15 @@ function keyedArchive(build,key) {
 // tape indices and sensor arrays count only the remaining freehand curves.
 function nativeDrawingShape(ink,scale,top,pageWidth) {
   const filled=ink.kind==='shape';
-  if(filled && (!ink.closed || !(ink.fillOpacity>0) || ink.path || ink.blend || ink.shadow || ink.behindContent ||
+  const polygon=filled && (ink.oneNoteNativePolygon===true || ink.fillOpacity>0);
+  if(filled && (!ink.closed || !polygon || ink.path || ink.blend || ink.shadow || ink.behindContent ||
       (ink.line && ink.line!=='solid'))) return;
   if(filled && (!Number.isFinite(ink.width) || ink.width<0 || !/^#[0-9a-f]{6}$/i.test(ink.color) ||
       !Number.isFinite(ink.opacity) || ink.opacity<0 || ink.opacity>1 ||
       (ink.fillOpacity>0 && (ink.fillOpacity>1 || !/^#[0-9a-f]{6}$/i.test(ink.fill))))) return;
   const transform=([x,y])=>[x/scale-pageWidth/38.4,y/scale+top];
   let primitive=starPrimitive(filled?{...ink,opacity:1}:ink,transform);
-  if(!primitive && filled && ink.points.length<=256 && !ink.widthFactors?.some(n=>n!==1) &&
+  if(!primitive && polygon && ink.points.length<=256 && !ink.widthFactors?.some(n=>n!==1) &&
       !ink.tapePattern && ink.points.every(p=>p.length===2 && p.every(Number.isFinite))) {
     const points=ink.points.map(transform).filter(([x,y],i,all)=>!i || Math.hypot(x-all[i-1][0],y-all[i-1][1])>1e-8);
     if(points.length>2 && Math.hypot(points[0][0]-points.at(-1)[0],points[0][1]-points.at(-1)[1])<=1e-8) points.pop();
@@ -788,9 +789,9 @@ function paintBoundsIndex([width,height]) {
 
 const defaultPageWidth=610;
 
-export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth}={}) {
+export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,allowHighlight=false}={}) {
   if (item.backgroundColor) return 'text-background';
-  if ((item.highlightColor || item.runs?.some(run=>run.highlightColor))) return 'character-highlight';
+  if (!allowHighlight && (item.highlightColor || item.runs?.some(run=>run.highlightColor))) return 'character-highlight';
   // The native box origin is offset by a rotated five-unit inset.
   const angle=(item.rotation??0)*Math.PI/180;
   const originY=item.rect[1]-5*(size[0]/pageWidth)*(Math.sin(angle)+Math.cos(angle));
@@ -846,7 +847,7 @@ export async function exportNotability(model, {editableText = false, includeReco
     const safeImageTop=pageIndex===0 ? 0 : 4*scale;
     const planned=page.annotations.map((ink,objectIndex)=>{
       const text=Boolean(editableText && ink.kind==='text' && ink.text &&
-        !notabilityTextFallback(ink,page.size,{pageWidth:width}));
+        !notabilityTextFallback(ink,page.size,{pageWidth:width,allowHighlight:model.sourceFormat==='onenote'}));
       const pixels=ink.kind==='image' && (ink.opacity??1)===1 &&
         ink.rect[1]>=safeImageTop && ink.rect[1]<page.size[1] && imageSize(ink.bytes);
       const outsidePage=([x,y])=>x<0 || x>page.size[0] || y<0 || y>=page.size[1];

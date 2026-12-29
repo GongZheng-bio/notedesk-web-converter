@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="在浏览器中免费批量转换 MarginNote、华为笔记、Goodnotes、Notability、自由笔记、StarNote 和 PDF 文件，所有处理都在浏览器本地完成。">
+  <meta name="description" content="在浏览器中免费批量转换 OneNote、MarginNote、华为笔记、Goodnotes、Notability、自由笔记、StarNote 和 PDF 文件，所有处理都在浏览器本地完成。">
   <title data-en="NoteDesk | MarginNote, Huawei Notes, Goodnotes, Notability, FreeNotes &amp; PDF Converter">笔记格式转换器</title>
   <link rel="stylesheet" href="./src/styles.css?v=8">
 </head>
@@ -53,14 +53,14 @@
         <span class="add-icon" aria-hidden="true">+</span>
         <strong data-en="Choose files">选择笔记文件</strong>
         <span class="drop-hint" data-en="Select multiple files">支持多选<span class="drag-hint" data-en=" or drag them here">，也可拖到这里</span></span>
-        <small data-en="StarNote and Notability .note files are identified by content.">自动按内容区分 StarNote 和 Notability 的 .note 文件。</small>
+        <small data-en="OneNote .one sections and .onepkg notebook packages can be imported into editable target formats. Native .one export is unavailable. StarNote and Notability .note files are identified by content.">OneNote .one 分区和 .onepkg 笔记本包可以导入到可编辑的目标格式，暂不支持原生 .one 导出。自动按内容区分 StarNote 和 Notability .note 文件。</small>
       </label>
       <section id="queue" hidden aria-label="转换队列" data-en-label="Conversion queue">
         <ul id="items" class="items"></ul>
         <p id="starnote-export-hint" class="status" hidden data-en="StarNote export writes a -StarNote.note file. It embeds PDF backgrounds and supports basic ink, selected polygons, simple text, and unrotated, uncropped PNG/JPEG images. Use a StarNote client that supports local file import. The read-only macOS client has no local import option. Opening and editing the exported files are unverified.">StarNote 导出生成「原文件名-StarNote.note」，可嵌入 PDF 底图，支持基础笔迹、部分多边形、简单文本和未旋转、未裁切的 PNG/JPEG 图片。请使用支持本地文件导入的 StarNote 客户端。macOS 只读客户端没有本地导入入口。导出文件的应用内打开和编辑尚未验证。</p>
         <label id="hinote-option" class="photo-option" hidden>
           <input type="checkbox" id="editable-hinote">
-          <span data-en="Prefer editable Huawei ink (experimental)">优先保留华为可编辑笔迹（实验）<small data-en="Ink may cover images and text. Leave off to preserve stacking. Device compatibility is unverified.">开启后笔迹可能遮挡图片和文字。关闭时优先保留遮挡顺序，部分笔迹会合入底图。华为设备兼容性待验证。</small></span>
+          <span data-en="Prefer editable Huawei ink (experimental)">优先保留华为可编辑笔迹（实验）<small data-en="Enabled by default for OneNote only. A mixed checkbox uses source defaults. Ink may cover images and text. Leave off to preserve stacking. Device compatibility is unverified.">默认仅为 OneNote 开启。半选表示各来源使用默认设置。开启后笔迹可能遮挡图片和文字。关闭时优先保留遮挡顺序，部分笔迹会合入底图。华为设备兼容性待验证。</small></span>
         </label>
         <label id="pdf-option" class="photo-option" hidden>
           <input type="checkbox" id="editable-pdf">
@@ -113,6 +113,7 @@
       <p data-en="Choose an output format, then add one or more files. Use the menu beside each file to choose a different format.">先选目标格式，再添加一个或多个来源文件。想混用不同目标时，改动文件右侧的格式选择即可。</p>
       <p data-en="NoteDesk can identify .wellnote files only. To convert, export a PDF with annotations from Wellnote. Keep the original for recordings and layers. Flattened handwriting may stay in the page background.">目前仅识别 .wellnote 文件。转换时请从 Wellnote 导出含批注的 PDF。合并到页面的手写内容可能只保留在底图中，请保留原件以使用录音和图层。</p>
       <p data-en="For Goodnotes, export each notebook as a separate .goodnotes file. You can add several files at once.">从 Goodnotes 导出时，请将每本笔记单独保存为 .goodnotes 文件。可以一次添加多个文件批量转换。</p>
+      <p data-en="Import .one sections or single-volume .onepkg files (stored or MSZIP CAB). Sections are sorted by path. Tables become text and lines, and formulas become text. Only FreeNotes and Notability archives keep ordinary attachments for NoteDesk to read. They may not appear in the app. Recordings are optional and lose page links. Keep the original. Export to .one is unavailable.">可导入 .one 分区和单卷 .onepkg（无压缩或 MSZIP 的 CAB 包）。分区按路径自然排序。表格拆为文字和线条，公式转为文字。只有自由笔记和 Notability 归档会为 NoteDesk 保留普通附件，客户端可能不显示。录音需勾选迁移，原页面关联会丢失。请保留原件，暂不支持导出 .one。</p>
       <p data-en="Huawei Notes (.hinote) export is experimental and has not been verified on Huawei devices. Keep the original.">华为笔记（.hinote）导出为实验功能，尚未在华为设备上验证，请保留原件。</p>
       <p data-en="MarginNote (.marginpkg) import and export are experimental. Source PDFs become page backgrounds, mind maps are rebuilt visually, and the native MarginNote database is not preserved in full. Keep the original and check the result in the destination app.">MarginNote（.marginpkg）导入和导出为实验功能。源 PDF 会成为页面底图，脑图会按视觉节点和连线重建，MarginNote 原生数据库不会完整保留。请保留原件，并在目标软件中检查结果。</p>
       <p data-en="PDF pages become backgrounds by default. You can annotate them, but cannot edit individual words or images in the background.">将 PDF 转为笔记时，默认保留原页面作为底图。你可以在上面批注，但不能单独编辑底图中的文字和图片。</p>

@@ -180,7 +180,7 @@ function layers(page,editable,star=false) {
   return {background:{...page,annotations},elements,paths,strokeCount,flattenedForOrder,orderFallback};
 }
 
-export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
+export async function exportHiNote(model,{thumbnails,editableHiNote=model.sourceFormat==='onenote'}={}) {
   const pages=model.pageOrder.map(n=>layers(model.pages[n-1],editableHiNote,model.sourceFormat==='starnote'));
   // The PDF renderer checks order and geometry after native objects are separated.
   const {bytes:pdf,omittedLinks,omittedPageLinks,warnings}=await makePdfWithLinkReport({

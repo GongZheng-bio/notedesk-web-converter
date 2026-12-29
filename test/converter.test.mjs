@@ -1100,10 +1100,83 @@ test('PDF same-format PDF background round trip',async()=>{
   const source=await matrixPdf;
   const file=new File([source],'round-trip.pdf');
   await assert.rejects(convert(file,'pdf'),/暂不支持此转换方向/);
-  const {bytes,report}=await convert(file,'pdf',{roundTrip:true});
+  const {bytes,report,note}=await convert(file,'pdf',{roundTrip:true});
   assert.equal(report.readbackVerification.status,'passed');
+  assert.deepEqual(report.pdfByteVerification,{reference:'source-pdf',status:'identical'});
+  assert.equal(report.appVerification,'not-tested');
+  assert.match(note,/导出 PDF 与输入 PDF 字节一致/);
   await checkMatrixPaper('pdf',bytes);
   assert.deepEqual(bytes,source);
+});
+
+test('PDF readback rejects changed original bytes even when page sizes agree',async()=>{
+  const original=await PDFDocument.create();
+  original.addPage([300,400]).drawText('First');
+  original.addPage([300,400]).drawText('Second');
+  const bytes=await original.save();
+  const pdf=await readPdf(bytes);
+  const model=documentModel('Exact PDF',pdf.getPages().map((page,index)=>
+    sheet(pageSize(page),{pdf,index,originalBytes:bytes})),bytes);
+  for (const change of [
+    pdf=>{const first=pdf.getPage(0); pdf.removePage(0); pdf.addPage(first);},
+    pdf=>pdf.getPage(0).setRotation(degrees(180)),
+    pdf=>pdf.getPage(0).setCropBox(12,15,270,350),
+  ]) {
+    const altered=await readPdf(bytes);
+    change(altered);
+    await assert.rejects(verifyExportReadback(await altered.save(),'pdf',model.name,model),/原始 PDF 字节不一致/);
+  }
+});
+
+test('rebuilt PDF readback checks scaled crop origin and rotation independently of size',async()=>{
+  const original=await PDFDocument.create();
+  const source=original.addPage([300,400]);
+  source.setCropBox(10,20,270,340);
+  source.setRotation(degrees(270));
+  source.drawText('Background');
+  const paper=await readPdf(await original.save());
+  const model=documentModel('Scaled PDF',[sheet([800,600],{pdf:paper,index:0})]);
+  const bytes=await makePdf(model);
+  const ok=await verifyExportReadback(bytes,'pdf',model.name,model);
+  assert.deepEqual(ok.pdfPageGeometryVerifiedPages,[1]);
+  for (const change of [
+    pdf=>pdf.getPage(0).setCropBox(21,40,540,680),
+    pdf=>pdf.getPage(0).setRotation(degrees(90)),
+  ]) {
+    const altered=await readPdf(bytes);
+    change(altered);
+    await assert.rejects(verifyExportReadback(await altered.save(),'pdf',model.name,model),error=>{
+      assert.equal(error.objectIssue?.page,1);
+      assert.match(error.message,/裁切框或旋转不一致/);
+      return true;
+    });
+  }
+});
+
+test('rebuilt PDF readback rejects a swap of two same-size pages with different content',async()=>{
+  const {makePdfWithLinkReport}=await import('../src/pdf.js');
+  const source=await PDFDocument.create();
+  source.addPage([300,400]).drawText('First');
+  source.addPage([300,400]).drawText('Second');
+  const pdf=await readPdf(await source.save());
+  const model=documentModel('Same-size PDF',pdf.getPages().map((page,index)=>sheet(pageSize(page),{pdf,index})));
+  const {bytes,pdfPageRecords}=await makePdfWithLinkReport(model,model.pageOrder,{verifyPages:true});
+  const verify=bytes=>verifyExportReadback(bytes,'pdf',model.name,model,undefined,undefined,
+    [],[],[],undefined,model,pdfPageRecords);
+  assert.deepEqual((await verify(bytes)).pdfPageRecordVerifiedPages,[1,2]);
+  const swapped=await readPdf(bytes);
+  const first=swapped.getPage(0);
+  swapped.removePage(0);
+  swapped.addPage(first);
+  await assert.rejects(verify(await swapped.save()),error=>{
+    assert.equal(error.objectIssue?.page,1);
+    assert.match(error.message,/页序或内容流引用不一致/);
+    return true;
+  });
+  const changed=await readPdf(bytes);
+  const key=PDFName.of('Contents');
+  changed.getPage(0).node.set(key,changed.getPage(1).node.get(key));
+  await assert.rejects(verify(await changed.save()),/页序或内容流引用不一致/);
 });
 
 test('readback fails when an exported source PDF background has no mapping',async()=>{
@@ -1556,6 +1629,44 @@ test('FreeNotes to Notability uses the companion PDF for legacy glyphs and retai
   assert.equal(mixed.report.nativeObjects.stroke,1);
 });
 
+test('FreeNotes PDF export preserves companion text, patterned tape and highlighter appearance on affected pages',async()=>{
+  const size=[200,300];
+  const pen=stroke([[15,20],[60,30]],[2,3],'#345678',1);
+  const tape={...pen,brush:'tape'};
+  const marker={...pen,opacity:.5,highlighter:true};
+  const text={kind:'text',text:'Original layout',fontSize:15,fontKey:'Helvetica',rect:[20,20,160,45]};
+  const files=await unzip((await exportFreeNotes(documentModel('Pattern',[sheet(size,null,[tape]),
+    sheet(size,null,[text]),sheet(size,null,[marker]),sheet(size,null,[pen])]))).bytes);
+  const patterned=packet=>{
+    const page=new Wire(packet), row=new Wire(page.data(3)), object=new Wire(row.data(2));
+    const ink=new Wire(object.data(1)),style=new Wire(ink.data(2));
+    if (style.num(1)!==4) return packet;
+    const replace=(wire,key,bytes)=>concat([...wire.fields].flatMap(([id,values])=>
+      (id===key?[bytes]:values).map(value=>field(id,value))));
+    return replace(page,3,replace(row,2,replace(object,1,replace(ink,2,
+      concat([ink.data(2),field(5,'fixture-pattern')])))));
+  };
+  for (const [path,bytes] of files) {
+    if (path.includes('/FNPages/') && path.endsWith('.dat')) files.set(path,patterned(bytes));
+  }
+  const source=new File([zipStore([...files])],'Pattern.freenotes');
+  await assert.rejects(convert(source,'pdf'),error=>{
+    assert.equal(error.report.failureObjects[0].page,1);
+    assert.equal(error.report.failureObjects[0].type,'FreeNotes 印花胶带');
+    return true;
+  });
+  const reference=await PDFDocument.create();
+  for(const value of ['Pattern appearance','Original layout','Highlighter appearance','Unrelated companion page']) reference.addPage(size).drawText(value);
+  const referenceBytes=await reference.save();
+  const {bytes,report}=await convert(source,'pdf',{appearancePdf:new Blob([referenceBytes])});
+  assert.deepEqual(report.appearancePages.map(row=>row.page),[1,2,3]);
+  assert.equal(report.appearancePages[2].objects[0].type,'FreeNotes 荧光笔');
+  assert.equal(report.objectTraceCoverage.status,'complete');
+  const result=await readPdf(bytes), original=await readPdf(referenceBytes);
+  for(const index of [0,1,2]) assert.ok(await samePdfPage({pdf:original,index},result,index));
+  assert.ok(!await samePdfPage({pdf:original,index:3},result,3));
+});
+
 test('FreeNotes whole-notebook PDF preserves populated and blank pages without native overlays',async()=>{
   const size=[321,456];
   const pen=stroke([[10,20],[40,30]],[2,2],'#123456',1);
@@ -1570,6 +1681,10 @@ test('FreeNotes whole-notebook PDF preserves populated and blank pages without n
   const direct=await convert(input,'pdf',{appearancePdf,preserveAllPdfPages:true});
   assert.deepEqual(direct.bytes,original);
   assert.equal(direct.report.readbackVerification.status,'passed');
+  assert.deepEqual(direct.report.pdfByteVerification,{reference:'companion-pdf',status:'identical'});
+  assert.equal(direct.report.visualPreservation,'not-compared');
+  assert.equal(direct.report.appVerification,'not-tested');
+  assert.match(direct.note,/导出 PDF 与配套 PDF 字节一致/);
   await assert.rejects(convert(input,'note',{preserveAllPdfPages:true}),/需要添加/);
   const {bytes,report}=await convert(input,'note',{appearancePdf,preserveAllPdfPages:true});
   assert.equal(report.readbackVerification.status,'passed');
@@ -1912,6 +2027,15 @@ test('FreeNotes retains both endpoints and reports the original width of a thin 
   assert.deepEqual(output.widthChanges[0].before,[.4,.4]);
   assert.deepEqual(output.widthChanges[0].after,[2.1,2.1]);
   assert.equal(output.approximateObjects,1);
+
+  const tapered={...line,widthFactors:[0,1]};
+  const encoded=await exportFreeNotes({...model,pages:[sheet([791,755],null,[tapered])]});
+  const [taperedInk]=(await importFreeNotes(await unzip(encoded.bytes),model.name)).pages[0].annotations;
+  assert.deepEqual(taperedInk.points,line.points);
+  assert.deepEqual(taperedInk.widthFactors,[0,1]);
+  assert.deepEqual(encoded.widthChanges[0].before,[0,.4]);
+  assert.deepEqual(encoded.widthChanges[0].after,[0,2.1]);
+  assert.equal(encoded.widthChanges[0].minimumAppliedPoints,1);
 });
 
 test('FreeNotes keeps the original PDF layer order when the ink floor expands a thin stroke', async () => {
@@ -2257,6 +2381,20 @@ test('FreeNotes experimental erasure clips between samples and preserves pressur
   const boundary=[(50-5-1+10/80)/(1+1/80),(50+5+1-10/80)/(1-1/80)];
   assert.ok(Math.abs(fragments[0].points.at(-1)[0]-boundary[0])<1e-8);
   assert.ok(Math.abs(fragments[1].points[0][0]-boundary[1])<1e-8);
+  if(process.env.ONENOTE_BLANK_SCHEMA){
+    const {readFile}=await import('node:fs/promises');
+    const {writeOneNoteSectionCandidate}=await import('../src/onenote-section.js');
+    const {importOneNote}=await import('../src/onenote.js');
+    const out=writeOneNoteSectionCandidate(recovered,{blank:await readFile(process.env.ONENOTE_BLANK_SCHEMA),
+      paper:[null],experimentalPressure:true});
+    const [page]=importOneNote(out.bytes).pages;
+    assert.equal(page.backgroundImages,undefined);
+    assert.equal(page.annotations.length,3);
+    assert.deepEqual(out.report.recoveredInk.map(o=>[o.sourceObjectId,o.fragment,o.strokeCount]),
+      [['partial-erase',1,1],['partial-erase',2,1]]);
+    assert.ok(Math.abs(page.annotations[1].points.at(-1)[0]-boundary[0])<.015);
+    assert.ok(Math.abs(page.annotations[2].points[0][0]-boundary[1])<.015);
+  }
   const file=new File([zipStore([...files])],'Partial erase.freenotes');
   for (const [invalidMask,reason] of [
     [field(5,concat([field(2,field(1,101)),field(4,maskPath),field(4,maskPath)])),/重复字段/],
@@ -2815,6 +2953,16 @@ test('Notability reports FreeNotes highlighter display width per sample',async()
     output.objectEncoding,output.pdfBackgrounds,[],[],output.widthChanges);
   assert.ok(Math.abs(verified.strokeComparison.maxWidthDeltaPt-2)<1e-6);
   assert.ok(verified.strokeComparison.maxEncodedWidthDeltaPt<1e-6);
+  assert.deepEqual(verified.strokeComparison.encodedWidthDifferences,[]);
+  const wrongPlan=[{...change,after:[3,0,5]}];
+  const mismatched=await verifyExportReadback(output.bytes,'note',model.name,model,
+    output.objectEncoding,output.pdfBackgrounds,[],[],wrongPlan);
+  const [difference]=mismatched.strokeComparison.encodedWidthDifferences;
+  assert.equal(difference.page,1);
+  assert.equal(difference.targetObjectId,ink.targetObjectId);
+  assert.equal(difference.sample,3);
+  assert.equal(difference.expected,5);
+  assert.ok(Math.abs(difference.actual-6)<1e-6);
   const highlighterDifference=verified.strokeComparison.attributeDifferences.find(item=>item.property==='highlighter');
   assert.equal(highlighterDifference?.before,true);
   assert.equal(highlighterDifference?.after,false);
@@ -3572,7 +3720,7 @@ test('Notability keeps independent translucent fills editable without changing o
   const crossing={...fill,points:[[10,75],[50,105],[10,105],[50,75]]};
   const occluded={...fill,points:move(fill.points,80)};
   const covering={...fill,points:move(fill.points,84),line:'dashed'};
-  for(const sourceFormat of ['freenotes','goodnotes']) {
+  for(const sourceFormat of ['onenote','goodnotes']) {
     const doc=documentModel('Fill',[sheet([200,150],null,[fill,crossing,occluded,covering])]);
     doc.sourceFormat=sourceFormat;
     const out=await exportNotability(doc);
@@ -4290,6 +4438,38 @@ test('FreeNotes native grid round trip retains dash phase, pressure and zero-len
   // The native grid width compensation doubles the source width plus a two-unit offset for broad strokes.
   assert.ok(Math.abs(runs[1].widthFactors[0]*runs[1].width-4.6)<1e-6);
   assert.deepEqual(ink.filter(item=>item.color===dots.color).map(({points})=>points[0][0]),[20,29,38]);
+});
+
+test('FreeNotes readback checks split shape outlines against their encoded paths',async()=>{
+  const shape={kind:'shape',shapeType:'line',points:[[20,30],[100,30]],width:4,widthFactors:[.5,1],color:'#202020',
+    opacity:1,line:'dashed',dashPattern:[8,4],sourceId:'dashed-outline'};
+  const model=documentModel('Outline QA',[sheet([320,480],null,[shape])]);
+  model.sourceFormat='note';
+  const output=await exportFreeNotes(model);
+  const verify=()=>verifyExportReadback(output.bytes,'freenotes',model.name,model,output.objectEncoding,
+    output.pdfBackgrounds,[],[],output.widthChanges,output.pdfResources,model,undefined,output.pathPlans);
+  const {convertedPathComparison}=await verify();
+  assert.ok(convertedPathComparison.matchedRecords>1);
+  assert.equal(convertedPathComparison.matchedRecords,output.pathPlans.size);
+  const reopened=await importFreeNotes(await unzip(output.bytes),model.name);
+  const runs=reopened.pages[0].annotations;
+  // The source width increases from 2 to 4 pt along the original 80 pt line.
+  for (const run of runs) for (const [i,[x,y]] of run.points.entries()) {
+    assert.ok(Math.abs(y-30)<1e-6);
+    assert.ok(Math.abs(run.width*run.widthFactors[i]-(2+(x-20)/40))<1e-6);
+  }
+  assert.ok(Math.abs(runs[0].points.at(-1)[0]-28)<1e-6);
+  assert.ok(Math.abs(runs[1].points[0][0]-32)<1e-6);
+  const [id,samples]=output.pathPlans.entries().next().value;
+  samples[2]+=1;
+  await assert.rejects(verify(),error=>{
+    const [issue]=error.objectIssues;
+    assert.equal(issue.page,1);
+    assert.equal(issue.sourceObjectId,'dashed-outline');
+    assert.equal(issue.targetObjectId,id);
+    assert.match(issue.reason,/轮廓笔迹采样数、位置或线宽/);
+    return true;
+  });
 });
 
 test('Goodnotes page keys override storage order and Cocoa boxes keep stroke separate from fill',async()=>{
