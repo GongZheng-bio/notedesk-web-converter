@@ -182,10 +182,11 @@ function layers(page,editable,star=false) {
 
 export async function exportHiNote(model,{thumbnails,editableHiNote=model.sourceFormat==='onenote'}={}) {
   const pages=model.pageOrder.map(n=>layers(model.pages[n-1],editableHiNote,model.sourceFormat==='starnote'));
+  const backgrounds=model.pages.slice();
+  for (const [index,sourcePage] of model.pageOrder.entries()) backgrounds[sourcePage-1]=pages[index].background;
   // The PDF renderer checks order and geometry after native objects are separated.
-  const {bytes:pdf,omittedLinks,omittedPageLinks,warnings}=await makePdfWithLinkReport({
-    ...model,pages:pages.map(p=>p.background),pageOrder:pages.map((_,i)=>i+1),
-  });
+  const {bytes:pdf,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings}=await makePdfWithLinkReport(
+    {...model,pages:backgrounds},model.pageOrder,{preserveOutlines:true});
   const now=Date.now(), notesId=id(), files=[], customMdContents=[];
   const base={createTime:now,modifiedTime:now,cloudSyncState:1,isDelete:0,playbackProgress:0};
   async function asset(list,folder,name,bytes) {
@@ -314,7 +315,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
     page:index+1,resource:'files/'+pdfName,resourcePage:index+1,method,
     flattenedObjects:background.annotations.length,
   }));
-  return {bytes:await zipCompact(files),pdfBackgrounds,pdfResources:new Map([['files/'+pdfName,pdf]]),pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,
+  return {bytes:await zipCompact(files),pdfBackgrounds,pdfResources:new Map([['files/'+pdfName,pdf]]),pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,omittedPdfOutlines,
     fontSubstitutions,approximateObjects:objectEncoding.filter(t=>t.approximate).length,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
     warnings:[...warnings,...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
       ...(editableMarkers?[editableMarkers+' 条底层荧光笔以华为原生笔画写入，宽度可能变化，可能覆盖文字和图片']:[]),

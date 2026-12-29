@@ -1181,11 +1181,11 @@ test('StarNote reports unsupported rich text and preserves the companion page on
   const source=new File([zipStore([['doc/note/pb/note_info',index],['doc/shape/p#key#1.zip',zipStore([['p',field(1,concat([
     field(1,'styled-text'),field(12,16),field(7,jsonBytes({left:10,top:20,right:200,bottom:100})),
     field(9,jsonBytes({textSize:36,fontFace:'Helvetica'})),field(10,'Styled text\n'),
-    field(22,'<div style="line-height:2">Styled text</div>'),
+    field(22,'<version data-client="iOS" data-version="3"></version><div align="left"><font face="Helvetica" style="font-family:Georgia;color:#FF000000;">Styled text</font></div>'),
   ]))]])]])],'Rich text.note');
   await assert.rejects(convert(source,'pdf'),error=>{
     assert.deepEqual(error.report.failureObjects.map(({page,sourceObjectId})=>[page,sourceObjectId]),[[1,'styled-text']]);
-    assert.match(error.message,/富文本样式无法可靠解析/);
+    assert.match(error.message,/富文本字体声明无法可靠匹配/);
     return true;
   });
   const pdf=await PDFDocument.create();
@@ -1199,7 +1199,7 @@ test('StarNote reports unsupported rich text and preserves the companion page on
 test('StarNote reads native centered text with a font face and ARGB run color',async()=>{
   const index=field(1,concat([field(12,jsonBytes({pageInfoMap:{p:{width:254,height:254}}})),field(20,jsonBytes({pageNameList:['p']}))]));
   const html='<version data-client="HarmonyOS" data-version="2"></version><div align="center">'+
-    '<font face="思源宋体" data-size="54px" style="font-size:54px;color:#FFB33333;">甲<br/>乙</font></div>';
+    '<font data-size="54px" style="font-size:54px;font-family:思源宋体;color:#FFB33333;">甲<br/>乙</font></div>';
   const row=field(1,concat([field(1,'centered'),field(12,16),field(7,jsonBytes({left:10,top:20,right:200,bottom:150})),
     field(4,0xff000000),field(9,jsonBytes({textSize:53,fontFace:'',alignType:0})),field(10,'甲\n乙'),field(22,html)]));
   const model=await importStarNote(new Map([['doc/note/pb/note_info',index],
@@ -1208,6 +1208,24 @@ test('StarNote reads native centered text with a font face and ARGB run color',a
   assert.equal(text.align,'center');
   assert.equal(text.text,'甲\n乙');
   assert.deepEqual(text.runs,[{start:0,end:3,fontKey:'思源宋体',fontSize:54*(72/254),color:'#b33333'}]);
+});
+
+test('StarNote preserves Android font spans and HarmonyOS punctuation without ignoring unknown styles',async()=>{
+  const index=field(1,concat([field(12,jsonBytes({pageInfoMap:{p:{width:254,height:254}}})),field(20,jsonBytes({pageNameList:['p']}))]));
+  const archive=(text,html)=>new Map([['doc/note/pb/note_info',index],['doc/shape/p#key#1.zip',zipStore([['p',field(1,concat([
+    field(1,'legacy-rich-text'),field(12,16),field(7,jsonBytes({left:10,top:20,right:200,bottom:150})),
+    field(4,0xff000000),field(9,jsonBytes({textSize:36,fontFace:'Helvetica.ttf'})),field(10,text),field(22,html),
+  ]))]])]]);
+  const android='<version data-client="android" data-version="2"></version><b><font face="Georgia" data-size="48px" style="font-size:48px;">A😀<br/></font></b>B';
+  const [first]=(await importStarNote(archive('A😀\nB',android),'Android')).pages[0].annotations;
+  assert.equal(first.fontKey,'Helvetica');
+  assert.equal(first.text,'A😀\nB');
+  assert.deepEqual(first.runs,[{start:0,end:3,fontKey:'Georgia',fontSize:48*72/254,bold:true}]);
+  await assert.rejects(importStarNote(archive('A😀\nB',android.replace('font-size:48px;','font-size:48px;line-height:2;')),'Android'),/富文本样式无法可靠解析/);
+  const harmony='<version data-client="HarmonyOS" data-version="2"></version><div align="left"><font style="color:#FF007355;">甲：&nbsp;&nbsp;乙，丙＋丁</font></div>';
+  const [second]=(await importStarNote(archive('甲:&nbsp; 乙,丙+丁',harmony),'HarmonyOS')).pages[0].annotations;
+  assert.equal(second.text,'甲：  乙，丙＋丁');
+  assert.deepEqual(second.runs,[{start:0,end:9,color:'#007355'}]);
 });
 
 test('StarNote preserves a fullwidth period stored in a native rich-text span',async()=>{

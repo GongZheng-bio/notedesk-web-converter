@@ -16,48 +16,73 @@ const json=(row,k)=>JSON.parse(row.text(k)||'{}');
 const alpha=color=>(color>>>24)/255;
 const rows=bytes=>new Wire(bytes).all(1).map(b=>new Wire(b));
 
-// Read the supported version 3 font spans without interpreting arbitrary HTML.
+// Read known font spans without interpreting arbitrary HTML.
 function readTextSpans(html,item,textScale) {
   const unsupported=()=>Error('StarNote 富文本样式无法可靠解析，请提供包含此页外观的配套 PDF');
   const wrapper=html.match(/^<version data-client="(?:iOS|HarmonyOS)" data-version="[23]"><\/version><div align="(left|center|right)">([\s\S]*)<\/div>$/);
-  if (!wrapper) throw unsupported();
+  const android=html.match(/^<version data-client="android" data-version="2"><\/version>([\s\S]*)$/);
+  if (!wrapper && !android) throw unsupported();
   const entities={'&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"','&nbsp;':' '};
   const unescape=value=>value.replace(/&(?:amp|lt|gt|quot|nbsp);/g,entity=>entities[entity]);
-  const spans=/<font face="([^"]+)" data-size="([\d.e+-]+)px" style="([^"]+)">((?:[^<]|<br\s*\/?>)*)<\/font>/gy;
+  const body=wrapper?.[2]??android[1];
+  const spans=/(<b>)?<font(?: face="([^"]+)")?(?: data-size="([\d.e+-]+)px")? style="([^"]+)">((?:[^<]|<br\s*\/?>)*)<\/font>(<\/b>)?|([^<]+|<br\s*\/?>)/gy;
+  const baseFace=android ? item.fontKey?.split(/[/\\]/).pop().replace(/\.(ttf|otf|ttc)$/i,'') : item.fontKey;
   const runs=[];
   let offset=0, content='';
-  while (spans.lastIndex<wrapper[2].length) {
-    const match=spans.exec(wrapper[2]);
+  while (spans.lastIndex<body.length) {
+    const match=spans.exec(body);
     if (!match) throw unsupported();
-    const [,face,size,css,value]=match;
-    const style=css.match(/^font-size:([\d.e+-]+)px;(?:font-family:[^;]+;)?color:#([\da-f]{8});(font-weight:bold;)?(font-style:italic;)?(?:text-decoration:(underline line-through|underline|line-through);)?(?:background-color:(#[\da-f]{6});)?$/i);
-    const fontSize=Number(size)*textScale;
-    if (!style || Number(size)!==Number(style[1]) ||
-        !Number.isFinite(fontSize) || fontSize<=0) throw unsupported();
-    const tint=parseInt(style[2],16);
-    const text=unescape(value.replace(/<br\s*\/?>/g,'\n'));
+    const [,boldTag,face,size,css,value,endBoldTag,plain]=match;
+    if (Boolean(boldTag)!==Boolean(endBoldTag) || (!android && (boldTag || plain!==undefined))) throw unsupported();
+    const style=css?.match(/^(?:font-size:([\d.e+-]+)px;)?(?:font-family:([^;]+);)?(?:color:#([\da-f]{8});)?(font-weight:bold;)?(font-style:italic;)?(?:text-decoration:(underline line-through|underline|line-through);)?(?:background-color:(#[\da-f]{6});)?$/i);
+    if (css && (!style || size!==undefined && Number(size)!==Number(style[1]))) throw unsupported();
+    const [,sizePx,familyValue,color,bold,italic,decorations,background]=style??[];
+    const nativeFace=face && unescape(face);
+    const family=familyValue && unescape(familyValue).trim().replace(/^(['"])(.*)\1$/,'$2');
+    // iOS stores the PostScript name and localized family name for this face.
+    const knownAlias=nativeFace==='ELEYANG-Spring-Regular' && family==='ELEYANG Spring朝时体';
+    if (familyValue && (!/^[\p{L}\p{N} _.-]+$/u.test(family) ||
+        nativeFace && nativeFace.toLowerCase()!==family.toLowerCase() && !knownAlias)) {
+      throw Error('StarNote 富文本字体声明无法可靠匹配，请提供包含此页外观的配套 PDF');
+    }
+    const fontSize=sizePx===undefined ? item.fontSize : Number(sizePx)*textScale;
+    if (!Number.isFinite(fontSize) || fontSize<=0) throw unsupported();
+    const tint=color===undefined ? null : parseInt(color,16);
+    const text=unescape((value??plain).replace(/<br\s*\/?>/g,'\n'));
     const end=offset+[...text].length;
-    const decoration=style[5]?.toLowerCase().split(' ')??[];
-    const properties={fontKey:unescape(face),fontSize,color:hexColor(tint&0xffffff),opacity:alpha(tint),
-      bold:!!style[3],italic:!!style[4],
-      underline:decoration.includes('underline'),strikethrough:decoration.includes('line-through'),
-      ...(style[6] ? {highlightColor:style[6].toLowerCase()} : {})};
+    const decoration=decorations?.toLowerCase().split(' ')??[];
+    const properties={fontKey:nativeFace??family??baseFace,fontSize,
+      color:tint===null ? item.color : hexColor(tint&0xffffff),opacity:tint===null ? item.opacity : alpha(tint),
+      bold:!!(boldTag || bold || android && item.bold),italic:!!(italic || android && item.italic),
+      underline:decoration.includes('underline') || Boolean(android && item.underline),
+      strikethrough:decoration.includes('line-through'),...(background ? {highlightColor:background.toLowerCase()} : {})};
     const differences=Object.fromEntries(Object.entries(properties).filter(([key,value])=>{
-      const base=item[key]??false;
-      return key==='fontSize' ? Math.abs(base-value)>1e-7 : base!==value;
+      const base=(key==='fontKey' ? baseFace : item[key])??false;
+      return value!==undefined && (key==='fontSize' ? Math.abs(base-value)>1e-7 : base!==value);
     }));
     if (end>offset && Object.keys(differences).length) runs.push({start:offset,end,...differences});
     offset=end;
     content+=text;
   }
-  // Native iOS archives can narrow fullwidth periods in the plain-text copy.
-  // Keep the original rich-text glyph and its span offsets for layout.
-  if (content!==item.text && content.replace(/．/g,'.')!==item.text) {
+  // Native exports can narrow punctuation and escape spaces in the plain-text copy.
+  // Compare those encodings while retaining the rich-text glyphs and span offsets.
+  if (android && content===item.text+'\n') {
+    content=content.slice(0,-1);
+    offset--;
+    if (runs.at(-1)?.end>offset) runs.at(-1).end=offset;
+    if (runs.at(-1)?.start===offset) runs.pop();
+  }
+  const harmony=html.startsWith('<version data-client="HarmonyOS"');
+  const narrowHarmony=value=>value.replace(/[．，：＝＋]/g,glyph=>String.fromCharCode(glyph.charCodeAt(0)-0xfee0));
+  const normalizedContent=harmony ? narrowHarmony(content) : content.replace(/．/g,'.');
+  const normalizedPlain=harmony ? narrowHarmony(item.text.replaceAll('&nbsp;',' ')) : item.text;
+  if (content!==item.text && normalizedContent!==normalizedPlain) {
     throw Error('StarNote 富文本与纯文本内容不一致，请提供包含此页外观的配套 PDF');
   }
   if (content!==item.text) item.starFixedText=true;
   item.text=content;
-  item.align=wrapper[1];
+  item.align=wrapper?.[1]??item.align;
+  item.fontKey=baseFace;
   if (!runs.length) return;
   if (runs.every(run=>run.strikethrough===true) && runs[0].start===0 && runs.at(-1).end===offset &&
       runs.every((run,index)=>index===0 || runs[index-1].end===run.start)) {
@@ -351,17 +376,7 @@ async function addObject(row,page,files,root,points,warnings) {
       bold:!!style.textBold,italic:!!style.textItalic,underline:!!style.textUnderline,align:tag?'center':'left',
       ...(scaled || encodedSpaces ? {starFixedText:true} : {}),
       ...(tag?{starTag:{data:tagData,style,matrix:[a,b,c,d,e,f],color}}:{})};
-    if (html) {
-      try { readTextSpans(html,item,scale*(scaled?zoom:1)); }
-      catch (error) {
-        // Older native exports use platform-specific HTML. Keep the previous
-        // plain-text import available and flag the unverified formatting.
-        if (!/^<version data-client="(?:iOS|android|HarmonyOS)" data-version="[23]"><\/version>/.test(html) ||
-            /^<version data-client="iOS" data-version="3"><\/version><div align="left"><font face="[^"]+" data-size="[^"]+" style="font-size:[^;]+;font-family:([^;]+);/.test(html) &&
-            error.message.includes('内容不一致')) throw error;
-        warnings.add('StarNote 原生文本的部分富文本样式尚未映射，已按基础文本属性读取');
-      }
-    }
+    if (html) readTextSpans(html,item,scale*(scaled?zoom:1));
     target.push(item);
   } else if (type===298997141) {
     const grouped=json(row,24).repo?.KEY_SHAPE_GROUP_TYPE==='2';

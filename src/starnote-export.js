@@ -484,15 +484,20 @@ async function goodNotesAppearance(model, appearancePdf) {
     const outputPages=model.pageOrder.map(physical=>model.pages[physical-1]);
     const appearancePages=[];
     const checkPaperOrder=createCompanionPaperOrderCheck(pdf,outputPages.length,index=>model.pages[model.pageOrder[index]-1]);
+    const orderChecks=[];
+    for (const index of outputPages.keys()) {
+      currentPage=index+1;
+      orderChecks.push(await checkPaperOrder(index));
+    }
     for (const {page,index,objects} of rows) {
       currentPage=index+1;
-      if (await sameNotebookPaper(page,pdf,index,{ignoreLinkAnnotations:true})) throw Error('提供的 PDF 对应页与原底图相同');
-      const backgroundOrderCheck=await checkPaperOrder(index);
+      if (await sameNotebookPaper(page,pdf,index,{ignoreLinkAnnotations:true,ignoreFileAttachments:true})) throw Error('提供的 PDF 对应页与原底图相同');
+      const backgroundOrderCheck=orderChecks[index];
       const reference=pdf.getPage(index);
       // The supplied PDF was loaded for this conversion. Keep its page references
       // intact so the background writer can resolve destinations across pages.
       const foldedAnnotationCount=reference.node.Annots()?.size()
-        ? foldPdfAnnotationAppearances(reference,undefined,{preserveLinks:true}) : 0;
+        ? foldPdfAnnotationAppearances(reference,undefined,{preserveInteractiveAnnotations:true}) : 0;
       if (isBlankPdfContent(reference)) throw Error('提供的 PDF 对应页没有绘制内容');
       outputPages[index]={...sheet(page.size,{pdf,index}),links:page.links,
         ...(page.paper ? {linkSource:page.paper} : {})};
@@ -599,6 +604,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     group.push({page,index});
   }
   const groupedLinkStats=new Map();
+  let omittedPdfOutlines=0;
   for (const [index,page] of outputPages.entries()) {
     const pageNumber=index+1;
     if (page.edits?.length) throw objectFailure(pageNumber,'PDF 底图','StarNote 尚无法保留此页面对底图的编辑');
@@ -633,11 +639,15 @@ export async function exportStarNote(model, {appearancePdf}={}) {
             const stats={omitted:0,byPage:group.map(()=>0)};
             const pages=group.map(({page,index})=>({...page,links:[],
               annotations:pdfPlans[index].order.map(i=>page.annotations[i])}));
-            bytes=await makePdf({...model,originalPdf:null,pages},pages.map((_,i)=>i+1),1,stats);
+            bytes=await makePdf({...model,originalPdf:null,pages},pages.map((_,i)=>i+1),1,stats,
+              undefined,{preserveOutlines:true});
             groupedLinkStats.set(group,stats.byPage);
+            omittedPdfOutlines+=stats.omittedOutlines??0;
           } else if (!bytes) {
             bytes=await makePdf({...model,originalPdf:null,
-              pages:[{...page,annotations:pdfObjects,links:[]}],pageOrder:[1]},[1],1,linkStats);
+              pages:[{...page,annotations:pdfObjects,links:[]}],pageOrder:[1]},[1],1,linkStats,
+              undefined,{preserveOutlines:true});
+            omittedPdfOutlines+=linkStats.omittedOutlines??0;
           }
           files.push([doc+'/resource/content/'+filename,bytes]);
           pdfResources.set(resourceKey,filename);
@@ -841,6 +851,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   const omittedLinks=omittedPageLinks.reduce((sum,{count})=>sum+count,0);
   const warnings=['请在支持本地笔记导入的 StarNote 客户端中导入此文件。macOS StarNote 1.0.0 未提供本地导入入口'];
   if (omittedLinks) warnings.push(omittedLinks+' 条页面跳转链接未随笔记导出');
+  if (omittedPdfOutlines) warnings.push(omittedPdfOutlines+' 项 PDF 目录无法保留原跳转');
   const nativeRecordings=recordingEncoding.filter(trace=>trace.status==='exported').length;
   if (nativeRecordings) warnings.push('录音保留原音频和文档或页面关联，笔迹同步和转写未迁移');
   for (const trace of recordingEncoding.filter(item=>item.status==='omitted')) {
@@ -849,5 +860,5 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   return {bytes,appearancePages:suppliedAppearancePages,
     pdfLinkTargetPagesAdded:model.pdfLinkTargetPagesAdded,nativeStrokes:nativeStrokes-nativeTapes,nativeImages,nativeShapes,nativeText,nativeTags,nativeTapes,objectEncoding,widthQuantization,
     widthChanges,brushChanges,approximateObjects,fontSubstitutions,flattenedObjects,pdfBackgroundPages,pdfBackgrounds,pdfResources:packagedPdfs,omittedLinks,omittedPageLinks,
-    nativeRecordings,recordingEncoding,warnings};
+    nativeRecordings,recordingEncoding,omittedPdfOutlines,warnings};
 }

@@ -227,7 +227,10 @@ test('MarginNote keeps the saved blank excerpt and its original ink together',as
   const files=new Map([['sample.pdf',await pdf.save()],['notes.marginnotes',db.export()]]);
   const result=await importMarginNote(files,'sample',{linkedPdf:true});
   assert.deepEqual(result.pages[0].size,[200,350]);
-  assert.deepEqual(result.pages[0].annotations.find(item=>item.kind==='stroke').points,[[10,110],[30,120]]);
+  const blankInk=result.pages[0].annotations.find(item=>item.kind==='stroke');
+  assert.deepEqual(blankInk.points,[[10,110],[30,120]]);
+  assert.deepEqual(blankInk.marginNoteBlankSource,{blankPageNo:blankPage,points:[[10,-10],[30,-20]],width:2,
+    sourcePageTop:100,rebuiltPageTop:100,height:50,scale:1});
   assert.deepEqual(result.pages[1].annotations.find(item=>item.kind==='image').bytes,png);
   const selection='d'.repeat(32);
   const selectionArchive=archive({'NS.objects':[new UID(2)]},dictionary({coords_hash:selection}));
@@ -243,6 +246,15 @@ test('MarginNote keeps the saved blank excerpt and its original ink together',as
   expandedPaper.getPage(0).drawRectangle({x:20,y:240,width:75,height:12});
   await assert.rejects(convert(source,'goodnotes',{appearancePdf:new Blob([await expandedPaper.save()])}),error=>
     error.objectIssue?.page===1 && /无法确认.*是否包含留白笔迹/.test(error.message));
+  const scaledPaper=await PDFDocument.load(files.get('sample.pdf'));
+  scaledPaper.getPage(0).setSize(400,650);
+  await assert.rejects(convert(source,'pdf',{appearancePdf:new Blob([await scaledPaper.save()])}),error=>{
+    assert.deepEqual(error.objectIssue.expectedSize,[200,350]);
+    assert.deepEqual(error.objectIssue.actualSize,[400,650]);
+    assert.equal(error.objectIssue.insertedSpaceHeight,50);
+    assert.equal(error.objectIssue.referenceHeightAboveScaledOriginal,50);
+    return true;
+  });
   const companion=await PDFDocument.load(files.get('sample.pdf'));
   companion.getPage(0).drawRectangle({x:20,y:30,width:75,height:12});
   const appearancePdf=new Blob([await companion.save()]);
@@ -329,6 +341,40 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST,ZHIGHLIGHT_STYLE) VALUES (7,'different-mask','doc',1,2,'Excerpt',?,?,'same-style')",[maskedSelection('1,1'),key+'-']);
   const differentMasks=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
   db.close();
+  const incomplete=await PDFDocument.create();
+  incomplete.addPage([200,300]);
+  await assert.rejects(convert(coordinateFile,'goodnotes',{appearancePdf:new Blob([await incomplete.save()])}),error=>{
+    assert.match(error.message,/需要全部 2 页，实际 1 页/);
+    assert.equal(error.objectIssue.expectedPages,2);
+    assert.equal(error.objectIssue.actualPages,1);
+    assert.equal(error.report.failureObjects[0].page,1);
+    return true;
+  });
+  const lines=['Unique body text identifies the first page', 'A second distinct line checks its layout',
+    'The third line establishes the original scale'];
+  const textPaper=await PDFDocument.create();
+  const firstText=textPaper.addPage([200,300]);
+  for (const [i,line] of lines.entries()) firstText.drawText(line,{x:10,y:270-i*35,size:7});
+  textPaper.addPage([300,200]).drawText('Other page');
+  const scaledSource=new File([zipStore([['sample.pdf',await textPaper.save()],['notes.marginnotes',coordinateRecords]])],'scaled.marginpkg');
+  const referencePaper=await PDFDocument.create();
+  const scaledText=referencePaper.addPage([400,600]);
+  for (const [i,line] of lines.entries()) scaledText.drawText(line,{x:20,y:540-i*70,size:14});
+  scaledText.drawRectangle({x:20,y:500,width:80,height:10});
+  referencePaper.addPage([300,200]).drawText('Other page');
+  const scaledOutput=await convert(scaledSource,'goodnotes',{appearancePdf:new Blob([await referencePaper.save()])});
+  assert.equal(scaledOutput.report.appearancePages[0].backgroundOrderCheck,'unique-text-and-baseline-match');
+  const scaledReadback=await importGoodNotes(await unzip(scaledOutput.bytes),'scaled');
+  assert.ok(scaledReadback.pages[0].size.every((value,axis)=>Math.abs(value-[200,300][axis])<0.02));
+  scaledText.translateContent(30,0);
+  await assert.rejects(convert(scaledSource,'pdf',{appearancePdf:new Blob([await referencePaper.save()])}),error=>
+    error.objectIssue?.matchedSourcePage===1 && error.objectIssue.confirmedTextRows===0);
+  referencePaper.getPage(1).setSize(310,200);
+  await assert.rejects(convert(scaledSource,'pdf',{appearancePdf:new Blob([await referencePaper.save()])}),error=>{
+    assert.deepEqual(error.report.failureObjects.filter(issue=>issue.actualSize).map(issue=>issue.page),[1,2]);
+    assert.match(error.message,/另有 1 页待核对/);
+    return true;
+  });
   const sameSize=await PDFDocument.load(originalBytes);
   const otherPage=sameSize.getPage(1);
   otherPage.setSize(200,300);

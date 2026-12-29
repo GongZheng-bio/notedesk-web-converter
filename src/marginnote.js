@@ -427,7 +427,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
       const page=blank.page;
       if(!pending.has(page)) pending.set(page,new Map());
       const gaps=pending.get(page);
-      if(!gaps.has(no)) gaps.set(no,{...blank,scale:1,lines:[]});
+      if(!gaps.has(no)) gaps.set(no,{...blank,blankPageNo:no,scale:1,lines:[]});
       const gap=gaps.get(no);
       gap.scale=Math.min(gap.scale,(page.size[0]-5)/right,blank.height/-top);
       gap.lines.push(...lines);
@@ -546,7 +546,7 @@ export async function importMarginNote(files,name,{editable=false,preservePdfTex
     for(const doc of documents) {
       const pdf=await readPdf(doc.bytes);
       for(const [index] of doc.pages.entries()) {
-        result.marginAppearancePapers.set(doc.start+index+1,{pdf,index});
+        result.marginAppearancePapers.set(doc.start+index+1,{pdf,index,originalBytes:doc.bytes});
       }
     }
   }

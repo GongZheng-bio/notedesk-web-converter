@@ -48,10 +48,14 @@ export async function insertBlanks(page,gaps) {
   let offset=0;
   for(const g of gaps) {
     for(const line of g.lines) {
-      line.points=line.points.map(([x,y])=>[x*g.scale,g.at+offset-y*g.scale]);
-      line.width*=g.scale;
-      line.marginNoteBlankInk=true;
-      page.annotations.push(line);
+      const top=g.at+offset;
+      page.annotations.push({...line,
+        points:line.points.map(([x,y])=>[x*g.scale,top-y*g.scale]),
+        width:line.width*g.scale,
+        marginNoteBlankInk:true,
+        marginNoteBlankSource:{blankPageNo:g.blankPageNo,points:line.points,width:line.width,
+          sourcePageTop:g.at,rebuiltPageTop:top,height:g.height,scale:g.scale},
+      });
     }
     offset+=g.height;
   }

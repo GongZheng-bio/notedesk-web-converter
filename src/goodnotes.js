@@ -1132,7 +1132,8 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   const doubleLines=native.flat().filter(item=>item.parallelSpacing).length;
   const nativeText=native.flat().filter(item=>item.kind==='text').length;
   const base={...model,pages:background};
-  const omittedPageLinks=[], objectEncoding=[], brushChanges=[], pdfBackgrounds=[], pdfResources=new Map();
+  const omittedPageLinks=[], omittedLinkDetails=[], objectEncoding=[], brushChanges=[], pdfBackgrounds=[], pdfResources=new Map();
+  let omittedPdfOutlines=0;
   for (const [i,n] of model.pageOrder.entries()) {
     const pid=uuid(), nid=adjacent(pid,1), template=uuid(), asset=uuid();
     const page=model.pages[n-1];
@@ -1147,8 +1148,9 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
       !backgroundPage.paperTemplate && !backgroundPage.paperBackgroundColor &&
       pageSize(sourcePaper.pdf.getPage(0)).every((value,axis)=>Math.abs(value*11/6-page.size[axis])<1e-7)
       ? sourcePaper.originalBytes : null;
-    const linkStats={omitted:0};
-    const paper=originalPaper ?? await makePdf(base,[n],6/11,linkStats);
+    const linkStats={omitted:0,details:[]};
+    const paper=originalPaper ?? await makePdf(base,[n],6/11,linkStats,undefined,{preserveOutlines:true});
+    omittedPdfOutlines+=linkStats.omittedOutlines??0;
     const resource='attachments/'+asset;
     const backgroundObjects=background[n-1].annotations.length;
     if (page.paper || backgroundObjects || page.paperTemplate || page.paperBackgroundColor) {
@@ -1156,6 +1158,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
       pdfBackgrounds.push({page:i+1,resource,resourcePage:1,method:originalPaper?'original-bytes':'rebuilt',flattenedObjects:backgroundObjects});
     }
     if(linkStats.omitted) omittedPageLinks.push({page:i+1,count:linkStats.omitted});
+    for (const link of linkStats.details) omittedLinkDetails.push({page:i+1,sourcePage:n,...link});
     const traces=page.annotations.map((item,index)=>({
       page:i+1,sourcePage:n,modelObject:index+1,sourceObjectId:item.sourceId,
       ...(item.goodnotesBrushCode===undefined ? {} : {sourceBrushCode:item.goodnotesBrushCode}),
@@ -1219,6 +1222,8 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   if (substitutedGlyphs) warnings.push(substitutedGlyphs+' 个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑');
   if (brushChanges.length) warnings.push(brushChanges.length+' 个笔迹对象存在笔刷映射差异，详见报告');
   const omittedLinks=omittedPageLinks.reduce((sum,page)=>sum+page.count,0);
-  if(omittedLinks) warnings.push(omittedLinks+' 条页面跳转链接未随笔记导出');
-  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes,nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources,pdfBackgroundPages:pdfBackgrounds.length,omittedLinks,omittedPageLinks,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,pathPlans,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
+  if (omittedPdfOutlines) warnings.push('Goodnotes 独立 PDF 底图中有 '+omittedPdfOutlines+' 次目录跳转无法保留在同一底图内');
+  if (omittedLinks) warnings.push('Goodnotes 第 '+omittedPageLinks.map(({page})=>page).join('、')+
+    ' 页有 '+omittedLinks+' 条页面跳转链接无法保留。每页使用独立的 PDF 底图，详细位置见转换报告');
+  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes,nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources,pdfBackgroundPages:pdfBackgrounds.length,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,pathPlans,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
 }

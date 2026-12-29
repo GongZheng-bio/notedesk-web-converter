@@ -644,7 +644,6 @@ export async function importNotability(files, name) {
   model.recordings=[...recordings.values(),...[...audioFiles].map(([path,bytes])=>({name:path.split('/').at(-1),bytes}))];
   readEmbeddedFiles(model,files,root,'Notability');
   if (tapeCount) model.warnings.push(tapeCount+' 条遮字胶带按笔迹或形状读取，跨格式转换后可能无法点击揭开');
-  if (pages.some(page => page.bookmarked)) model.warnings.push('页面书签未随笔记导出');
   return model;
 }
 
@@ -1142,6 +1141,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       const pad=ink.kind==='text'?5:0;
       // StarNote measures glyphs without the text container's two insets.
       const extra=ink.kind==='text' && ink.sourceType===16 ? 2*pad+1 : 0;
+      if (extra) trace.targetObjects[0].textContainerPadding=extra*scale;
       const u=x/scale-width/38.4-pad*(Math.cos(angle)-Math.sin(angle));
       const v=top+y/scale-pad*(Math.cos(angle)+Math.sin(angle));
       const origin=add('{'+u+', '+v+'}');
@@ -1216,7 +1216,7 @@ export async function exportNotability(model, {editableText = false, includeReco
   },'root');
   let background;
   try {
-    background=await makePdfWithLinkReport(base);
+    background=await makePdfWithLinkReport(base,base.pageOrder,{preserveOutlines:true});
   } catch (error) {
     const issue=error.objectIssue;
     if (issue?.object != null) {
@@ -1229,7 +1229,7 @@ export async function exportNotability(model, {editableText = false, includeReco
     }
     throw error;
   }
-  const {bytes:backgroundPdf,omittedLinks,omittedPageLinks,warnings:linkWarnings}=background;
+  const {bytes:backgroundPdf,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings:linkWarnings}=background;
   const resource=root+'PDFs/'+pdfName;
   const files=[[root+'PDFs/',empty],[root+'Images/',empty],[root+'metadata.plist',metadata],[root+'Session.plist',session],[resource,backgroundPdf]];
   for(const {ink,path} of pictures) files.push([root+path,ink.bytes]);
@@ -1250,5 +1250,5 @@ export async function exportNotability(model, {editableText = false, includeReco
     page:index+1,resource,resourcePage:index+1,method,
     flattenedObjects:base.pages[sourcePage-1].annotations.length,
   }));
-  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, pathPlans, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,warnings};
+  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, pathPlans, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings};
 }

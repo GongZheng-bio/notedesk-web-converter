@@ -90,11 +90,23 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  const textFrames=value.match(/^([0-9]+) 个 FreeNotes 文本框的边界变化与导出计划一致，实际换行尚未验证$/);
+  if (textFrames) return 'Readback matched the planned frame changes for '+textFrames[1]+
+    ' FreeNotes text boxes. App line wrapping has yet to be verified.';
+  const companionAttachments=value.match(/^回读确认 ([0-9]+) 项配套 PDF 页面附件，客户端打开尚未验证$/);
+  if (companionAttachments) return 'Readback verified '+companionAttachments[1]+
+    ' companion PDF page attachments. Opening them in the target app has yet to be verified.';
   const fontAudit=value.match(/^Notability 文本字体审计：源字体 (.*)；原生文本 (\d+) 个，PDF 底图保留 (\d+) 个；底图原因 (.*)。客户端字体替换数量未知，尚未实际验证$/);
   if (fontAudit) return 'Notability text font audit. Source fonts '+fontAudit[1]+'; native text objects '+fontAudit[2]+
     ', PDF background text objects '+fontAudit[3]+'; fallback reasons '+(fontAudit[4]||'none')+
     '. Client font substitutions are unknown. App rendering has not been verified.';
+  const defaultFont=value.match(/^([0-9]+) 个 Notability 文本框至少有一个文字区间使用默认字体，源文件未指定该字体$/);
+  if (defaultFont) return defaultFont[1]+' Notability text boxes use a default font for at least one range with no source font specified.';
+  const textPadding=value.match(/^([0-9]+) 个 Notability 文本框按导出计划增加了容器内边距，实际换行尚未验证$/);
+  if (textPadding) return textPadding[1]+' Notability text boxes include the planned container padding. App line wrapping has yet to be verified.';
   const flattenedPressure=value.match(/^([0-9]+) 个笔迹对象因最小线宽限制丢失了粗细变化$/);
+  const equalizedWidths=value.match(/^([0-9]+) 组不同粗细的笔迹被调为同一最小线宽，详见报告$/);
+  if (equalizedWidths) return equalizedWidths[1]+' groups of strokes with different widths were set to the same minimum width. See report';
   if (flattenedPressure) return 'The minimum width removed width variation from '+flattenedPressure[1]+' stroke(s).';
   if (value === '1 个文本对象写入 MarginNote 可编辑卡片，已从 PDF 底图中排除')
     return '1 text object saved as an editable MarginNote card and removed from the PDF background.';
@@ -144,6 +156,9 @@ function detail(value) {
   if (minimum) return minimum[2] + ' very fine sample points across ' + minimum[1] + ' strokes changed from ' + minimum[3] + ' pt to ' + minimum[4] + ' pt.';
   const visibility = value.match(/^([0-9]+) 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告$/);
   if (visibility) return 'Applied gradual thin-ink compensation to '+visibility[1]+' strokes. The report lists the affected samples and their widths before and after conversion.';
+  const goodnotesLinks=value.match(/^Goodnotes 第 ([\d、]+) 页有 (\d+) 条页面跳转链接无法保留。每页使用独立的 PDF 底图，详细位置见转换报告$/);
+  if (goodnotesLinks) return 'Goodnotes omitted '+goodnotesLinks[2]+' navigation links on pages '+
+    goodnotesLinks[1].replaceAll('、',', ')+'. Each page uses a separate PDF background. See the conversion report for details.';
   const sourceAppearance=value.match(/^第 ([\d、]+) 页改用提供的 (StarNote|Goodnotes) 整页 PDF，页内对象不可单独编辑，尚未逐对象核对外观$/);
   if (sourceAppearance) return 'Pages '+sourceAppearance[1].replaceAll('、',', ')+' use the supplied '+sourceAppearance[2]+' PDF. Individual editing is unavailable on those pages and their appearance has yet to be compared.';
   const uncompared = value.match(/^([0-9]+) 条已回读的笔迹未逐点对照$/);
