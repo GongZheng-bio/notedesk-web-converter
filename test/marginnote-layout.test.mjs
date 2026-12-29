@@ -243,10 +243,12 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   db.run(`CREATE TABLE ZBOOKCONFIG(ZMD5,ZMD5LONG,ZTITLE);
     INSERT INTO ZBOOKCONFIG VALUES ('doc',NULL,'sample');
     CREATE TABLE ZBOOKNOTE(Z_PK INTEGER PRIMARY KEY,ZTYPE,ZTOPICID,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,
-      ZNOTETITLE,ZHIGHLIGHT_TEXT,ZNOTES_TEXT,ZMINDLINKS,ZGROUPNOTEID,ZSTARTPOS,ZHIGHLIGHTS,ZMEDIA_LIST);`);
+      ZNOTETITLE,ZHIGHLIGHT_TEXT,ZNOTES_TEXT,ZMINDLINKS,ZGROUPNOTEID,ZSTARTPOS,ZHIGHLIGHTS,ZMEDIA_LIST,ZHIGHLIGHT_STYLE);`);
   const key='a'.repeat(32);
   const highlights=writePlist({$objects:['$null',{'NS.objects':[new UID(2)]},{'NS.keys':['coords_hash'],'NS.objects':[key]}],$top:{root:new UID(1)}});
   db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST) VALUES (7,'selection','doc',1,2,'Excerpt',?,?)",[highlights,key+'-']);
+  db.run("UPDATE ZBOOKNOTE SET ZHIGHLIGHT_STYLE='same-style'");
+  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST,ZHIGHLIGHT_STYLE) VALUES (256,'card','doc',1,2,'Excerpt',?,?,'same-style')",[highlights,key+'-']);
   const original=await PDFDocument.create();
   original.addPage([200,300]).drawText('Excerpt');original.addPage([300,200]).drawText('Other page');
   const originalBytes=await original.save();
@@ -255,7 +257,8 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   await assert.rejects(convert(file,'pdf'),error=>{
     assert.match(error.message,/原文标记的外观尚未恢复.*完整批注 PDF/);
     assert.deepEqual(error.report.failureObjects.map(({page,type,sourceObjectId})=>[page,type,sourceObjectId]),
-      [[1,'MarginNote 原文标记','selection'],[2,'MarginNote 原文标记','selection']]);
+      [[1,'MarginNote 原文标记','card'],[2,'MarginNote 原文标记','card']]);
+    assert.ok(error.report.failureObjects.every(issue=>issue.relatedSourceObjectIds?.[0]==='selection'));
     return true;
   });
   await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([originalBytes])}),/与原底图相同/);
@@ -279,7 +282,7 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
     assert.equal(report.readbackVerification.status,'passed',target);
     assert.equal(report.pages,3,target);
     assert.equal(report.marginNoteLayout.appendedPages,1,target);
-    assert.deepEqual(report.appearancePages.map(page=>[page.page,page.objects[0].sourceObjectId]),[[1,'selection'],[2,'selection']],target);
+    assert.deepEqual(report.appearancePages.map(page=>[page.page,page.objects[0].sourceObjectId]),[[1,'card'],[2,'card']],target);
   }
 });
 

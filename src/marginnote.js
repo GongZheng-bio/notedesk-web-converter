@@ -148,7 +148,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
   }
   const blanks=findBlanks(query,books),groups=new Map(),nodes=new Map(),seen=new Map();
   const columns=new Set(query('PRAGMA table_info(ZBOOKNOTE)').map(row=>row[1]));
-  const extra=['ZMINDPOS','ZHIGHLIGHT_PIC','ZENDPOS','ZMEDIA_LIST','ZHIGHLIGHTS','ZNOTES'].map(k=>columns.has(k)?k:'NULL').join(',');
+  const extra=['ZMINDPOS','ZHIGHLIGHT_PIC','ZENDPOS','ZMEDIA_LIST','ZHIGHLIGHTS','ZNOTES','ZHIGHLIGHT_STYLE'].map(k=>columns.has(k)?k:'NULL').join(',');
   const relatedCards=new Set();
   if(flattenedCards.size || nativeTextCards.size) {
     for (const [parent,links] of query('SELECT ZGROUPNOTEID,ZMINDLINKS FROM ZBOOKNOTE')) {
@@ -160,6 +160,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
   }
   let skippedCards=0;
   const unresolvedCards=[];
+  const reportedSelections=new Map();
   const pictures=new Map(),standalone=Symbol();
   const blankPictures=new Map();
   const cardPositions=new Map(), linkedCards=[];
@@ -182,7 +183,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
     } catch { /* The card loop reports unsupported note archives with their source page. */ }
   }
   for(const row of rows) {
-    const [type,topic,id,book,no,end,title,quote,note,links,parent,pos,mindPos,pic,endPos,media,highlights,notes]=row;
+    const [type,topic,id,book,no,end,title,quote,note,links,parent,pos,mindPos,pic,endPos,media,highlights,notes,highlightStyle]=row;
     const document=books.get(book);
     if (cardRecords && type===256 && id && document?.pages[no-1]) {
       cardRecords.set(id,cardRecords.has(id) ? null : {page:document.start+no,endPage:document.start+end,text:note,start:pos,end:endPos});
@@ -204,7 +205,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
     }
     const parts=[...new Set([title,quote,note].map(s=>s?.trim()).filter(Boolean))];
     const problems=[];
-    let hasSelectionMedia=false;
+    const selectionKeys=new Set();
     let paint,mask,blankPage,rotation;
     const excerpts=excerptsByRow.get(row)??[];
     if(pic) {
@@ -219,19 +220,37 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
       try {
         for(const key of mediaKeys(media)) {
           if(key===paint||key===mask||excerpts.some(excerpt=>excerpt.paint===key)) continue;
-          if(selectionMedia(highlights,key)) hasSelectionMedia=true;
+          if(selectionMedia(highlights,key)) selectionKeys.add(key);
           else problems.push('包含暂未解析的媒体附件');
         }
       } catch {problems.push('无法读取媒体附件索引');}
     }
-    if(hasSelectionMedia) {
+    if(selectionKeys.size) {
       const reason='原文标记的外观尚未恢复';
       const last=end||no;
       if(!problems.length && (quote?.trim() || excerpts.length) &&
           Number.isInteger(no) && Number.isInteger(last) && no>=1 && last>=no && last<=document?.pages.length) {
         const issues=appearanceIssues??unresolvedCards;
-        for(let local=no;local<=last;local++) issues.push({page:document.start+local,type:'MarginNote 原文标记',sourceObjectId:id??null,
-          reason:appearanceIssues ? reason : reason+'，请添加同一学习集按原文档顺序导出的完整批注 PDF'});
+        for(let local=no;local<=last;local++) {
+          const page=document.start+local;
+          // Source markings and their cards can reference the same selection.
+          // A different style or page range may represent a distinct marking.
+          const selection=highlightStyle && JSON.stringify([page,no,last,highlightStyle,[...selectionKeys].sort()]);
+          const candidates=selection ? reportedSelections.get(selection) : undefined;
+          const shared=type===7 && candidates?.at(-1);
+          if(shared) {
+            candidates.pop();
+            if(id && id!==shared.sourceObjectId) shared.relatedSourceObjectIds=[id];
+            continue;
+          }
+          const issue={page,type:'MarginNote 原文标记',sourceObjectId:id??null,
+            reason:appearanceIssues ? reason : reason+'，请添加同一学习集按原文档顺序导出的完整批注 PDF'};
+          issues.push(issue);
+          if(selection && type===256) {
+            if(!candidates) reportedSelections.set(selection,[issue]);
+            else candidates.push(issue);
+          }
+        }
         if(!appearanceIssues) continue;
       } else problems.push(reason);
     }

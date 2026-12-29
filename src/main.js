@@ -77,6 +77,9 @@ function labelRow(row) {
     : en
     ? 'Optional PDF from the same FreeNotes notebook. Export all pages in order with page backgrounds, annotations, and tape enabled.'
     : '可选：同一本自由笔记导出的 PDF。请按原页序导出全部页面，并开启包含页面背景、包含注解和保留胶带。';
+  if (row.preserveAllPdfLabel) row.preserveAllPdfLabel.textContent = en
+    ? 'Preserve all pages from the PDF. Page objects cannot be edited individually.'
+    : '使用配套 PDF 保留整本外观，页内对象不可单独编辑。';
   if (row.erasureLabel) row.erasureLabel.textContent = en
     ? 'Recover partially erased ink (experimental). Cut edges are approximate. A companion PDF takes priority.'
     : '恢复局部擦除笔迹（实验）。擦除边缘为近似结果，优先使用配套手写 PDF。';
@@ -145,6 +148,7 @@ function updateActions() {
     row.select.disabled = batchBusy || !row.kind;
     row.remove.disabled = batchBusy;
     if (row.appearancePdf) row.appearancePdf.disabled = batchBusy;
+    if (row.preserveAllPdfPages) row.preserveAllPdfPages.disabled = batchBusy || !row.appearancePdf.files.length;
     if (row.recoverErasedInk) row.recoverErasedInk.disabled = batchBusy || Boolean(row.appearancePdf.files.length);
   }
 }
@@ -211,6 +215,12 @@ async function append(files) {
       label.append(row.appearanceLabel,row.appearancePdf);
       details.append(label);
       if (kind==='freenotes') {
+        const appearanceMode=element('label','');
+        row.preserveAllPdfPages=element('input','');
+        row.preserveAllPdfPages.type='checkbox';
+        row.preserveAllPdfLabel=element('small','');
+        appearanceMode.append(row.preserveAllPdfPages,row.preserveAllPdfLabel);
+        details.append(appearanceMode);
         const recovery=element('label','');
         row.recoverErasedInk=element('input','');
         row.recoverErasedInk.type='checkbox';
@@ -225,6 +235,7 @@ async function append(files) {
       };
       row.appearancePdf.addEventListener('change',resetConversion);
       row.recoverErasedInk?.addEventListener('change',resetConversion);
+      row.preserveAllPdfPages?.addEventListener('change',resetConversion);
     }
     labelRow(row);
     queue.push(row);
@@ -291,7 +302,7 @@ $('convert').addEventListener('click', async () => {
     showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
     updateRow(row, '转换中…');
     try {
-      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.appearanceInput && !row.appearanceInput.hidden ? row.appearancePdf.files[0] : undefined,recoverErasedInk:row.recoverErasedInk?.checked===true,editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.appearanceInput && !row.appearanceInput.hidden ? row.appearancePdf.files[0] : undefined,preserveAllPdfPages:row.preserveAllPdfPages?.checked===true && Boolean(row.appearancePdf.files.length),recoverErasedInk:row.recoverErasedInk?.checked===true,editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
       if (run !== generation) return;
       const name = outputName(row.file.name, row.target, used);
       const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});

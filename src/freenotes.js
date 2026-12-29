@@ -935,7 +935,7 @@ function eraseStrokeFragments(points,diameters,erasers) {
   return fragments;
 }
 
-export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false} = {}) {
+export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false} = {}) {
   const roots = [...files.keys()].filter(path => path.endsWith('.frnote/document.dat'));
   if (roots.length !== 1) throw Error('自由笔记文档目录无效');
   const root = roots[0].slice(0, -'document.dat'.length);
@@ -1337,10 +1337,11 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       if (!size.every((value,axis)=>Math.abs(value-pdfSize[axis])<=0.5)) {
         throw objectFailure(pageNumber,'FreeNotes 手写 PDF','页面尺寸或方向与原笔记不一致');
       }
-      if (appearanceIssues.length>firstIssue) {
+      if (preserveAllPdfPages || appearanceIssues.length>firstIssue) {
         const objects=appearanceIssues.slice(firstIssue);
         const objectCountKnown=objects.every(issue=>issue.objectCountKnown!==false);
-        if (paper) {
+        const needsObjectAppearance=objects.length>0 || annotations.length>0;
+        if (paper && needsObjectAppearance) {
           if (!checkedAppearanceAssets.has(asset)) {
             const original=read('PDFs/' + asset + '.pdf');
             const sameFile=appearanceBytes && sameBytes(original,appearanceBytes);
@@ -1356,7 +1357,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           }
         }
         if (!paper && (page.paperTemplate || page.paperBackgroundColor) &&
-            objects.some(issue=>issue.detail==='character-highlight')) {
+            ((preserveAllPdfPages && needsObjectAppearance) || objects.some(issue=>issue.detail==='character-highlight'))) {
           const blankPage={...page,annotations:[]};
           const blankPaper=await readPdf((await makePdfWithLinkReport(documentModel(name,[blankPage]))).bytes);
           if (await samePdfPage({pdf:blankPaper,index:0},appearancePdf,index)) {
@@ -1372,7 +1373,11 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             foldedAppearancePdf ??= await readPdf(appearanceBytes ?? await appearancePdf.save());
             foldedAnnotationCount=foldPdfAnnotationAppearances(foldedAppearancePdf.getPage(index),undefined,{preserveLinks:true});
           }
-          if (blankContent && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
+          if (blankContent && !foldedAnnotationCount) {
+            const hasPaperAppearance=page.paperTemplate || page.paperBackgroundColor ||
+              (paper && !isBlankPdfContent(paper.pdf.getPage(paper.index)));
+            if (needsObjectAppearance || hasPaperAppearance) throw Error('提供的 PDF 对应页没有绘制内容');
+          }
         } catch (error) {
           throw objectFailure(pageNumber,'FreeNotes 手写 PDF',error.message);
         }
@@ -1382,7 +1387,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             sourceObjectId:item.sourceId??null})),
           foldedAnnotationCount,flattenedObjects:objectCountKnown
             ? annotations.length+objects.filter(issue=>!issue.alreadyCounted).length : null,objectCountKnown});
-        pages.push(sheet(size,{pdf:appearancePdf,index}));
+        pages.push(sheet(preserveAllPdfPages ? pdfSize : size,{pdf:appearancePdf,index}));
         return;
       }
     }
@@ -1406,13 +1411,16 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   }
   if (appearancePages.length) {
     const pdf=foldedAppearancePdf ?? appearancePdf;
+    const originalBytes=preserveAllPdfPages && !foldedAppearancePdf ? appearanceBytes : undefined;
     pages.forEach((page,index)=>{
-      if (page.paper?.pdf === appearancePdf) page.paper.pdf=pdf;
-      else page.linkSource={pdf,index};
+      if (page.paper?.pdf === appearancePdf) {
+        page.paper.pdf=pdf;
+        if (originalBytes) page.paper.originalBytes=originalBytes;
+      } else page.linkSource={pdf,index};
     });
   }
   const candidate=pages[0].paper?.originalBytes;
-  const originalPdf=candidate && !appearancePages.length && pages.every(page=>page.paper?.originalBytes===candidate)
+  const originalPdf=candidate && pages.every(page=>page.paper?.originalBytes===candidate)
     ? candidate : null;
   const model=documentModel(name,pages,originalPdf);
   const audio = new Map([...files].filter(([path, bytes]) =>
@@ -1445,6 +1453,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   }
   if (appearancePages.length) {
     model.appearancePages=appearancePages;
+    if (preserveAllPdfPages) model.warnings.push('已使用提供的 FreeNotes 手写 PDF 保留整本页面外观，页内对象不可单独编辑。请核对 PDF 与原笔记的页序和内容');
     const isMask=issue=>issue.type==='FreeNotes 笔迹' && issue.status==='appearance-unsupported';
     const maskedPages=appearancePages.filter(page=>page.objects.some(isMask));
     const unresolvedPages=appearancePages.filter(page=>page.objects.some(issue=>!isMask(issue) && !issue.alreadyCounted));

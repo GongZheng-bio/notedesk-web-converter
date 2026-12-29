@@ -76,16 +76,27 @@ export function samePdfApartFromInfo(a,b) {
   });
 }
 
+// Goodnotes notebook coordinates are 11/6 of the native PDF paper size.
+export function matchesGoodNotesAppearanceSize(notebookSize, pdfSize) {
+  return [1,11/6].some(scale=>pdfSize.every((value,axis)=>
+    Math.abs(value*scale-notebookSize[axis])<=0.5));
+}
+
 // Some notebook formats store paper in their own coordinate units. Compare
-// the paper at its notebook size as well as in its original PDF units.
+// the paper at the reference size as well as in its original PDF units.
 export async function sameNotebookPaper(page, right, rightIndex, options) {
   const paper=page.paper;
   if (!paper) return false;
   if (await samePdfPage(paper,right,rightIndex,options)) return true;
-  if (pageSize(paper.pdf.getPage(paper.index)).every((size,axis)=>Math.abs(size-page.size[axis])<1e-7)) return false;
+  const referenceSize=pageSize(right.getPage(rightIndex));
+  const paperSize=pageSize(paper.pdf.getPage(paper.index));
+  const sameSize=(a,b)=>a.every((value,axis)=>Math.abs(value-b[axis])<1e-7);
+  const scale=6/11;
+  const scaledNotebook=sameSize(page.size.map(value=>value*scale),referenceSize);
+  if (!scaledNotebook && sameSize(paperSize,referenceSize)) return false;
   const normalized=await readPdf(await makePdf({pages:[{
-    size:page.size,paper,annotations:[],edits:[],
-  }]},[1]));
+    size:scaledNotebook ? page.size : referenceSize,paper,annotations:[],edits:[],
+  }]},[1],scaledNotebook ? scale : 1));
   return samePdfPage({pdf:normalized,index:0},right,rightIndex,options);
 }
 
@@ -110,24 +121,30 @@ export async function samePdfPage(left, right, rightIndex, {ignoreLinkAnnotation
     });
     if (visible.length) page.node.set(name('Annots'),pdf.context.obj(visible));
     else page.node.delete(name('Annots'));
-    // Only discard trailing empty streams. Intermediate streams may separate
-    // portions of the same content program.
+    // A save can wrap the entire page in standalone q/Q streams. Strip
+    // those wrappers and trailing empty streams, leaving interior streams intact.
     const contents=page.node.Contents();
     if (contents instanceof PDFArray) {
       const entries=contents.asArray();
-      const hasInstructions=ref=>{
+      const instruction=ref=>{
         const stream=pdf.context.lookupMaybe(ref,PDFRawStream);
-        if (!stream || stream.getContentsSize()>4096) return true;
+        if (!stream || stream.getContentsSize()>4096) return null;
         try {
           const bytes=decodePDFRawStream(stream).getBytes(4097);
-          const data=new TextDecoder('latin1',{ignoreBOM:true}).decode(bytes);
-          return bytes.length>4096 || !/^(?:[\x00\t\n\f\r ]|%[^\r\n]*[\r\n])*$/.test(data);
-        } catch { return true; }
+          if (bytes.length>4096) return null;
+          return new TextDecoder('latin1',{ignoreBOM:true}).decode(bytes)
+            .replace(/%[^\r\n]*(?=[\r\n])/g,'').trim();
+        } catch { return null; }
       };
-      let end=entries.length;
-      while (end>0 && !hasInstructions(entries[end-1])) end--;
-      if (end!==entries.length) {
-        if (end) page.node.set(name('Contents'),pdf.context.obj(entries.slice(0,end)));
+      let start=0,end=entries.length;
+      while (end>start && instruction(entries[end-1])==='') end--;
+      while (end-start>=2 && instruction(entries[start])==='q' && instruction(entries[end-1])==='Q') {
+        start++;
+        end--;
+        while (end>start && instruction(entries[end-1])==='') end--;
+      }
+      if (start || end!==entries.length) {
+        if (end>start) page.node.set(name('Contents'),pdf.context.obj(entries.slice(start,end)));
         else page.node.delete(name('Contents'));
       }
     }

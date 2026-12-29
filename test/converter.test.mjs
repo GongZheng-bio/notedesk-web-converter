@@ -57,6 +57,40 @@ test('object trace coverage reports missing, duplicate, unexpected and invalid m
   assert.equal(incomplete.invalid[0].trace,4);
 });
 
+test('Goodnotes refuses ambiguous PDF paper and can use a matching appearance PDF',async()=>{
+  const size=[200,300];
+  const pen=stroke([[20,30],[100,45]],[2,3],'#2357ab',1);
+  const model=documentModel('Ambiguous PDF paper',[sheet(size,null,[pen])]);
+  const files=await unzip((await exportGoodNotes(model)).bytes);
+  const resource=[...files.keys()].find(name=>name.startsWith('attachments/'));
+  const attachment=await PDFDocument.create();
+  attachment.addPage(size).drawText('Wrong page',{x:20,y:50});
+  attachment.addPage(size).drawText('Intended page',{x:20,y:50});
+  const replacement=await PDFDocument.create();
+  replacement.addPage(size).drawText('Intended page and ink',{x:20,y:50});
+  const replacementBytes=await replacement.save();
+  for (const invalid of [await attachment.save(),null]) {
+    if(invalid) files.set(resource,invalid);
+    else files.delete(resource);
+    const source=new File([zipStore([...files])],'paper.goodnotes');
+    const reason=invalid ? /多页 PDF 附件缺少已验证的页面映射/ : /缺少组件/;
+    await assert.rejects(importGoodNotes(files,'strict'),reason);
+    await assert.rejects(convert(source,'pdf'),({report})=>{
+      const [issue]=report.failureObjects;
+      assert.equal(issue.page,1);
+      assert.equal(issue.type,'Goodnotes PDF 底图');
+      assert.match(issue.reason,reason);
+      return true;
+    });
+    const result=await convert(source,'note',{appearancePdf:new Blob([replacementBytes])});
+    assert.equal(result.report.pdfLayerObjects,1);
+    assert.equal(result.report.readbackVerification.status,'passed');
+    const reopened=await importNotability(await unzip(result.bytes),'paper');
+    assert.equal(reopened.pages[0].annotations.length,0);
+    assert.ok(await samePdfPage(reopened.pages[0].paper,await readPdf(replacementBytes),0));
+  }
+});
+
 test('Goodnotes unknown objects can use a companion PDF across output formats',async()=>{
   const pen=stroke([[20,30],[100,45]],[2,3],'#2357ab',1);
   const tape={...pen,tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
@@ -211,6 +245,59 @@ test('Goodnotes rejects resized source paper with only a navigation link as a ta
     assert.equal(error.report.failureObjects[0].type,'Goodnotes 胶带');
     return true;
   },target);
+});
+
+test('Goodnotes rejects a paper-only companion scaled from a full-size template',async()=>{
+  const size=[330,440];
+  const tape={...stroke([[20,60],[100,60]],[18,18],'#ff9f49',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const generated=await exportGoodNotes(documentModel('Paper QA',[sheet(size,null,[tape])]),{nativeTape:true});
+  const files=await unzip(generated.bytes);
+  const paper=await PDFDocument.create();
+  paper.addPage(size).drawRectangle({x:10,y:20,width:70,height:30});
+  files.set([...files.keys()].find(name=>name.startsWith('attachments/')),await paper.save());
+  const source=new File([zipStore([...files])],'full-size-paper.goodnotes');
+  const model=await importGoodNotes(files,'Paper QA');
+  const background={...model,pages:model.pages.map(page=>({...page,annotations:[]}))};
+  const companion=await readPdf(await makePdf(background,[1],6/11));
+  const page=companion.getPage(0);
+  page.node.addAnnot(companion.context.register(companion.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[20,30,120,55],Dest:[page.ref,'Fit'],
+  })));
+  const appearancePdf=new Blob([await companion.save()]);
+  for (const target of targets('goodnotes')) {
+    await assert.rejects(convert(source,target,{appearancePdf}),error=>{
+      assert.match(error.message,/对应页与原底图相同/);
+      assert.equal(error.report.failureObjects[0].type,'Goodnotes 胶带');
+      return true;
+    },target);
+  }
+});
+
+test('Goodnotes companion PDF accepts native PDF units and retains the other page ink',async()=>{
+  const ink=stroke([[20,30],[100,45]],[2,3],'#2357ab',1);
+  const tape={...ink,tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const output=await exportGoodNotes(documentModel('Native companion units',[
+    sheet([330,440],null,[ink]),sheet([440,330],null,[tape]),
+  ]),{nativeTape:true});
+  const source=new File([output.bytes],'native-units.goodnotes');
+  const pdf=await PDFDocument.create();
+  pdf.addPage([180,240]);
+  pdf.addPage([240,180]).drawRectangle({x:12,y:18,width:60,height:12});
+  const appearancePdf=new Blob([await pdf.save()]);
+  for (const target of ['note','starnote']) {
+    const result=await convert(source,target,{appearancePdf});
+    const reopened=await readers[target](await unzip(result.bytes),'native units');
+    assert.equal(result.report.readbackVerification.status,'passed');
+    assert.deepEqual(result.report.appearancePages.map(page=>page.page),[2]);
+    assert.deepEqual(reopened.pages.map(page=>page.annotations.length),[1,0]);
+    assert.ok(reopened.pages[0].annotations[0].points.every((point,index)=>
+      point.every((value,axis)=>Math.abs(value-ink.points[index][axis])<0.001)));
+    assert.ok(reopened.pages[1].size.every((value,axis)=>Math.abs(value-[440,330][axis])<0.001));
+  }
+  pdf.getPage(1).setWidth(230);
+  for (const target of ['note','starnote']) {
+    await assert.rejects(convert(source,target,{appearancePdf:new Blob([await pdf.save()])}),/页面尺寸或方向/);
+  }
 });
 
 test('Goodnotes to StarNote uses companion PDF for unsupported text while preserving ink on the other page',async()=>{
@@ -1281,6 +1368,33 @@ test('FreeNotes to Notability uses the companion PDF for legacy glyphs and retai
   assert.deepEqual(page.parsedObjects.map(item=>[item.object,item.kind]),[[1,'text'],[2,'stroke']]);
   assert.equal(page.parsedObjects[0].sourceObjectId,'glyph-a');
   assert.equal(mixed.report.nativeObjects.stroke,1);
+});
+
+test('FreeNotes whole-notebook PDF preserves populated and blank pages without native overlays',async()=>{
+  const size=[321,456];
+  const pen=stroke([[10,20],[40,30]],[2,2],'#123456',1);
+  const input=new File([(await exportFreeNotes(documentModel('PDF appearance',[
+    sheet(size,null,[pen]),sheet(size),
+  ]))).bytes],'visual.freenotes');
+  const pdf=await PDFDocument.create();
+  pdf.addPage(size).drawText('Original appearance',{x:15,y:420});
+  pdf.addPage(size);
+  const original=await pdf.save();
+  const appearancePdf=new Blob([original]);
+  const direct=await convert(input,'pdf',{appearancePdf,preserveAllPdfPages:true});
+  assert.deepEqual(direct.bytes,original);
+  assert.equal(direct.report.readbackVerification.status,'passed');
+  await assert.rejects(convert(input,'note',{preserveAllPdfPages:true}),/需要添加/);
+  const {bytes,report}=await convert(input,'note',{appearancePdf,preserveAllPdfPages:true});
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.equal(report.pdfLayerObjects,1);
+  assert.deepEqual(report.appearancePages.map(({page,flattenedObjects})=>[page,flattenedObjects]),[[1,1],[2,0]]);
+  const reopened=await importNotability(await unzip(bytes),'visual');
+  assert.deepEqual(reopened.pages.map(page=>page.annotations.length),[0,0]);
+  const blank=await PDFDocument.create();
+  blank.addPage(size);
+  blank.addPage(size);
+  await assert.rejects(convert(input,'note',{appearancePdf:new Blob([await blank.save()]),preserveAllPdfPages:true}),/没有绘制内容/);
 });
 
 test('FreeNotes uses the supplied PDF for highlighted text without flattening other pages',async()=>{
@@ -4197,6 +4311,23 @@ test('rebuilt PDF retains distinct layer visibility across source PDFs and repea
   const [first,second,repeat]=output.getPages();
   assert.equal(layer(first),layer(repeat));
   assert.notEqual(layer(first),layer(second));
+});
+
+test('Goodnotes round trip reuses a compatible native PDF template with editable ink',async()=>{
+  const pdf=await PDFDocument.create();
+  pdf.addPage([180,240]).drawText('Paper content',{x:20,y:50});
+  const pen=stroke([[10,20],[40,30]],[2,2],'#123456',1);
+  const first=await exportGoodNotes(documentModel('Native paper',[
+    sheet([330,440],{pdf,index:0},[pen]),
+  ]));
+  const input=new File([first.bytes],'native-paper.goodnotes');
+  const before=await importGoodNotes(await unzip(input),'Native paper');
+  const result=await exportGoodNotes(before);
+  const after=await importGoodNotes(await unzip(result.bytes),'Native paper');
+  assert.equal(result.pdfBackgrounds[0].method,'original-bytes');
+  assert.deepEqual(after.pages[0].paper.originalBytes,before.pages[0].paper.originalBytes);
+  assert.deepEqual(after.pages[0].size,before.pages[0].size);
+  assert.deepEqual(after.pages[0].annotations[0].points,before.pages[0].annotations[0].points);
 });
 
 test('Goodnotes scales PDF highlight and ink geometry in the exported paper attachment',async()=>{

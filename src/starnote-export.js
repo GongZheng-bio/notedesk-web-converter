@@ -3,7 +3,7 @@ import {field,uuid} from './wire.js';
 import {styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sheet} from './model.js';
 import {hasCompletePictureData,imageSize} from './image-size.js';
 import {hasCharacterHighlight} from './text-render.js';
-import {foldPdfAnnotationAppearances,isBlankPdfContent,makePdf,pageSize,pdfLinkTargetPages,readPdf,sameNotebookPaper} from './pdf.js';
+import {foldPdfAnnotationAppearances,isBlankPdfContent,matchesGoodNotesAppearanceSize,makePdf,pageSize,pdfLinkTargetPages,readPdf,sameNotebookPaper} from './pdf.js';
 
 const units=254/72;
 const json=(key,value)=>field(key,jsonBytes(value));
@@ -456,7 +456,7 @@ async function goodNotesAppearance(model, appearancePdf) {
     for (const [index,physical] of model.pageOrder.entries()) {
       currentPage=index+1;
       const size=pageSize(pdf.getPage(index));
-      if (!model.pages[physical-1].size.every((value,axis)=>Math.abs(value-size[axis])<=0.5)) {
+      if (!matchesGoodNotesAppearanceSize(model.pages[physical-1].size,size)) {
         throw Error('页面尺寸或方向与原笔记不一致');
       }
     }

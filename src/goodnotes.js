@@ -478,11 +478,16 @@ export async function importGoodNotes(files, name, {collectObjectFailures=false}
     if (asset) {
       const resource=paths.get(asset)??'attachments/'+asset;
       try {
-        if (!pdfs.has(asset)) pdfs.set(asset,await readPdf(read(resource)));
+        const originalBytes=read(resource);
+        if (!pdfs.has(asset)) pdfs.set(asset,await readPdf(originalBytes));
+        const pdf=pdfs.get(asset);
+        if (pdf.getPageCount()!==1) throw Error('多页 PDF 附件缺少已验证的页面映射');
+        paper={pdf,index:0,resource,originalBytes};
       } catch (error) {
-        throw objectFailure(pages.length+1,'Goodnotes PDF 底图',error.message);
+        const failure=objectFailure(pages.length+1,'Goodnotes PDF 底图',error.message);
+        if (!collectObjectFailures) throw failure;
+        objectIssues.push({...failure.objectIssue,alreadyCounted:true});
       }
-      paper={pdf:pdfs.get(asset),index:0,resource};
     }
     const path=row.text(2);
     if (!path.startsWith('notes/')) throw Error('Goodnotes 页面路径无效');
@@ -1077,13 +1082,22 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     const pid=uuid(), nid=adjacent(pid,1), template=uuid(), asset=uuid();
     const page=model.pages[n-1];
     if (!i) event(doc,30,join([f(1,doc),f(2,ver(model.name)),f(3,ver(nid)),f(6,ver('P')),f(7,ver(nid)),f(9,'auto'),stamp(),f(13,author),f(14,now),f(17,empty),f(18,empty),f(19,version),f(20,24)]));
-    // Goodnotes renders template attachments at 11/6 of their PDF size.
+    // Goodnotes displays a single-page template at 11/6 of its PDF size.
+    const backgroundPage=background[n-1];
+    const sourcePaper=backgroundPage.paper;
+    const originalPaper=sourcePaper?.originalBytes && sourcePaper.index===0 &&
+      sourcePaper.pdf.getPageCount()===1 && !backgroundPage.annotations.length &&
+      !backgroundPage.edits.length && !backgroundPage.links?.length &&
+      !backgroundPage.linkSource && !sourcePaper.linkSource &&
+      !backgroundPage.paperTemplate && !backgroundPage.paperBackgroundColor &&
+      pageSize(sourcePaper.pdf.getPage(0)).every((value,axis)=>Math.abs(value*11/6-page.size[axis])<1e-7)
+      ? sourcePaper.originalBytes : null;
     const linkStats={omitted:0};
-    const paper=await makePdf(base,[n],6/11,linkStats);
+    const paper=originalPaper ?? await makePdf(base,[n],6/11,linkStats);
     const resource='attachments/'+asset;
     const backgroundObjects=background[n-1].annotations.length;
     if (page.paper || backgroundObjects || page.paperTemplate || page.paperBackgroundColor) {
-      pdfBackgrounds.push({page:i+1,resource,resourcePage:1,method:'rebuilt',flattenedObjects:backgroundObjects});
+      pdfBackgrounds.push({page:i+1,resource,resourcePage:1,method:originalPaper?'original-bytes':'rebuilt',flattenedObjects:backgroundObjects});
     }
     if(linkStats.omitted) omittedPageLinks.push({page:i+1,count:linkStats.omitted});
     const traces=page.annotations.map((item,index)=>({

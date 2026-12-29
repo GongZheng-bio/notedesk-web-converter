@@ -2,7 +2,7 @@ import {exportHiNote} from './hinote-export.js';
 import {importHiNote} from './hinote.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
-import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, sameBytes, sameNotebookPaper} from './pdf.js';
+import {foldPdfAnnotationAppearances, isBlankPdfContent, matchesGoodNotesAppearanceSize, makePdfWithLinkReport, readPdf, pageSize, sameBytes, sameNotebookPaper} from './pdf.js';
 import {sheet, documentModel, objectFailure} from './model.js';
 import {importFreeNotes, exportFreeNotes} from './freenotes.js';
 
@@ -588,7 +588,9 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     const size=pageSize(reference);
     const expand=originalPapers && page.marginNoteGaps?.length && Math.abs(size[0]-page.size[0])<=0.5 &&
       Math.abs(size[1]-page.originalHeight)<=0.5;
-    if (!expand && size.some((value,axis)=>Math.abs(value-page.size[axis])>0.5)) {
+    const sizeMatches=model.sourceFormat==='goodnotes' ? matchesGoodNotesAppearanceSize(page.size,size) :
+      size.every((value,axis)=>Math.abs(value-page.size[axis])<=0.5);
+    if (!expand && !sizeMatches) {
       throw objectFailure(number,type,'页面尺寸或方向与原笔记不一致');
     }
     const objects=byPage.get(number);
@@ -657,7 +659,11 @@ async function runConversion(file,target,options,state) {
       const appearanceBytes=options?.appearancePdf
         ? new Uint8Array(await options.appearancePdf.arrayBuffer()) : undefined;
       const appearancePdf=appearanceBytes ? await readPdf(appearanceBytes) : undefined;
-      model=await importFreeNotes(archive,name,{appearancePdf,appearanceBytes,
+      const preserveAllPdfPages=options?.preserveAllPdfPages===true;
+      if (preserveAllPdfPages && !appearancePdf) {
+        throw objectFailure(null,'FreeNotes 手写 PDF','保留整本 PDF 外观需要添加同一本笔记导出的手写 PDF');
+      }
+      model=await importFreeNotes(archive,name,{appearancePdf,appearanceBytes,preserveAllPdfPages,
         recoverErasedInk:options?.recoverErasedInk===true,preserveLegacyGlyphAppearance:target==='note',
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});
     } else if (source==='goodnotes') {
