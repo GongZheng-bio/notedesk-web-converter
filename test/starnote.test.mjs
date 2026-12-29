@@ -1172,7 +1172,7 @@ test('StarNote writes Unicode plain text and the styled text representation with
   assert.equal(reopened.strikethrough,true);
   assert.deepEqual(reopened.runs,styledReadback.runs);
   await assert.rejects(exportStarNote(sample({...caption,rotation:15})),{objectIssue:{page:1,type:'text',object:1,sourceObjectId:null,
-    reason:'StarNote 实验导出暂无法保留此文本的字体、样式或布局'}});
+    reason:'StarNote 暂无法可靠保留此文本框的旋转'}});
 });
 
 test('StarNote reports unsupported rich text and preserves the companion page on export',async()=>{

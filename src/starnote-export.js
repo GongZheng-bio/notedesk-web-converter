@@ -401,6 +401,10 @@ function textAppearanceReason(item) {
   if (item.lineHeight>0) return 'StarNote 暂无法可靠保留此文本的固定行高';
   if (item.letterSpacing) return 'StarNote 暂无法可靠保留此文本的字距';
   if (item.glyphBounds) return 'StarNote 暂无法可靠保留此文本的字形边界';
+  if (item.backgroundColor) return 'StarNote 暂无法可靠保留此文本框的背景色';
+  if (item.align==='center') return 'StarNote 暂无法可靠保留此文本的居中对齐';
+  if (item.align==='right') return 'StarNote 暂无法可靠保留此文本的右对齐';
+  if (item.rotation) return 'StarNote 暂无法可靠保留此文本框的旋转';
   return 'StarNote 实验导出暂无法保留此文本的字体、样式或布局';
 }
 
@@ -472,7 +476,8 @@ async function goodNotesAppearance(model, appearancePdf) {
   }
   let currentPage=null;
   try {
-    const pdf=await readPdf(new Uint8Array(await appearancePdf.arrayBuffer()));
+    const referenceBytes=new Uint8Array(await appearancePdf.arrayBuffer());
+    const pdf=await readPdf(referenceBytes);
     if (pdf.getPageCount()!==model.pageOrder.length) throw Error('PDF 页数与原笔记不一致');
     for (const [index,physical] of model.pageOrder.entries()) {
       currentPage=index+1;
@@ -484,10 +489,14 @@ async function goodNotesAppearance(model, appearancePdf) {
     const outputPages=model.pageOrder.map(physical=>model.pages[physical-1]);
     const appearancePages=[];
     const checkPaperOrder=createCompanionPaperOrderCheck(pdf,outputPages.length,index=>model.pages[model.pageOrder[index]-1]);
-    const orderChecks=[];
+    let orderChecks=[];
     for (const index of outputPages.keys()) {
       currentPage=index+1;
       orderChecks.push(await checkPaperOrder(index));
+    }
+    if (orderChecks.some(check=>check!=='unique-background-match')) {
+      const {checkGoodNotesCompanionOrder}=await import('./margin-paper-match.js');
+      orderChecks=await checkGoodNotesCompanionOrder(outputPages,referenceBytes,orderChecks,pdf.getPages().map(pageSize));
     }
     for (const {page,index,objects} of rows) {
       currentPage=index+1;
@@ -523,7 +532,7 @@ async function goodNotesAppearance(model, appearancePdf) {
     }
     return {...model,outputPages,appearancePages,pdfLinkTargetPagesAdded};
   } catch (error) {
-    const failure=objectFailure(currentPage,'Goodnotes 配套 PDF',error.message);
+    const failure=error.objectIssue ? error : objectFailure(currentPage,'Goodnotes 配套 PDF',error.message);
     failure.objectIssues=[...issues,failure.objectIssue];
     throw failure;
   }

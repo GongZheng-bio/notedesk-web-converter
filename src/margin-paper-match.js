@@ -1,3 +1,5 @@
+import {objectFailure} from './model.js';
+
 const assets=new URL('./vendor/pdfjs/',import.meta.url);
 const inkRenderScale=2;
 
@@ -53,6 +55,62 @@ export function createCompanionTextMatcher(bytes) {
     matchPaper:originalPapers=>matchPaperText(originalPapers,readReference),
     matchObjects:sourcePages=>matchCompanionTextObjects(sourcePages,readReference),
   };
+}
+
+export async function checkGoodNotesCompanionOrder(pages, bytes, orderChecks, referenceSizes) {
+  const originalPapers=new Map(pages.flatMap(({paper},index)=>paper?.originalBytes ? [[index+1,paper]] : []));
+  if (orderChecks.every(check=>check==='unique-background-match')) return orderChecks;
+  let matches;
+  try {
+    if (originalPapers.size) matches=await createCompanionTextMatcher(bytes).matchPaper(originalPapers);
+  } catch {
+    // Some source or companion pages have no extractable text.
+  }
+  const checks=orderChecks.map((check,index)=>{
+    const match=matches?.[index];
+    if (!match || check==='unique-background-match') return check;
+    if (match.page!==index+1) {
+      const error=objectFailure(index+1,'Goodnotes 配套 PDF',
+        '提供的 PDF 对应页正文与原笔记第 '+match.page+' 页相同，请核对页序');
+      Object.assign(error.objectIssue,{matchedSourcePage:match.page,pageIdentityMethod:'unique-normalized-pdf-text'});
+      throw error;
+    }
+    return match.confirmedRows>=2 ? 'unique-text-and-baseline-match' : check;
+  });
+  const unresolved=checks.flatMap((check,index)=>
+    ['unique-background-match','unique-text-and-baseline-match'].includes(check) ? [] : [index]);
+  if (typeof OffscreenCanvas==='undefined' || !unresolved.length || unresolved.length*pages.length>1200) return checks;
+  // Goodnotes can export the same page in native units or at 6/11 scale.
+  const scaled=pages.map(({size,annotations},index)=>{
+    const reference=referenceSizes[index];
+    const sx=reference[0]/size[0], sy=reference[1]/size[1];
+    return {size:reference,annotations:annotations.map(item=>item.kind==='stroke'
+      ? {...item,width:item.width*sx,points:item.points.map(([x,y])=>[x*sx,y*sy])}
+      : item.kind==='image' && item.rect ? {...item,rect:item.rect.map((value,axis)=>value*(axis%2?sy:sx))} : item)};
+  });
+  let visual;
+  try { visual=await matchCompanionVisualPages(scaled,bytes,unresolved); }
+  catch { return checks; }
+  for (const [index,match] of visual) {
+    assertCompanionVisualAgreement(index,match,'Goodnotes 配套 PDF');
+    if (match.page!==index+1) {
+      const error=objectFailure(index+1,'Goodnotes 配套 PDF',
+        '提供的 PDF 对应页包含原笔记第 '+match.page+' 页的'+(match.hits===undefined?'图片':'笔迹')+'，请核对页序');
+      Object.assign(error.objectIssue,{matchedSourcePage:match.page,pageIdentityMethod:match.method});
+      throw error;
+    }
+    checks[index]=match.method;
+  }
+  return checks;
+}
+
+export function assertCompanionVisualAgreement(index,match,type) {
+  if (!match.conflictingSourcePages) return;
+  const {image,ink}=match.conflictingSourcePages;
+  const error=objectFailure(index+1,type,
+    '配套 PDF 的图片匹配原笔记第 '+image+' 页，笔迹匹配第 '+ink+' 页，请核对页面内容');
+  error.objectIssue.conflictingSourcePages=match.conflictingSourcePages;
+  throw error;
 }
 
 // Match independent text objects that occur on exactly one source page.
@@ -200,21 +258,23 @@ export async function matchCompanionVisualPages(sourcePages,bytes,indices) {
           for (let i=0;i<data.length;i++) if (i%4!==3) difference+=Math.abs(actual[i]-data[i]);
           if (difference/(edge*edge*3)<=8) pages.add(source);
         }
-        if (pages.size===1) {
-          matches.set(index,{page:pages.values().next().value,method:'unique-rendered-image'});
-          continue;
-        }
-        if (!hasInk) continue;
-        const {data}=renderer.getImageData(0,0,width,height);
-        const candidates=inkAnchors.flatMap(({size,ink},sourceIndex)=>{
+        const imagePage=pages.size===1 ? pages.values().next().value : undefined;
+        const data=hasInk ? renderer.getImageData(0,0,width,height).data : null;
+        const candidates=data ? inkAnchors.flatMap(({size,ink},sourceIndex)=>{
           if (ink.length<3 || Math.abs(size[0]-viewport.width/inkRenderScale)>.5 ||
               Math.abs(size[1]-viewport.height/inkRenderScale)>.5) return [];
           const hits=ink.filter(item=>matchesBlankStroke(item,1,data,width,height)).length;
           return [{page:sourceIndex+1,hits,total:ink.length}];
-        });
+        }) : [];
         const strong=candidates.filter(({hits,total})=>hits>=3 && hits>=total*.75);
-        if (strong.length===1 && candidates.every(candidate=>candidate===strong[0] || candidate.hits<=1)) {
-          matches.set(index,{...strong[0],method:'unique-rendered-ink-paths'});
+        const inkMatch=strong.length===1 && candidates.every(candidate=>candidate===strong[0] || candidate.hits<=1)
+          ? strong[0] : undefined;
+        if (imagePage && inkMatch && imagePage!==inkMatch.page) {
+          matches.set(index,{conflictingSourcePages:{image:imagePage,ink:inkMatch.page}});
+        } else if (imagePage) {
+          matches.set(index,{page:imagePage,method:'unique-rendered-image'});
+        } else if (inkMatch) {
+          matches.set(index,{...inkMatch,method:'unique-rendered-ink-paths'});
         }
       } catch {
         // An unreadable page does not invalidate evidence from other pages.

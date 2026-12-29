@@ -1619,9 +1619,9 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       const visualPages=unresolvedOrder.filter(index=>replacements.has(index) &&
         !['unique-text-and-baseline-match','unique-note-text-objects'].includes(replacements.get(index).backgroundOrderCheck));
       if (appearanceBytes && visualPages.length && visualPages.length*pages.length<=1200) {
+        const {assertCompanionVisualAgreement,matchCompanionVisualPages}=await import('./margin-paper-match.js');
         let matches;
         try {
-          const {matchCompanionVisualPages}=await import('./margin-paper-match.js');
           const sourcePages=pages.map((page,index)=>({size:page.size,
             annotations:appearanceSourceAnnotations.get(index+1)??page.annotations}));
           matches=await matchCompanionVisualPages(sourcePages,appearanceBytes,visualPages);
@@ -1629,6 +1629,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           // A rendering failure leaves page identity unresolved.
         }
         for (const [index,match] of matches??[]) {
+          assertCompanionVisualAgreement(index,match,'FreeNotes 手写 PDF');
           const inkEvidence=match.hits===undefined ? {} : {matchedInkObjects:match.hits};
           if (match.page!==index+1) {
             const object=match.hits===undefined ? '图片' : '笔迹';

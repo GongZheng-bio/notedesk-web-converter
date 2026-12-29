@@ -485,12 +485,14 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       if (expectedBackground) {
         backgroundPages.push(index+1);
         verifiedPdfBackgroundPages.set(index+1,{page:index+1,sourcePage,resource:paper.resource??null,resourcePage:paper.index+1});
+      } else if (target==='starnote' && pdfResources) {
+        missingBackgrounds.push({page:index+1,sourcePage,type:'PDF 底图',reason:'导出回读发现未计划的 PDF 底图页引用'});
       }
     } else if (expectedBackground) {
       missingBackgrounds.push({page:index+1,sourcePage,type:'PDF 底图',reason:'导出回读缺少有效的 PDF 底图页引用'});
     }
   }
-  if (missingBackgrounds.length) throw Object.assign(Error(target==='onenote'?'导出回读缺少 OneNote 背景图片':'导出回读缺少 PDF 底图'),
+  if (missingBackgrounds.length) throw Object.assign(Error(missingBackgrounds[0].reason),
     {objectIssues:missingBackgrounds});
   const {originalPdfVerifiedPages,packagedPdfVerifiedPages}=verifyPdfBackgroundMappings(
     model,restored,pdfBackgrounds,verifiedPdfBackgroundPages,target,objectEncoding,pdfResources);
@@ -641,8 +643,11 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       : record.kind==='image' ? ['rect','rotation','opacity'] : [];
     const reference={page:record.page,sourcePage,kind:record.kind,sourceObjectId:record.sourceObjectId,
       targetObjectId:record.targetObjectId,modelObject:record.modelObject};
-    if (target==='note' && record.kind==='text' && original?.text!==actual.text) {
-      objectIssues.push({...reference,type:'文本',reason:'Notability 回读的原生文字内容与源对象不一致',
+    const verifyTextContent=(target==='note' && record.kind==='text') ||
+      (target==='starnote' && ['text','tag'].includes(record.kind));
+    if (verifyTextContent && original?.text!==actual.text) {
+      const app=target==='note' ? 'Notability' : 'StarNote';
+      objectIssues.push({...reference,type:'文本',reason:app+' 回读的原生文字内容与源对象不一致',
         expectedCharacters:[...(original?.text??'')].length,actualCharacters:[...actual.text].length});
     }
     const effectiveStyles=(target==='note' || target==='goodnotes') && record.kind==='text' &&
@@ -937,6 +942,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       strokeComparison.encodedWidthDifferences.push(largestEncodingDifference);
       if (widthChange?.minimumAppliedPoints>0) {
         objectIssues.push({...largestEncodingDifference,reason:'回读笔迹线宽与最小线宽调整计划不一致'});
+      } else if (widthChange?.visibilityAdjustedSamples?.length) {
+        objectIssues.push({...largestEncodingDifference,reason:'回读笔迹线宽与渐进细线补偿计划不一致'});
       }
     }
   }
@@ -1166,6 +1173,13 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
       if (!originalPapers) throw error;
       marginPageErrors.push(error);
     }
+  }
+  if (model.sourceFormat==='goodnotes' && referenceBytes &&
+      orderChecks.some(entry=>entry.backgroundOrderCheck!=='unique-background-match')) {
+    const {checkGoodNotesCompanionOrder}=await import('./margin-paper-match.js');
+    const checks=await checkGoodNotesCompanionOrder(model.pages,referenceBytes,
+      orderChecks.map(entry=>entry.backgroundOrderCheck),orderChecks.map(entry=>entry.size));
+    orderChecks.forEach((entry,index)=>{entry.backgroundOrderCheck=checks[index];});
   }
   if (marginPageErrors.length) {
     const [first]=marginPageErrors;
@@ -1833,20 +1847,20 @@ async function runConversion(file,target,options,state) {
     const legacyGlyph=Boolean(item?.glyphBounds);
     const usedDefaultFont=trace.textFonts?.usedDefault===true;
     if(!fonts.length && !legacyGlyph && !usedDefaultFont) return [];
-    const output=trace.method==='pdf-background'?'pdf-background':trace.targetObjects.length?'native':'unresolved';
     const appearancePage=appearanceByPage.get(output.appearancePages ? trace.page : sourcePage);
+    const outputKind=trace.method==='pdf-background'?'pdf-background':trace.targetObjects.length?'native':'unresolved';
     const objectIssues=(appearancePage?.objects??[]).filter(issue=>
       issue.sourceObjectId!=null && issue.sourceObjectId===trace.sourceObjectId);
-    const wholePageFallback=output==='pdf-background' && Boolean(appearancePage) && !objectIssues.length && !legacyGlyph;
+    const wholePageFallback=outputKind==='pdf-background' && Boolean(appearancePage) && !objectIssues.length && !legacyGlyph;
     const details=[...new Set(objectIssues.map(issue=>issue.detail).filter(Boolean))];
     if (wholePageFallback) details.push('companion-page');
-    const reason=output==='pdf-background' && legacyGlyph ? 'FreeNotes legacy glyph appearance uses companion PDF' :
-      output==='pdf-background' && objectIssues.length ? [...new Set(objectIssues.map(issue=>issue.reason))].join('；') :
+    const reason=outputKind==='pdf-background' && legacyGlyph ? 'FreeNotes legacy glyph appearance uses companion PDF' :
+      outputKind==='pdf-background' && objectIssues.length ? [...new Set(objectIssues.map(issue=>issue.reason))].join('；') :
         wholePageFallback ? '整页使用配套 PDF，文字随页面保留' :
-          output==='pdf-background' ? trace.reason??'source appearance is preserved in the PDF background' :
-            output==='native' ? null : trace.reason??'text object has no verified output record';
+          outputKind==='pdf-background' ? trace.reason??'source appearance is preserved in the PDF background' :
+            outputKind==='native' ? null : trace.reason??'text object has no verified output record';
     return [{page:trace.page,sourcePage,modelObject,sourceObjectId:trace.sourceObjectId??null,
-      representation:legacyGlyph?'legacy-glyph':'text',fonts,output,reason,
+      representation:legacyGlyph?'legacy-glyph':'text',fonts,output:outputKind,reason,
       ...(details.length ? {detail:details.join('、')} : {}),
       encodedFonts:trace.textFonts?.encoded??[],...(usedDefaultFont ? {usedDefaultFont} : {})}];
   });
@@ -1894,7 +1908,7 @@ async function runConversion(file,target,options,state) {
         ? (uncheckedPageOrder.length ? 'partially-matched' : 'all-replacement-pages-matched') : 'not-confirmed',
       sourceObjectAppearance:'not-compared',
       replacementPages:appearancePages.map(({page})=>page),
-      ...(source==='marginpkg' || source==='freenotes' ? {
+      ...(['marginpkg','freenotes','goodnotes'].includes(source) ? {
         pageOrderEvidence,uncheckedPageOrder,
       } : {}),
       ...(source==='marginpkg' ? {verifiedBlankInkPages:verifiedMarginInkPages.map(

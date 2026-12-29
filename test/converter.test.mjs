@@ -431,6 +431,45 @@ test('Goodnotes rejects any other original PDF page substituted for a tape page'
   }
 });
 
+test('Goodnotes rejects a rebuilt companion with the wrong background text',async()=>{
+  const size=[321,456];
+  const lines=[['Mangrove roots shelter young fish near the coast','Tides carry sediment toward the sheltered estuary'],
+    ['Ancient glaciers carved deep valleys beneath granite cliffs','Meltwater collects in the lakes below the mountain']];
+  const makePaper=async(order,annotated=false)=>{
+    const pdf=await PDFDocument.create();
+    for (const index of order) {
+      const page=pdf.addPage(size);
+      lines[index].forEach((line,row)=>page.drawText(line,{x:15,y:390-row*30,size:10}));
+      if (annotated) page.drawRectangle({x:25,y:180,width:60,height:12,color:rgb(.8,.4,.1)});
+    }
+    return pdf;
+  };
+  const paper=await makePaper([0,1]);
+  const tape={...stroke([[25,270],[85,270]],[12,12],'#cc661a',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const ink=stroke([[20,80],[60,85]],[2,2],'#123456',1);
+  const {bytes}=await exportGoodNotes(documentModel('Rebuilt paper',[
+    sheet(size,{pdf:paper,index:0},[tape]),sheet(size,{pdf:paper,index:1},[ink]),
+  ]),{nativeTape:true});
+  const source=new File([bytes],'Rebuilt paper.goodnotes');
+  const companion=async order=>new Blob([await (await makePaper(order,true)).save()]);
+  const wrong=await companion([1,0]);
+  const correct=await companion([0,1]);
+  for (const [target,read] of [['note',importNotability],['starnote',importStarNote]]) {
+    await assert.rejects(convert(source,target,{appearancePdf:wrong}),error=>
+      error.objectIssue?.page===1 && error.objectIssue?.matchedSourcePage===2 &&
+      error.objectIssue?.pageIdentityMethod==='unique-normalized-pdf-text',target);
+    const result=await convert(source,target,{appearancePdf:correct});
+    assert.equal(result.report.readbackVerification.status,'passed',target);
+    assert.deepEqual(result.report.companionPdfVerification.pageOrderEvidence,
+      [{page:1,method:'unique-text-and-baseline-match'}],target);
+    const {pages}=await read(await unzip(result.bytes),'Rebuilt paper');
+    assert.equal(pages.length,2,target);
+    assert.ok(pages[0].paper,target);
+    assert.equal(pages[0].annotations.length,0,target);
+    assert.equal(pages[1].annotations.filter(item=>item.kind==='stroke').length,1,target);
+  }
+});
+
 test('Goodnotes companion PDF accepts native PDF units and retains the other page ink',async()=>{
   const ink=stroke([[20,30],[100,45]],[2,3],'#2357ab',1);
   const tape={...ink,tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
@@ -494,6 +533,7 @@ test('Goodnotes to StarNote uses companion PDF for unsupported text while preser
   const reopened=await importStarNote(await unzip(result.bytes),'Text QA');
   assert.deepEqual(reopened.pages.map(page=>page.annotations.length),[1,0]);
   assert.deepEqual(result.report.appearancePages.map(item=>[item.page,item.objects[0].type]),[[2,'text']]);
+  assert.match(result.report.appearancePages[0].objects[0].reason,/文本框的旋转/);
   assert.equal(result.report.pdfBackgroundObjects,1);
 });
 
@@ -1752,6 +1792,24 @@ test('Notability readback rejects a replaced rebuilt PDF at the same resource an
     error.objectIssues?.[0].page===1 && /打包前生成的内容不一致/.test(error.message));
 });
 
+test('StarNote readback rejects a PDF background added to a plain page',async()=>{
+  const size=[200,300];
+  const pdf=await PDFDocument.create();
+  pdf.addPage(size).drawRectangle({x:20,y:30,width:40,height:50});
+  const paper={pdf,index:0};
+  const model=documentModel('Paper and plain page',[sheet(size,paper),sheet(size)]);
+  const planned=await exportStarNote(model);
+  const verify=bytes=>verifyExportReadback(bytes,'starnote',model.name,model,
+    planned.objectEncoding,planned.pdfBackgrounds,[],[],[],planned.pdfResources);
+  assert.deepEqual((await verify(planned.bytes)).packagedPdfVerifiedPages,[1]);
+  const unexpected=await exportStarNote({...model,pages:[model.pages[0],sheet(size,paper)]});
+  await assert.rejects(verify(unexpected.bytes),error=>{
+    assert.deepEqual(error.objectIssues,[{page:2,sourcePage:2,type:'PDF 底图',
+      reason:'导出回读发现未计划的 PDF 底图页引用'}]);
+    return true;
+  });
+});
+
 test('PDF → Huawei Notes embeds the original PDF bytes',async()=>{
   const source=await matrixPdf;
   const out=await convert(new File([source],'background.pdf'),'hinote');
@@ -1959,6 +2017,24 @@ test('export readback compares text and image layout properties for matched nati
   assert.deepEqual(changedResult.nativeObjectComparison.attributeDifferences.map(item=>[item.kind,item.property]),
     [['text','text'],['text','rect'],['text','fontSize'],['text','letterSpacing'],['text','wrappingWidth'],
       ['text','backgroundColor'],['image','rect'],['image','opacity'],['image','bytes']]);
+});
+
+test('StarNote readback rejects changed characters in a matched native text box',async()=>{
+  const caption={kind:'text',text:'中文 😀\nSecond line ',rect:[10,20,180,90],fontKey:'Arial',fontSize:14};
+  const model=documentModel('StarNote text content',[sheet([200,300],null,[caption])]);
+  const output=await exportStarNote(model);
+  const verify=source=>verifyExportReadback(output.bytes,'starnote',source.name,source,
+    output.objectEncoding,output.pdfBackgrounds);
+  assert.equal((await verify(model)).status,'passed');
+  const changed={...caption,text:caption.text.replace('中','英')};
+  await assert.rejects(verify({...model,pages:[sheet([200,300],null,[changed])]}),error=>{
+    const [issue]=error.objectIssues;
+    assert.equal(issue.page,1);
+    assert.equal(issue.targetObjectId,output.objectEncoding[0].targetObjects[0].targetObjectId);
+    assert.equal(issue.expectedCharacters,issue.actualCharacters);
+    assert.match(issue.reason,/StarNote 回读的原生文字内容与源对象不一致/);
+    return true;
+  });
 });
 
 test('conversion summary surfaces native object and pressure readback differences',async()=>{
@@ -2560,6 +2636,43 @@ test('FreeNotes checks ink on swapped companion pages while accepting repeated b
     await assert.rejects(run(order),error=>error.objectIssue?.page===1 &&
       error.objectIssue?.matchedSourcePage===2 && error.objectIssue?.matchedInkObjects===3);
   }
+});
+
+test('Goodnotes and FreeNotes reject companions with conflicting image and ink evidence',async t=>{
+  if (typeof createImageBitmap!=='function' || typeof OffscreenCanvas==='undefined') return t.skip('Image decoding unavailable');
+  const size=[330,440];
+  const canvas=new OffscreenCanvas(120,80), context=canvas.getContext('2d');
+  context.fillStyle='#b02518';
+  context.fillRect(0,0,120,80);
+  context.fillStyle='#12a655';
+  context.fillRect(0,0,60,80);
+  const bytes=new Uint8Array(await (await canvas.convertToBlob({type:'image/png'})).arrayBuffer());
+  const image={kind:'image',bytes,rect:[25,50,145,130]};
+  const ink=[70,100,130].map(y=>stroke([[175,y],[210,y+8],[260,y]],[3,3,3],'#123456',1));
+  const tape={...stroke([[25,225],[85,225]],[12,12],'#cc661a',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const pages=[sheet(size,null,[image,tape]),sheet(size,null,ink)];
+  const model=documentModel('Conflicting page identity',pages);
+  const [goodnotes,freenotes]=await Promise.all([exportGoodNotes(model,{nativeTape:true}),exportFreeNotes(model)]);
+  const reopened=await importGoodNotes(await unzip(goodnotes.bytes),model.name);
+  const correct=new Blob([await makePdf(reopened,[1,2])]);
+  const mixed=documentModel(model.name,[sheet(size,null,[...pages[0].annotations,...ink]),sheet(size,null,ink)]);
+  const wrongGoodnotes=new Blob([await makePdf({...reopened,pages:[
+    {...reopened.pages[0],annotations:[...reopened.pages[0].annotations,...reopened.pages[1].annotations]},reopened.pages[1],
+  ]},[1,2])]);
+  const wrongFreeNotes=new Blob([await makePdf(mixed)]);
+  const original=new File([goodnotes.bytes],'Conflicting page identity.goodnotes');
+  for(const target of ['note','starnote']) {
+    const result=await convert(original,target,{appearancePdf:correct});
+    assert.equal(result.report.readbackVerification.status,'passed',target);
+    assert.deepEqual(result.report.companionPdfVerification.pageOrderEvidence,[{page:1,method:'unique-rendered-image'}]);
+    await assert.rejects(convert(original,target,{appearancePdf:wrongGoodnotes}),error=>
+      error.objectIssue?.page===1 && error.objectIssue.conflictingSourcePages?.image===1 &&
+      error.objectIssue.conflictingSourcePages?.ink===2,target);
+  }
+  const freeFile=new File([freenotes.bytes],'Conflicting page identity.freenotes');
+  await assert.rejects(convert(freeFile,'note',{appearancePdf:wrongFreeNotes,preserveAllPdfPages:true}),error=>
+    error.objectIssue?.page===1 && error.objectIssue.conflictingSourcePages?.image===1 &&
+    error.objectIssue.conflictingSourcePages?.ink===2);
 });
 
 test('FreeNotes detects a displaced image-only companion page',async t=>{
@@ -5344,6 +5457,16 @@ test('StarNote to FreeNotes retains pressure differences below the old sample fl
   assert.equal(strokeComparison.comparedPoints,ink.points.length);
   assert.ok(strokeComparison.maxWidthDeltaPt>0.5);
   assert.ok(strokeComparison.maxEncodedWidthDeltaPt<1e-9);
+  const wrongPlan={...change,after:change.after.map((width,index)=>index===0 ? width+.01 : width)};
+  await assert.rejects(verifyExportReadback(output.bytes,'freenotes',source.name,source,
+    output.objectEncoding,output.pdfBackgrounds,[],[],[wrongPlan]),error=>{
+    const [issue]=error.objectIssues;
+    assert.equal(issue.page,1);
+    assert.equal(issue.targetObjectId,actual.targetObjectId);
+    assert.equal(issue.sample,1);
+    assert.match(issue.reason,/渐进细线补偿计划不一致/);
+    return true;
+  });
 });
 
 for (const sourceFormat of ['goodnotes','starnote']) {
