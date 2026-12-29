@@ -1400,7 +1400,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         const legacyGlyph=preserveLegacyGlyphAppearance && item.glyphBounds;
         const highlighted=appearancePdf && preserveHighlightedTextAppearance && hasCharacterHighlight(item);
         const textAppearance=(item.text?.trim() || item.backgroundColor) &&
-          (preserveTextAppearance ? (appearancePdf ? 'text-layout' : undefined) : textFallback?.(item,size));
+          (textFallback?.(item,size) ?? (preserveTextAppearance && appearancePdf ? 'text-layout' : undefined));
         if (!legacyGlyph && !highlighted && !textAppearance) continue;
         const detail=highlighted ? 'character-highlight' : legacyGlyph ? undefined : textAppearance;
         appearanceIssues.push({page:pageNumber,type:'FreeNotes 文本',object:index+1,
@@ -1408,7 +1408,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           ...(detail ? {detail} : {}),
           reason:highlighted ? '使用配套 PDF 保留字符高亮及原文字排版' : legacyGlyph ?
             'FreeNotes 字形外观不能从字体名称和边界可靠重建' : detail==='font-unverified' ?
-            'FreeNotes 字体未验证，Notability 可能替换字体' : '使用配套 PDF 保留源字体及文字排版'});
+            'FreeNotes 字体未验证，无法确认 Notability 或浏览器能按原字体绘制' : '使用配套 PDF 保留源字体及文字排版'});
       }
     }
     const page = sheet(size, paper, annotations.map(({item})=>item));

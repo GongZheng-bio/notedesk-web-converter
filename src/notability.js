@@ -805,10 +805,11 @@ function hasNotabilitySafeFont(item) {
   return fonts.length>0 && fonts.every(font=>notabilitySafeFont.test(normalizeNotabilityFont(font)));
 }
 
-export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,allowHighlight=false,sourceFormat}={}) {
+export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,allowHighlight=false,sourceFormat,editableText=true}={}) {
+  if (sourceFormat==='freenotes' && !hasNotabilitySafeFont(item)) return 'font-unverified';
+  if (!editableText) return;
   if (item.backgroundColor) return 'text-background';
   if (!allowHighlight && (item.highlightColor || item.runs?.some(run=>run.highlightColor))) return 'character-highlight';
-  if (sourceFormat==='freenotes' && !hasNotabilitySafeFont(item)) return 'font-unverified';
   // The native box origin is offset by a rotated five-unit inset.
   const angle=(item.rotation??0)*Math.PI/180;
   const originY=item.rect[1]-5*(size[0]/pageWidth)*(Math.sin(angle)+Math.cos(angle));

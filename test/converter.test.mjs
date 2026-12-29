@@ -3419,19 +3419,24 @@ test('FreeNotes unknown fonts require a companion PDF for Notability',async()=>{
   const text={kind:'text',text:'自定义字体',fontKey:'CustomFace',fontSize:18,color:'#123456',rect:[20,30,180,65]};
   const source=await exportFreeNotes(documentModel('Unknown font',[sheet(size,null,[text])]));
   const input=new File([source.bytes],'Unknown font.freenotes');
-  await assert.rejects(convert(input,'note',{editableText:true}),error=>{
-    assert.equal(error.objectIssue.page,1);
-    assert.equal(error.objectIssue.type,'FreeNotes 文本');
-    assert.equal(error.objectIssue.detail,'font-unverified');
-    return true;
-  });
   const pdf=await PDFDocument.create();
   pdf.addPage(size).drawText('appearance',{x:20,y:145,size:18});
-  const result=await convert(input,'note',{editableText:true,appearancePdf:new File([await pdf.save()],'appearance.pdf')});
-  assert.equal(result.report.readbackVerification.status,'passed');
-  assert.deepEqual(result.report.fontVerification.fallbackReasons,[{reason:'font-unverified',objects:1,fonts:['CustomFace']}]);
-  assert.equal(result.report.appearancePages[0].objects[0].detail,'font-unverified');
-  assert.equal((await importNotability(await unzip(result.bytes),'Unknown font')).pages[0].annotations.length,0);
+  const appearancePdf=new File([await pdf.save()],'appearance.pdf');
+  for (const editableText of [false,true]) {
+    await assert.rejects(convert(input,'note',{editableText}),error=>{
+      assert.equal(error.objectIssue.page,1);
+      assert.equal(error.objectIssue.type,'FreeNotes 文本');
+      assert.equal(error.objectIssue.detail,'font-unverified');
+      return true;
+    });
+    const result=await convert(input,'note',{editableText,appearancePdf});
+    assert.equal(result.report.readbackVerification.status,'passed');
+    assert.deepEqual(result.report.fontVerification.fallbackReasons,[{reason:'font-unverified',objects:1,fonts:['CustomFace']}]);
+    assert.equal(result.report.appearancePages[0].objects[0].detail,'font-unverified');
+    const [page]=(await importNotability(await unzip(result.bytes),'Unknown font')).pages;
+    assert.ok(page.paper?.pdf);
+    assert.equal(page.annotations.length,0);
+  }
 });
 
 test('FreeNotes Helvetica Neue remains eligible for Notability native text',async()=>{

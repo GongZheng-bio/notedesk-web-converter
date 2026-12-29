@@ -942,8 +942,8 @@ async function runConversion(file,target,options,state) {
         preserveTextAppearance:target==='pdf' || (target==='note' && options?.editableText!==true),
         requireTapeTextureAppearance:!sameFormat,
         preserveHighlighterAppearance:target==='pdf',
-        textFallback:target==='note' && options?.editableText===true
-          ? (item,size)=>notabilityTextFallback(item,size,{sourceFormat:source}) : undefined,
+        textFallback:target==='note'
+          ? (item,size)=>notabilityTextFallback(item,size,{sourceFormat:source,editableText:options?.editableText===true}) : undefined,
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});
     } else if (source==='goodnotes') {
       model=await importGoodNotes(archive,name,{collectObjectFailures:true});
