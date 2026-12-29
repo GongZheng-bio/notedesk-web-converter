@@ -1662,6 +1662,42 @@ test('conversion summary reports source and fallback object counts', async () =>
   assert.ok(change.after[0]>change.before[0]);
 });
 
+test('width change output classification follows native and PDF object traces',async()=>{
+  const {classifyWidthChangeOutput}=await import('../src/converter.js');
+  const target=targetObjectId=>({targetObjectId});
+  const traces=[
+    {page:1,modelObject:1,method:'native-layer',targetObjects:[target('native-1')]},
+    {page:1,modelObject:2,method:'pdf-background',targetObjects:[]},
+    {page:2,modelObject:1,method:'pdf-layer',targetObjects:[]},
+    {page:2,modelObject:2,method:'pdf-background',targetObjects:[target('native-2')]},
+    {page:3,modelObject:1,method:'pdf-background+native-card',targetObjects:[target('mixed-card')]},
+  ];
+  const changes=[
+    {page:1,object:1,targetObjectId:'native-1'},
+    {page:1,object:2},
+    {page:2,object:1},
+    {page:2,object:2,targetObjectId:'native-2'},
+    {page:2,object:3,targetObjectId:'missing'},
+    {page:3,object:1,targetObjectId:'mixed-card'},
+  ];
+  const result=classifyWidthChangeOutput(changes,traces);
+  assert.deepEqual(result.changes.map(change=>change.output),
+    ['native','pdf-background','pdf-background','partly-pdf-background','unclassified','partly-pdf-background']);
+  assert.deepEqual(result.counts,{nativeObjects:1,pdfBackgroundObjects:2,partlyPdfBackgroundObjects:2,unclassifiedObjects:1});
+  const {english}=await import('../src/language.js');
+  assert.equal(english('1 页 · 线宽调整对象去向：原生 1 个，PDF 底图 2 个，原生与底图混合 3 个，无法分类 4 个'),
+    '1 page · Width change output. Native 1 objects, PDF background 2 objects, mixed native and PDF background 3 objects, unclassified 4 objects.');
+});
+
+test('conversion report separates native width changes from PDF background objects',async()=>{
+  const ink=stroke([[10,30],[40,30]],[0.2,0.2],'#173a7c',1);
+  const source=await exportGoodNotes(documentModel('Width output layer',[sheet([200,120],null,[ink])]));
+  const output=await convert(new File([source.bytes],'Width output layer.goodnotes'),'note');
+  assert.equal(output.report.widthChanges.length,1);
+  assert.equal(output.report.widthChanges[0].output,'native');
+  assert.deepEqual(output.report.widthChangeOutput,{nativeObjects:1,pdfBackgroundObjects:0,partlyPdfBackgroundObjects:0,unclassifiedObjects:0});
+});
+
 test('downloads contain external files with distinct names', async()=>{
   assert.equal(sourceKind('私有.notedesk'),null);
   await assert.rejects(convert(new File(['x'],'a.pdf'),'notedesk'),/暂不支持/);
@@ -2678,6 +2714,11 @@ test('FreeNotes experimental erasure clips between samples and preserves pressur
   const traces=converted.report.objectEncoding.filter(trace=>trace.erasureFragment);
   assert.deepEqual(traces.map(trace=>trace.erasureFragment),[1,2].map(index=>({sourceObjectId:'partial-erase',index,count:2})));
   assert.ok(traces.every(trace=>trace.targetObjects.length===1));
+  assert.deepEqual(converted.report.erasureRecovery.outputCounts,{native:2,pdfBackground:0,partlyPdfBackground:0,unclassified:0});
+  assert.deepEqual(converted.report.erasureRecovery.outputFragments.map(({page,sourceObjectId,index,count,output,targetObjectIds})=>
+    ({page,sourceObjectId,index,count,output,targetObjectIds})),
+  traces.map(trace=>({page:trace.page,...trace.erasureFragment,output:'native',
+    targetObjectIds:trace.targetObjects.map(target=>target.targetObjectId)})));
   const reference=await PDFDocument.create();
   reference.addPage([791,900]).drawRectangle({x:15,y:30,width:37,height:9});
   const fallback=await convert(file,'goodnotes',{recoverErasedInk:true,appearancePdf:new Blob([await reference.save()])});

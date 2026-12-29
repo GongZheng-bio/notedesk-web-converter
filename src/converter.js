@@ -105,6 +105,25 @@ const isInPdfBackground = ({method}) =>
   ['pdf-background','pdf-layer'].includes(method);
 const isPartlyInPdfBackground = ({method}) => method==='pdf-background+native-card';
 
+export function classifyWidthChangeOutput(widthChanges,objectEncoding) {
+  const outputForChange=change=>{
+    const trace=objectEncoding?.find(item=>change.targetObjectId
+      ? item.targetObjects.some(targetObject=>targetObject.targetObjectId===change.targetObjectId)
+      : item.page===change.page && item.modelObject===change.object);
+    if (!trace) return 'unclassified';
+    const partlyInPdf=isPartlyInPdfBackground(trace);
+    const inPdf=isInPdfBackground(trace);
+    if (partlyInPdf) return 'partly-pdf-background';
+    const hasNative=trace.targetObjects.length>0;
+    return inPdf && hasNative ? 'partly-pdf-background' : inPdf ? 'pdf-background' : 'native';
+  };
+  const changes=widthChanges.map(change=>({...change,output:outputForChange(change)}));
+  const count=output=>new Set(changes.filter(change=>change.output===output)
+    .map(({page,object})=>page+'/'+object)).size;
+  return {changes,counts:{nativeObjects:count('native'),pdfBackgroundObjects:count('pdf-background'),
+    partlyPdfBackgroundObjects:count('partly-pdf-background'),unclassifiedObjects:count('unclassified')}};
+}
+
 function expectsPdfDrawing(item) {
   // Empty text boxes may still paint a background.
   if (item?.kind==='text') return Boolean(item.text || item.backgroundColor);
@@ -1217,6 +1236,7 @@ async function runConversion(file,target,options,state) {
   const encodedObjects=objectEncoding?.reduce((count,item)=>count+item.targetObjects.length,0)??null;
   const partlyFlattenedObjects=objectEncoding?.filter(isPartlyInPdfBackground).length??0;
   const tracedPdfObjects=objectEncoding?.filter(isInPdfBackground).length;
+  const {changes:widthChangesWithOutput,counts:widthChangeOutput}=classifyWidthChangeOutput(widthChanges,objectEncoding);
   const flattened=tracedPdfObjects===undefined
     ? (output.flattenedObjects==null || appearanceObjects===null ? null : output.flattenedObjects+appearanceObjects)
     : appearanceObjects===null ? null :
@@ -1277,6 +1297,24 @@ async function runConversion(file,target,options,state) {
       fidelityGrade,conversionMethod,archiveReadback,visualComparison:'not-compared',
       targetAppVerification:'not-tested',editing:{select:'not-tested',move:'not-tested',erase:'not-tested',continueEditing:'not-tested'}};
   })??null;
+  if (state.erasureRecovery && documentedObjectEncoding) {
+    const outputForFragment=trace=>{
+      const inPdf=isInPdfBackground(trace) || isPartlyInPdfBackground(trace);
+      const hasNative=trace.targetObjects.length>0 || isPartlyInPdfBackground(trace);
+      return inPdf && hasNative ? 'partly-pdf-background' : inPdf ? 'pdf-background' :
+        hasNative ? 'native' : 'unclassified';
+    };
+    const fragments=documentedObjectEncoding.filter(trace=>trace.erasureFragment).map(trace=>({
+      page:trace.page,...trace.erasureFragment,output:outputForFragment(trace),
+      targetObjectIds:trace.targetObjects.map(target=>target.targetObjectId),
+    }));
+    state.erasureRecovery={...state.erasureRecovery,outputFragments:fragments,outputCounts:{
+      native:fragments.filter(item=>item.output==='native').length,
+      pdfBackground:fragments.filter(item=>item.output==='pdf-background').length,
+      partlyPdfBackground:fragments.filter(item=>item.output==='partly-pdf-background').length,
+      unclassified:fragments.filter(item=>item.output==='unclassified').length,
+    }};
+  }
   const textFontRecords=(documentedObjectEncoding??[]).flatMap(trace=>{
     if(trace.modelKind!=='text') return [];
     const item=traceModel.pages[(trace.sourcePage??model.pageOrder[trace.page-1])-1]
@@ -1321,8 +1359,9 @@ async function runConversion(file,target,options,state) {
     ...(output.pdfLinkTargetPagesAdded?.length ? {pdfLinkTargetPagesAdded:output.pdfLinkTargetPagesAdded} : {}),
     ...(model.pdfInkFallbacks?.length ? {pdfInkFallbacks:model.pdfInkFallbacks} : {}),
     pdfLayerObjects:flattened,
-    unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:[],widthUnit:'page-pt',widthChanges,widthQuantization,
+    unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:[],widthUnit:'page-pt',widthChanges:widthChangesWithOutput,widthQuantization,
     adjustedStrokeObjects:countWidthObjects(widthChanges),
+    widthChangeOutput,
     pressureVariationFlattenedStrokeObjects:countWidthObjects(widthChanges.filter(change=>change.pressureVariationFlattenedByMinimum)),
     visibilityAdjustedStrokeObjects:state.visibilityAdjustedStrokeObjects,
     ...(target==='freenotes'?{
@@ -1426,6 +1465,9 @@ async function runConversion(file,target,options,state) {
     '；原生文本 '+report.fontVerification.nativeTextObjects+' 个，PDF 底图保留 '+
     report.fontVerification.pdfBackgroundTextObjects+' 个。客户端字体替换数量未知，尚未实际验证');
   if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的线宽被调整，调整前后宽度见报告');
+  if (report.widthChangeOutput) details.push('线宽调整对象去向：原生 '+report.widthChangeOutput.nativeObjects+' 个，PDF 底图 '+
+    report.widthChangeOutput.pdfBackgroundObjects+' 个，原生与底图混合 '+report.widthChangeOutput.partlyPdfBackgroundObjects+
+    ' 个，无法分类 '+report.widthChangeOutput.unclassifiedObjects+' 个');
   if (report.minimumWidthStrokeObjects) {
     let count=0, before=Infinity, beforeMax=-Infinity, after=Infinity, afterMax=-Infinity;
     for (const change of widthChanges) {
