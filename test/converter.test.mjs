@@ -252,6 +252,40 @@ test('FreeNotes source PDF pages remain referenced as full-page fallbacks in Goo
   }
 });
 
+test('companion ink is drawn once while ink on untouched PDF paper can be removed after readback',{
+  skip:typeof OffscreenCanvas==='undefined',
+},async()=>{
+  const {unchangedCompanionPages}=await import('../src/margin-paper-match.js');
+  const size=[200,300];
+  const paperDoc=await PDFDocument.create();
+  paperDoc.addPage(size).drawRectangle({x:10,y:10,width:180,height:280,color:rgb(.96,.93,.83)});
+  const paperBytes=await paperDoc.save();
+  const paper={pdf:await readPdf(paperBytes),index:0,originalBytes:paperBytes};
+  const pen=stroke([[30,100],[100,110],[160,90]],[2,3,2],'#2357ab',1);
+  const tape={...stroke([[30,180],[120,180]],[16,16],'#eaaa36',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
+  const model=documentModel('Companion ink',[
+    sheet(size,paper,[pen,tape]),sheet(size,paper,[pen]),
+  ]);
+  const source=new File([(await exportGoodNotes(model,{nativeTape:true})).bytes],'Companion ink.goodnotes');
+  const companionBytes=await makePdf(model);
+  const companion={originalBytes:companionBytes,index:0};
+  for (const target of ['goodnotes','freenotes','note']) {
+    const {bytes,report}=await convert(source,target,{
+      roundTrip:target==='goodnotes',appearancePdf:new Blob([companionBytes]),
+    });
+    const reopened=await readers[target](await unzip(bytes),model.name);
+    assert.deepEqual(report.appearancePages.map(page=>page.page),[1],target);
+    assert.deepEqual(reopened.pages.map(page=>page.annotations.map(item=>item.kind)),[[],['stroke']],target);
+    assert.equal(report.readbackVerification.status,'passed',target);
+    const checks=[{number:1,paper:companion},{number:2,paper}];
+    const options={allowGoodNotesScale:true};
+    const full=await makePdf(reopened);
+    assert.deepEqual([...await unchangedCompanionPages(full,checks,options)],[1],target);
+    const withoutNativeInk=await makePdf({...reopened,pages:reopened.pages.map(page=>({...page,annotations:[]}))});
+    assert.deepEqual([...await unchangedCompanionPages(withoutNativeInk,checks,options)],[1,2],target);
+  }
+});
+
 for (const rotation of [0,90,180,270]) test('StarNote preserves an incoming link to a companion rotated '+rotation+' degrees',async()=>{
   const source=await PDFDocument.create();
   const first=source.addPage([200,300]), second=source.addPage([200,300]);
