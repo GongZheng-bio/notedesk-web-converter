@@ -404,7 +404,8 @@ function canEncodeInk(item, sourceFormat) {
   return item.kind==='stroke' && (!item.blend || item.highlighter===true) && !item.tapePattern && (!item.behindContent || nativeUnderlay) &&
     !item.texture && !item.closed && !item.shadow && !item.airbrush &&
     (!item.line || ['solid','dashed','dotted'].includes(item.line)) &&
-    penTypes.has(item.brush??'standard-ink') && !item.widthFactors?.some(f=>f<.1 || f>1);
+    // Normalizing diameters can round a 10% sample just below the pressure floor.
+    penTypes.has(item.brush??'standard-ink') && !item.widthFactors?.some(f=>!Number.isFinite(f) || f<.1-Number.EPSILON || f>1);
 }
 
 function starPaintBounds(item) {

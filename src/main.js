@@ -1,7 +1,7 @@
 import {wellnoteStatus} from './wellnote.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {english} from './language.js';
-import {inputFormats as formats, inputExtensions, supportsNoteAudio, supportsPdfObjectExtraction, defaultTarget, sourceKind, targets, outputName, supportMatrix} from './formats.js';
+import {inputFormats as formats, inputExtensions, supportsNoteAudio, supportsPdfObjectExtraction, defaultTarget, sourceKind, targets, outputName, supportMatrix, roundTripMatrix, directionReadbackEvidence} from './formats.js';
 
 const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
@@ -56,7 +56,7 @@ function renderSupportMatrix() {
   const table=$('support-matrix-table');
   const head=document.createElement('thead');
   const header=head.insertRow();
-  const headers=en ? ['Source','Target','Status'] : ['来源格式','目标格式','当前状态'];
+  const headers=en ? ['Source','Target','Sample readback','Target-app status'] : ['来源格式','目标格式','样本回读','客户端状态'];
   for (const value of headers) {
     const cell=element('th',value);
     cell.scope='col';
@@ -64,10 +64,13 @@ function renderSupportMatrix() {
   }
   const body=document.createElement('tbody');
   const names=new Map(targetButtons.map(button=>[button.dataset.format,button.lastElementChild.textContent]));
-  for (const item of supportMatrix) {
+  for (const item of [...supportMatrix,...roundTripMatrix]) {
     const row=body.insertRow();
     row.insertCell().textContent=names.get(item.source);
-    row.insertCell().textContent=names.get(item.target);
+    row.insertCell().textContent=names.get(item.target)+(item.source===item.target ? (en ? ' · Round trip' : ' · 同格式往返') : '');
+    row.insertCell().textContent=directionReadbackEvidence(item.source,item.target)
+      ? (en ? 'Passed on a StarNote sample' : 'StarNote 样本通过')
+      : (en ? 'No result listed' : '暂无记录');
     row.insertCell().textContent=localized(item.label)+(item.visualOnly ? (en ? ' · Visual output' : ' · 视觉输出') : '');
   }
   table.replaceChildren(head,body);

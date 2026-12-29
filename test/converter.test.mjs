@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PDFDocument,PDFName,PDFString,PDFHexString,degrees,decodePDFRawStream,rgb} from '../src/vendor/pdf-lib.mjs';
 import {auditObjectTraceCoverage,convert,formats,targets,sourceKind,outputName,zipDownloads,verifyExportReadback} from '../src/converter.js';
-import {directionStatus,supportMatrix} from '../src/formats.js';
+import {directionStatus,supportMatrix,roundTripMatrix,directionReadbackEvidence} from '../src/formats.js';
 import {concat,unzip,zipStore} from '../src/archive.js';
 import {isBlankPdfContent,makePdf,readPdf,pageSize,samePdfPage,readPdfDocumentAttachments} from '../src/pdf.js';
 import {documentModel,freeNotesInkIndexPath,sheet,stroke} from '../src/model.js';
@@ -35,6 +35,10 @@ test('conversion direction status stays explicit until a target app is tested',(
   assert.equal(directionStatus('goodnotes','onenote'),null);
   assert.equal(directionStatus('goodnotes','onenote',{experimentalOneNote:true})?.code,'experimental-unverified');
   assert.equal(supportMatrix.length,42);
+  assert.equal(roundTripMatrix.length,7);
+  assert.ok(roundTripMatrix.every(item=>item.source===item.target && item.label.includes('未完成实际软件验证')));
+  assert.equal([...supportMatrix,...roundTripMatrix].filter(({source,target})=>directionReadbackEvidence(source,target)).length,13);
+  assert.equal(directionReadbackEvidence('pdf','note'),null);
   assert.equal(new Set(supportMatrix.map(item=>item.source+'>'+item.target)).size,42);
   assert.ok(supportMatrix.every(item=>item.code && item.label && item.target!==item.source));
 });
@@ -491,6 +495,11 @@ test('Goodnotes companion PDF accepts native PDF units and retains the other pag
       point.every((value,axis)=>Math.abs(value-ink.points[index][axis])<0.001)));
     assert.ok(reopened.pages[1].size.every((value,axis)=>Math.abs(value-[440,330][axis])<0.001));
   }
+  const standalone=await convert(source,'pdf',{appearancePdf});
+  const reopenedPdf=await readPdf(standalone.bytes);
+  assert.deepEqual(reopenedPdf.getPages().map(page=>pageSize(page).map(Math.round)),[[180,240],[240,180]]);
+  assert.deepEqual(standalone.report.appearancePages.map(page=>page.page),[2]);
+  assert.equal(standalone.report.readbackVerification.status,'passed');
   pdf.getPage(1).setWidth(230);
   for (const target of ['note','starnote']) {
     await assert.rejects(convert(source,target,{appearancePdf:new Blob([await pdf.save()])}),/页面尺寸或方向/);
@@ -1311,6 +1320,7 @@ for(const kind of Object.keys(writers)) test(kind+' same-format PDF background r
   assert.ok(!targets(kind).includes(kind));
   const result=await convert(file,kind,{roundTrip:true});
   assert.equal(result.report.source,kind);
+  assert.equal(result.report.directionStatus.label.includes('未完成实际软件验证'),true);
   assert.equal(result.report.readbackVerification.status,'passed');
   assert.equal(result.report.objectTraceCoverage.status,'complete');
   await checkMatrixPaper(kind,result.bytes);
@@ -5279,6 +5289,10 @@ test('FreeNotes recording export reports page-link loss and rejects invalid audi
       assert.match(error.objectIssue.reason,/missing-audio\.m4a/);
       return true;
     });
+  assert.equal(recordedTrace.recordedAt,convertedModel.recordings[0].recordedAt);
+  await assert.rejects(verifyExportReadback(converted.bytes,'freenotes','Recording metadata',
+    sourceModel,[],[],[],[{...recordedTrace,recordedAt:recordedTrace.recordedAt+1000}]),
+    error=>error.objectIssue?.type==='录音' && /录音创建时间/.test(error.message));
   const changedAudioFiles=await unzip(converted.bytes);
   const changedAudioPath=[...changedAudioFiles.keys()].find(path=>path.endsWith('/'+recordedTrace.targetFile));
   changedAudioFiles.set(changedAudioPath,Uint8Array.of(99,98,97));
@@ -5334,6 +5348,22 @@ test('FreeNotes verifies original recording metadata even when no audio is recog
   const disabledFiles=await unzip(disabled.bytes);
   assert.ok(![...disabledFiles.keys()].some(path=>path.endsWith('/'+extension)));
   assert.equal(disabled.report.readbackVerification.verifiedNativeRecordingFiles,undefined);
+});
+
+test('PDF paints StarNote tape patterns over the original rectangular boundary',async()=>{
+  const tape={...stroke([[20,75],[60,75]],[10,10],'#90dedd',1),tapeRect:[20,70,60,80]};
+  const contents=async pattern=>{
+    const doc=documentModel('Tape',[sheet([200,300],null,[{...tape,tapePattern:pattern}])]);
+    const pdf=await PDFDocument.load(await makePdf(doc));
+    return pdf.getPage(0).node.Contents().asArray().map(ref=>{
+      const stream=pdf.context.lookup(ref);
+      return Buffer.from(decodePDFRawStream(stream).decode()).toString();
+    }).join('\n');
+  };
+  const solid=await contents('TAPE_FILL_STYLE_PURE_COLOR');
+  const patterned=await contents('TAPE_FILL_STYLE_BIAS');
+  assert.match(patterned,/20 -230 m\s+60 -230 l\s+60 -220 l\s+20 -220 l/);
+  assert.ok(patterned.split(' rg').length>solid.split(' rg').length);
 });
 
 test('Notability keeps a solid rectangular StarNote tape in the PDF by default',async()=>{
@@ -5632,6 +5662,10 @@ test('FreeNotes readback distinguishes native snapped geometry from plain pen st
   const doc=documentModel('Snapped line',[sheet([300,400],null,[{...ink,starGeometry:'line'},ink])]);
   doc.sourceFormat='starnote';
   const out=await exportFreeNotes(doc);
+  const {pages}=await importFreeNotes(await unzip(out.bytes),doc.name);
+  const [snapped,freehand]=pages[0].annotations;
+  assert.ok(Math.abs(snapped.width-ink.width)<1e-8);
+  assert.ok(freehand.width>ink.width);
   const [line,pen]=out.objectEncoding;
   assert.deepEqual([line,pen].map(trace=>trace.targetObjects[0].kind),['shape','stroke']);
   const verify=traces=>verifyExportReadback(out.bytes,'freenotes',doc.name,doc,traces,out.pdfBackgrounds);

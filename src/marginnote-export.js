@@ -87,6 +87,15 @@ export async function exportMarginNote(model, {title = model.name, nativeText = 
       if(nativeText) nativeTextCards[id]={fontSize:item.fontSize,color:item.color,opacity:item.opacity,fontKey:item.fontKey};
     }
   }
+  for (const card of model.marginRetainedCards??[]) {
+    const page=model.pageOrder.indexOf(card.page)+1;
+    const endPage=model.pageOrder.indexOf(card.endPage)+1;
+    if (!page || !endPage) continue;
+    const {id,title,text,start,end,mindPos}=card;
+    insert(db,'ZBOOKNOTE',['Z_PK','Z_ENT','Z_OPT','ZSTARTPAGE','ZENDPAGE','ZTYPE','ZNOTE_DATE','ZBOOKMD5','ZNOTEID','ZNOTETITLE','ZNOTES_TEXT','ZSTARTPOS','ZENDPOS','ZTOPICID','ZMINDPOS'],
+      [++nativeCards,5,1,page,endPage,256,ts,short,id,title,text,start,end,topicId,mindPos]);
+    flattenedCards[id]=marginCardFingerprint([topicId,page,endPage,title,text,start,end,mindPos]);
+  }
   const options={maxPageNo:model.pageOrder.length};
   if (nativeCards && nativeText) options.noteDeskNativeTextCards={version:2,pdf:short,cards:nativeTextCards};
   if (nativeCards && !nativeText) options.noteDeskFlattenedCards={version:1,pdf:short,cards:flattenedCards};

@@ -1034,7 +1034,7 @@ function eraseStrokeFragments(points,diameters,erasers) {
   return fragments;
 }
 
-export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false,preserveTextAppearance=false,requireTapeTextureAppearance=false,preserveHighlighterAppearance=false,textFallback,imageNeedsSourceAppearance,reuseTapeStyle=false,reuseErasure=false,reuseRecordingFiles=false} = {}) {
+export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false,preserveTextAppearance=false,requireTapeTextureAppearance=false,preserveHighlighterAppearance=false,textFallback,imageNeedsSourceAppearance,preserveHighDepthImageAppearance=false,reuseTapeStyle=false,reuseErasure=false,reuseRecordingFiles=false} = {}) {
   const roots = [...files.keys()].filter(path => path.endsWith('.frnote/document.dat'));
   if (roots.length !== 1) throw Error('自由笔记文档目录无效');
   const root = roots[0].slice(0, -'document.dat'.length);
@@ -1463,12 +1463,15 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             'Notability 原生文本框无法保留此多行文本的行高，请使用配套 PDF 保留原排版' : '使用配套 PDF 保留源字体及文字排版'});
       }
     }
-    if (appearancePdf && imageNeedsSourceAppearance) {
+    if (appearancePdf && (imageNeedsSourceAppearance || preserveHighDepthImageAppearance)) {
       for (const [index,{item}] of annotations.entries()) {
-        if (item.kind!=='image' || !imageNeedsSourceAppearance(item,size,pageNumber-1)) continue;
+        if (item.kind!=='image') continue;
+        const highDepth=preserveHighDepthImageAppearance && item.bytes[0]===137 && item.bytes[24]===16;
+        if (!highDepth && !imageNeedsSourceAppearance?.(item,size,pageNumber-1)) continue;
         appearanceIssues.push({page:pageNumber,type:'FreeNotes 图片',object:index+1,sourceObjectId:item.sourceId,
-          status:'appearance-unsupported',alreadyCounted:true,detail:'image-page-origin',
-          reason:'图片靠近后续页的页首，使用配套 PDF 保留原始位置和外观'});
+          status:'appearance-unsupported',alreadyCounted:true,detail:highDepth ? 'image-high-depth' : 'image-page-origin',
+          reason:highDepth ? '使用配套 PDF 保留 16 位 PNG 的原始色彩与缩放显示' :
+            '图片靠近后续页的页首，使用配套 PDF 保留原始位置和外观'});
       }
     }
     const page = sheet(size, paper, annotations.map(({item})=>item));
@@ -1779,7 +1782,8 @@ function writeRecordings(model,enabled,include,warnings) {
     recordingEncoding.push(trace);
     if(!enabled) trace.reason='未启用录音迁移';
     else if(page!=null && !pages.has(page)) trace.reason='录音关联页不在导出范围内';
-    else if(!bytes?.length || !/[.]m4a$/i.test(audio.name)) trace.reason='录音缺失或非 M4A';
+    else if(!bytes?.length) trace.reason='录音资源缺失或为空';
+    else if(!/[.]m4a$/i.test(audio.name)) trace.reason='自由笔记只能迁移 M4A 录音';
     else if(!Number.isFinite(duration) || duration<=0 || !(recordedAt>0 && recordedAt<=8.64e15)) trace.reason='录音时长或创建时间无效';
     else {
       const id=uuid(),targetFile=id+'.m4a';
@@ -1788,7 +1792,7 @@ function writeRecordings(model,enabled,include,warnings) {
       rows.push(f(1,join([f(1,id),f(2,audio.title||'录音 '+(index+1)),f(3,timestamp),
         f(4,join([f(1,timestamp),real(2,duration)])),f(6,0),f(7,'m4a')])));
       include('Records/'+targetFile,bytes);
-      Object.assign(trace,{status:'exported',targetFile,durationSeconds:duration,timingPreserved:false,
+      Object.assign(trace,{status:'exported',targetFile,durationSeconds:duration,recordedAt,timingPreserved:false,
         pageAssociationPreserved:page==null?null:false});
     }
   }
@@ -1926,9 +1930,13 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     function addStroke(candidate) {
       const original=candidate.points===sourceItem.points ? sourceItem : candidate;
       const nativeGeometry=candidate.oneNoteNativePolygon || candidate.notabilityNativeGeometry;
-      const geometrySnap=nativeGeometry ? freeSnap(candidate,scale) : undefined;
+      // Resolve snapped geometry before compensating freehand widths.
+      const snap=(nativeGeometry ? freeSnap(candidate,scale) : undefined) ??
+        resaveFreeCurve(candidate,scale) ??
+        (model.sourceFormat==='starnote' || candidate.goodnotesStraight || candidate.freeNotesPolygon ||
+          candidate.freeNotesStraightGeometry ? freeSnap(candidate,scale) : undefined);
       const {ink:preparedInk,encoded,minimum,entirelyThinStandardInk,gridAdjusted,penAdjusted,goodPen,marginPen,
-        preservePressureWidths,thinPressure}=prepareStroke(candidate,!!geometrySnap);
+        preservePressureWidths,thinPressure}=prepareStroke(candidate,!!snap);
       let ink=preparedInk;
       if (gridAdjusted) adjustedStrokes++;
       if (penAdjusted && goodPen) adjustedStrokes++;
@@ -1943,8 +1951,6 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         from,to:freeBrushNames[tool],targetBrushCode:tool,
         ...(from==='tape' ? {texturePreserved:ink.freeNotesTapeStyle ? null : false,
           revealInteractionPreserved:ink.freeNotesTapeStyle ? null : false} : {})});
-      const snap=geometrySnap ?? resaveFreeCurve(ink,scale) ?? (model.sourceFormat==='starnote' || ink.goodnotesStraight || ink.freeNotesPolygon || ink.freeNotesStraightGeometry
-        ? freeSnap(ink,scale) : undefined);
       if(snap && (sourceItem.kind==='stroke' || nativeGeometry)) nativeShapes++;
       const previousWidthChanges=widthChanges.length;
       const pressureFloor=2.1/scale;

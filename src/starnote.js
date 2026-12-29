@@ -1,4 +1,4 @@
-import {nibFactors,flatMarker} from './starnote-ink.js';
+import {nibFactors,flatMarker,isKnownStarNoteTapePattern} from './starnote-ink.js';
 import {backplate,ruledPaper,sealCover} from './starnote-art.js';
 import {vectorImage} from './starnote-svg.js';
 import {unzip,jsonValue} from './archive.js';
@@ -312,11 +312,15 @@ async function addObject(row,page,files,root,points,warnings) {
     const pressure=samples.map(([,,value],index)=>Math.min(1,Math.max(.1,ballpointPenUp && index===samples.length-1 ? 1 : value)));
     const options=json(row,24).repo??{};
     if(type===39) {
+      // Native StarNote writes an empty string for the default bias pattern.
+      const storedPattern=options.KEY_TAPE_FILL_STYLE;
+      const pattern=storedPattern==='' || storedPattern==null ? 'TAPE_FILL_STYLE_BIAS' : storedPattern;
+      if (!isKnownStarNoteTapePattern(pattern)) throw Error('StarNote 胶带纹理无法识别，无法确认原始外观');
       const rectangle=options.KEY_NEW_SUB_SHAPE_TYPE===1;
       const path=rectangle ? [[rect[0],(rect[1]+rect[3])/2],[rect[2],(rect[1]+rect[3])/2]] : line;
       emit(path,rectangle && zoom>0 ? {width:(rect[3]-rect[1])/zoom} : {});
       const ink=target.at(-1);
-      ink.tapePattern=options.KEY_TAPE_FILL_STYLE || 'TAPE_FILL_STYLE_BIAS';
+      ink.tapePattern=pattern;
       if(rectangle) ink.tapeRect=rect.map(q=>q*scale);
       if ([1,7,36].includes(options.KEY_NEW_SUB_SHAPE_TYPE) && !row.text(13) &&
           line.every(point=>point.every(value=>Math.abs(value)<1e7))) {

@@ -1,3 +1,4 @@
+import {tapePaths} from './starnote-ink.js';
 import {crc32} from './archive.js';
 import {jpeg2000Size} from './image-size.js';
 import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
@@ -1083,10 +1084,10 @@ export function pdfPageBookmarkEntries(pdf) {
   return entries;
 }
 
-export async function makePdfWithLinkReport(model, pages = model.pageOrder, {verifyPages=false,writePageBookmarks=false,preserveOutlines=writePageBookmarks} = {}) {
+export async function makePdfWithLinkReport(model, pages = model.pageOrder, {verifyPages=false,writePageBookmarks=false,preserveOutlines=writePageBookmarks,outputScale=1} = {}) {
   const stats={omitted:0,byPage:pages.map(()=>0)};
   const pdfPageRecords=verifyPages ? [] : undefined;
-  const bytes=await makePdf(model,pages,1,stats,pdfPageRecords,{writePageBookmarks,preserveOutlines});
+  const bytes=await makePdf(model,pages,outputScale,stats,pdfPageRecords,{writePageBookmarks,preserveOutlines});
   const omittedPageLinks=stats.byPage.flatMap((count,index)=>count ? [{page:index+1,count}] : []);
   const warnings=stats.omitted ? [stats.omitted+' 条页面跳转链接未随笔记导出'] : [];
   if (stats.omittedOutlines) warnings.push(stats.omittedOutlines+' 项 PDF 目录无法保留原跳转');
@@ -1320,8 +1321,13 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
         if(multiplyFreeNotesMarker && nextMarker && !markerGroup) {
           markerGroup=(await PDFDocument.create()).addPage([width,height]);
         }
-        for (const ink of displayPaths(item)) {
-          if (ink.kind==='stroke' && ink.tapeRect && ink.tapePattern==='TAPE_FILL_STYLE_PURE_COLOR') {
+        const paths=displayPaths(item).flatMap(ink=>{
+          if (ink.kind!=='stroke' || !ink.tapePattern || ink.tapePattern==='TAPE_FILL_STYLE_PURE_COLOR') return [ink];
+          const [body,...marks]=tapePaths(ink);
+          return [ink.tapeRect ? ink : body,...marks.map(mark=>({...mark,tapeRect:undefined}))];
+        });
+        for (const ink of paths) {
+          if (ink.kind==='stroke' && ink.tapeRect && ink.tapePattern) {
             const [left,top,right,bottom]=ink.tapeRect;
             const corners=[[left,top],[right,top],[right,bottom],[left,bottom]].map(point);
             const path=corners.map((p,i)=>(i?'L ':'M ')+p.x+' '+(-p.y)).join(' ')+' Z';
@@ -1620,16 +1626,17 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
         continue;
       }
       const page=outputs[file.page-1];
-      const [left,top,right,bottom]=file.rect;
+      const [left,top,right,bottom]=file.rect.map(value=>value*outputScale);
       const a=pagePoint(page,[left,top]), b=pagePoint(page,[right,bottom]);
       const rect=[Math.min(a.x,b.x),Math.min(a.y,b.y),Math.max(a.x,b.x),Math.max(a.y,b.y)];
-      const original=file.originalPdfRect && {...file,rect:file.originalPdfRect};
+      const scaledFile={...file,rect:[left,top,right,bottom]};
+      const original=file.originalPdfRect && {...file,rect:file.originalPdfRect.map(value=>value*outputScale)};
       const candidates=original ? existing.filter(item=>matchesPdfAttachment(item,original)) : [];
       const match=candidates.length===1 ? existing.indexOf(candidates[0]) :
-        existing.findIndex(item=>matchesPdfAttachment(item,file));
+        existing.findIndex(item=>matchesPdfAttachment(item,scaledFile));
       if (match>=0) {
         const [retained]=existing.splice(match,1);
-        if (!matchesPdfAttachment(retained,file)) retained.annotation.set(PDFName.of('Rect'),pdf.context.obj(rect));
+        if (!matchesPdfAttachment(retained,scaledFile)) retained.annotation.set(PDFName.of('Rect'),pdf.context.obj(rect));
         continue;
       }
       const stream=pdf.context.register(pdf.context.flateStream(file.bytes,{Type:'EmbeddedFile',Subtype:PDFName.of(file.mimeType)}));

@@ -706,6 +706,19 @@ test('StarNote export preserves solid paper color and reports pressure quantizat
   assert.ok(out.widthQuantization[0].after.every((width,i)=>Math.abs(width-read.annotations[0].width*read.annotations[0].widthFactors[i])<1e-8));
 });
 
+test('StarNote keeps a pencil stroke when normalization rounds its 10% tip below the floor',async()=>{
+  const {stroke}=await import('../src/model.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const ink={...stroke([[12,24],[30,49],[101,60]],[.1-Number.EPSILON/16,1,.5],'#123456',1),brush:'pencil'};
+  const model=documentModel('Pencil tip',[sheet([320,460],null,[ink])]);
+  model.sourceFormat='freenotes';
+  const out=await exportStarNote(model);
+  assert.equal(out.nativeStrokes,1);
+  const [restored]=(await importStarNote(await unzip(out.bytes),model.name)).pages[0].annotations;
+  assert.equal(restored.brush,'pencil');
+  assert.ok(Math.abs(restored.widthFactors[0]-.1)<1/32767);
+});
+
 test('StarNote preserves translucent paper in a verified PDF without flattening the ink',async()=>{
   const {exportStarNote}=await import('../src/starnote-export.js');
   const {stroke}=await import('../src/model.js');
@@ -1437,6 +1450,30 @@ test('StarNote re-encodes its own tags and tape as single native records',async(
   const tag=field(1,concat([field(1,'sample-tag'),field(12,45),box,
     field(8,row.data(8)),field(9,jsonBytes({textSize:1,textWidth:300})),field(10,jsonBytes(tagData))]));
   files.set(shapePath,zipStore([[entry,concat([tape,tag])]]));
+
+  const defaultFiles=new Map(files);
+  const defaultStyle=field(24,jsonBytes({repo:{KEY_NEW_SUB_SHAPE_TYPE:1,KEY_TAPE_FILL_STYLE:''}}));
+  const defaultTape=field(1,concat([defaultStyle,new Wire(tape).data(1)]));
+  defaultFiles.set(shapePath,zipStore([[entry,concat([defaultTape,tag])]]));
+  const defaultModel=await importStarNote(defaultFiles,'Default tape');
+  assert.equal(defaultModel.pages[0].annotations[0].tapePattern,'TAPE_FILL_STYLE_BIAS');
+
+  const unknownFiles=new Map(files);
+  const unknownStyle=field(24,jsonBytes({repo:{KEY_NEW_SUB_SHAPE_TYPE:1,KEY_TAPE_FILL_STYLE:'TAPE_FILL_STYLE_FUTURE'}}));
+  const unknownTape=field(1,concat([unknownStyle,new Wire(tape).data(1)]));
+  unknownFiles.set(shapePath,zipStore([[entry,concat([unknownTape,tag])]]));
+  const unknownFile=new File([zipStore([...unknownFiles])],'Unknown tape.note');
+  await assert.rejects(convert(unknownFile,'pdf'),error=>error.objectIssues?.some(issue=>
+    issue.page===1 && issue.sourceObjectId===row.text(1) && /胶带纹理/.test(issue.reason)));
+  const {PDFDocument}=await import('../src/vendor/pdf-lib.mjs');
+  const companion=await PDFDocument.create();
+  companion.addPage([200,200]).drawRectangle({x:20,y:20,width:80,height:20});
+  const fallback=await convert(unknownFile,'freenotes',{
+    appearancePdf:new File([await companion.save()],'appearance.pdf'),
+  });
+  assert.equal(fallback.report.readbackVerification.status,'passed');
+  assert.equal(fallback.report.appearancePages[0].objects[0].sourceObjectId,row.text(1));
+
 
   const original=await importStarNote(files,'Native objects');
   const out=await exportStarNote(original);

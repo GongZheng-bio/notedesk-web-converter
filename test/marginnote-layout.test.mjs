@@ -42,6 +42,13 @@ test('MarginNote reopens exported PDF pages without duplicating unchanged cards'
   assert.deepEqual(converted.bytes,files.get(pdfPath));
   assert.equal(converted.report.marginNoteLayout.cardsAlreadyInPdf,2);
   assert.equal(converted.report.marginNoteLayout.appendedPages,0);
+  const repeated=await convert(new File([out.bytes],'roundtrip.marginpkg'),'marginpkg',{roundTrip:true});
+  assert.equal(repeated.report.nativeObjects.card,2);
+  assert.equal(repeated.report.readbackVerification.matchedCardRecords,2);
+  const reread=await importMarginNote(await unzip(repeated.bytes),model.name,{linkedPdf:true});
+  assert.equal(reread.cardsAlreadyInPdf,2);
+  assert.equal(reread.pages.length,2);
+
 
   const SQL=await initSqlJs();
   const dbPath=[...files.keys()].find(path=>path.endsWith('.marginnotes'));

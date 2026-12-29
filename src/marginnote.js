@@ -180,7 +180,7 @@ function picture(raw) {
   return {bytes,width,height,w:width*scale,h:height*scale};
 }
 
-async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIssues) {
+async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIssues,retainedCards) {
   const query=sql=>db.exec(sql)[0]?.values??[];
   const books=new Map(), flattenedCards=new Map(), nativeTextCards=new Map();
   const bookColumns=new Set(query('PRAGMA table_info(ZBOOKCONFIG)').map(row=>row[1]));
@@ -271,6 +271,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
     const card=flattenedCards.get(book)?.[id];
     if(type===256 && typeof card==='string' && !quote && !links && !parent && !pic && !media && !highlights && !notes &&
         !relatedCards.has(id) && card===marginCardFingerprint([topic,no,end,title,note,pos,endPos,mindPos])) {
+      if (retainedCards) retainedCards.push({id,page:document.start+no,endPage:document.start+end,title,text:note,start:pos,end:endPos,mindPos});
       skippedCards++;
       continue;
     }
@@ -506,7 +507,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
   return skippedCards;
 }
 
-export async function importMarginNote(files,name,{editable=false,preservePdfText=false,linkedPdf=false,cardRecords,collectAppearanceIssues=false}={}) {
+export async function importMarginNote(files,name,{editable=false,preservePdfText=false,linkedPdf=false,cardRecords,retainFlattenedCards=false,collectAppearanceIssues=false}={}) {
   const pdfs=[...files].filter(([path])=>path.toLowerCase().endsWith('.pdf')).sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}));
   const type='MarginNote PDF 底图';
   if(!pdfs.length) throw objectFailure(null,type,'备份中缺少 PDF 文档');
@@ -537,6 +538,7 @@ export async function importMarginNote(files,name,{editable=false,preservePdfTex
   }
   const sourcePages=pages.length;
   let cardsAlreadyInPdf=0;
+  const retainedCards=retainFlattenedCards ? [] : undefined;
   if(editable||linkedPdf) {
     if(editable && !preservePdfText) warnings.push('未能提取的正文保留在底图，提取的文字可能改变字体和排版');
     const SQL=globalThis.process?.versions?.node
@@ -544,13 +546,14 @@ export async function importMarginNote(files,name,{editable=false,preservePdfTex
       : await (await import('./vendor/sql-wasm-inline.js')).default();
     for(const [path,bytes] of files) if(path.toLowerCase().endsWith('.marginnotes')) {
       const db=new SQL.Database(bytes);
-      try {db.run('PRAGMA query_only=ON');cardsAlreadyInPdf+=await appendNotes(db,pages,warnings,documents,cardRecords,appearanceIssues);} finally {db.close();}
+      try {db.run('PRAGMA query_only=ON');cardsAlreadyInPdf+=await appendNotes(db,pages,warnings,documents,cardRecords,appearanceIssues,retainedCards);} finally {db.close();}
     }
   } else warnings.push('仅导入源 PDF，未提取数据库批注');
   if(cardsAlreadyInPdf) warnings.push(cardsAlreadyInPdf+' 张未修改的卡片已保留在原 PDF 页，未重复生成附页');
   const originalPdf=!editable && documents.length===1 &&
     pages.every(page=>page.paper?.originalBytes===documents[0].bytes) ? documents[0].bytes : null;
   const result={...documentModel(name,pages,originalPdf),sourceFormat:'marginpkg',sourcePages,cardsAlreadyInPdf,warnings,pdfInkFallbacks};
+  if (retainedCards?.length) result.marginRetainedCards=retainedCards;
   if(pdfContentFallbacks.length) result.pdfContentFallbacks=pdfContentFallbacks;
   if(appearanceIssues?.length) {
     result.marginAppearanceIssues=appearanceIssues;

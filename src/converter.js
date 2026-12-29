@@ -345,13 +345,18 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         (!Number.isFinite(recording.duration) || Math.abs(recording.duration-trace.durationSeconds)>1e-6)) {
       throw objectFailure(page,'录音','回读录音时长与导出记录不一致 '+targetName);
     }
+    if (Number.isFinite(trace.recordedAt) && recording.recordedAt!==trace.recordedAt) {
+      throw objectFailure(page,'录音','回读录音创建时间与导出记录不一致 '+targetName);
+    }
     if (target==='starnote' && trace.targetPage!==undefined && (recording.page??null)!==trace.targetPage) {
       throw objectFailure(page,'录音','回读录音关联页与导出计划不一致 '+targetName);
     }
     verifiedRecordings++;
   }
   const pages=restored.pages.map(page=>target==='onenote'?page.storedPageSize:page.size);
-  const expected=(model.pageOrder??model.pages.map((_,index)=>index+1)).map(page=>model.pages[page-1].size);
+  const pdfScale=target==='pdf' ? pdfExportModel.pdfOutputScale??1 : 1;
+  const expected=(model.pageOrder??model.pages.map((_,index)=>index+1)).map(page=>
+    model.pages[page-1].size.map(value=>value*pdfScale));
   if (pages.length!==expected.length) throw Error('导出回读页数不一致，预期 '+expected.length+' 页，实际 '+pages.length+' 页');
   const mismatches=[];
   for (let index=0;index<expected.length;index++) {
@@ -453,7 +458,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       }
       const source=pdfExportModel.pages[sourcePage-1];
       if (!source.paper) continue;
-      const matches=matchesPdfPaperGeometry(source,actual);
+      const matches=matchesPdfPaperGeometry({...source,size:source.size.map(value=>value*pdfScale)},actual);
       if (matches===false) {
         const error=objectFailure(index+1,'PDF 底图','回读页面的裁切框或旋转不一致，或页面单位发生变化');
         error.objectIssue.sourcePage=sourcePage;
@@ -1062,6 +1067,15 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
           targetObjectId:record.targetObjectId,reason:'回读卡片的 ID、页码、文本或位置与导出记录不一致'});
       }
     }
+    for (const card of pdfExportModel.marginRetainedCards??[]) {
+      const actual=cardRecords.get(card.id);
+      const page=pdfExportModel.pageOrder.indexOf(card.page)+1;
+      const endPage=pdfExportModel.pageOrder.indexOf(card.endPage)+1;
+      if (!page || !endPage) continue;
+      if (actual?.page===page && actual.endPage===endPage && actual.text===card.text &&
+          actual.start===card.start && actual.end===card.end) matchedCardRecords++;
+      else objectIssues.push({page,type:'MarginNote 卡片',sourceObjectId:card.id,reason:'已合入底图的卡片在回读中缺失或内容不一致'});
+    }
     if (objectIssues.length) throw Object.assign(Error('导出回读有 '+objectIssues.length+' 张 MarginNote 卡片不一致'),{objectIssues});
   }
   const readbackObjectKinds={stroke:0,text:0,image:0,shape:0};
@@ -1162,7 +1176,7 @@ export function failedConversionReport(state,error) {
     appVerification:'not-tested'};
 }
 
-async function preserveAppearancePages(model, file, issues, type, {parsedObjects=false,pageCount=model.pages.length,originalPapers}={}) {
+async function preserveAppearancePages(model, file, issues, type, {parsedObjects=false,pageCount=model.pages.length,originalPapers,useNativePdfSize=false}={}) {
   const existing=model.appearancePages??[];
   let pdf=model.pages[existing[0]?.page-1]?.paper?.pdf;
   let referenceBytes;
@@ -1406,6 +1420,10 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
       page.linkSource={pdf,index};
     }
   }
+  if (useNativePdfSize && orderChecks.length===pageCount && orderChecks.every(({index,size})=>
+    size.every((value,axis)=>Math.abs(value-model.pages[index].size[axis]*6/11)<=0.25))) {
+    model.pdfOutputScale=6/11;
+  }
   model.originalPdf=null;
   model.appearancePages=[...existing,...replacements].sort((a,b)=>a.page-b.page);
 }
@@ -1474,13 +1492,14 @@ async function runConversion(file,target,options,state) {
         textFallback:target==='note'
           ? (item,size)=>notabilityTextFallback(item,size,{sourceFormat:source,editableText:options?.editableText===true}) : undefined,
         imageNeedsSourceAppearance:target==='note' ? notabilityImageAtPageBoundary : undefined,
+        preserveHighDepthImageAppearance:target==='pdf',
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});
     } else if (source==='goodnotes') {
       model=await importGoodNotes(archive,name,{collectObjectFailures:true});
     } else if (source==='starnote') {
       model=await importStarNote(archive,name,{collectObjectFailures:true,collectPaperFailures:!!options?.appearancePdf});
     } else if (source==='marginpkg') {
-      model=await importMarginNote(archive,name,{linkedPdf:true,
+      model=await importMarginNote(archive,name,{linkedPdf:true,retainFlattenedCards:sameFormat,
         editable:options?.editablePdf===true && supportsPdfObjectExtraction(source,target),
         preservePdfText:options?.preservePdfText,collectAppearanceIssues:!!options?.appearancePdf});
     } else {
@@ -1541,7 +1560,7 @@ async function runConversion(file,target,options,state) {
       throw Object.assign(objectFailure(page,type,reason+'。请添加同一本 Goodnotes 笔记导出的配套 PDF'),{objectIssues:issues});
     }
     if (issues.length) {
-      try { await preserveAppearancePages(model,options.appearancePdf,issues,'Goodnotes 配套 PDF'); }
+      try { await preserveAppearancePages(model,options.appearancePdf,issues,'Goodnotes 配套 PDF',{useNativePdfSize:target==='pdf'}); }
       catch (error) {
         error.objectIssues=[...issues,...(error.objectIssues??(error.objectIssue ? [error.objectIssue] : []))];
         throw error;
@@ -1726,7 +1745,7 @@ async function runConversion(file,target,options,state) {
     });
     output={bytes,oneNoteEncoding:report,flattenedObjects:0};
   } else {
-    output=target==='pdf' ? await makePdfWithLinkReport(model,model.pageOrder,{verifyPages:true,writePageBookmarks:true}) : await adapters[target][1](model,exportOptions);
+    output=target==='pdf' ? await makePdfWithLinkReport(model,model.pageOrder,{verifyPages:true,writePageBookmarks:true,outputScale:model.pdfOutputScale}) : await adapters[target][1](model,exportOptions);
   }
   const appearancePages=output.appearancePages??model.appearancePages;
   const replacedPages=new Set(appearancePages?.map(({page})=>page));
@@ -1820,6 +1839,7 @@ async function runConversion(file,target,options,state) {
   const backgroundTrace=(page,sourcePage)=>traceModel.pages[sourcePage-1].annotations.map((item,object)=>({
     page,sourcePage,modelObject:object+1,sourceObjectId:item.sourceId,
     modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested',
+    ...(item.tapePattern ? {reason:'PDF 以静态图案重绘胶带，无法揭开或单独编辑'} : {}),
   }));
   let objectEncoding=target==='pdf' ? model.pageOrder.flatMap((sourcePage,index)=>backgroundTrace(index+1,sourcePage))
     : output.objectEncoding??null;
@@ -1913,7 +1933,8 @@ async function runConversion(file,target,options,state) {
       const restored=await readPdf(output.bytes);
       const actual=[...readPdfDocumentAttachments(restored),...readPdfDocumentAttachments(restored,{pageAnnotations:true})];
       for (const file of actual) {
-        const index=expected.findIndex(item=>matchesPdfAttachment(file,item));
+        const index=expected.findIndex(item=>matchesPdfAttachment(file,{...item,
+          rect:item.rect?.map(value=>value*(model.pdfOutputScale??1))}));
         if (index>=0) expected.splice(index,1);
         else if (source==='pdf') throw objectFailure(file.page??null,'PDF 附件','回读附件内容、位置或文件名不一致');
       }

@@ -49,6 +49,15 @@ export function flatMarker(line,width) {
 
 // Keep the tape body as ink. Draw the pattern with narrow, editable strokes
 // clipped to its centreline. Bound the amount of decoration for long paths.
+const tapePatterns=new Set([
+  'TAPE_FILL_STYLE_PURE_COLOR','TAPE_FILL_STYLE_BIAS','TAPE_FILL_STYLE_GRID',
+  'TAPE_FILL_STYLE_STAR','TAPE_FILL_STYLE_DOODLE','TAPE_FILL_STYLE_JIUJIU',
+]);
+
+export function isKnownStarNoteTapePattern(pattern) {
+  return tapePatterns.has(pattern);
+}
+
 export function tapePaths(ink) {
   const {points,width:w,tapePattern,tapeRect}=ink;
   if(!tapePattern || !(w>0)) return [ink];

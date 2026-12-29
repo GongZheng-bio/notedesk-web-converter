@@ -11,7 +11,8 @@ export const directionStatusLabels = Object.freeze({
   [directionStatusCodes.experimentalUnverified]: '实验性实现，未完成实际软件验证',
 });
 export function directionStatus(source,target,options) {
-  if (!Object.hasOwn(inputFormats,source) || !targets(source,options).includes(target)) return null;
+  const roundTrip=source===target && options?.roundTrip===true && Object.hasOwn(formats,source);
+  if (!Object.hasOwn(inputFormats,source) || (!roundTrip && !targets(source,options).includes(target))) return null;
   const experimental=source==='onenote' || target==='onenote' ||
     ['hinote','marginpkg','starnote'].includes(source) || ['hinote','marginpkg','starnote'].includes(target);
   const code=experimental ? directionStatusCodes.experimentalUnverified : directionStatusCodes.implementedUnverified;
@@ -21,6 +22,14 @@ export const supportMatrix = Object.freeze(Object.keys(formats).flatMap(source =
   targets(source).map(target => Object.freeze({
     source,target,...directionStatus(source,target),
   }))));
+// Recorded on the four-page StarNote native sample and its exported files.
+// This evidence is scoped to NoteDesk readback of those files.
+export const directionReadbackEvidence=(source,target)=>
+  Object.hasOwn(formats,source) && Object.hasOwn(formats,target) && (source==='starnote' || target==='starnote')
+    ? 'sample-readback-passed' : null;
+export const roundTripMatrix=Object.freeze(Object.keys(formats).map(format=>Object.freeze({
+  source:format,target:format,...directionStatus(format,format,{roundTrip:true}),
+})));
 export const supportsPdfObjectExtraction = (kind,target) => kind==='pdf'
   ? Boolean(target && target!=='starnote')
   : kind==='marginpkg' && ['goodnotes','freenotes','note'].includes(target);

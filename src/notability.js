@@ -853,6 +853,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       const title=(recording.title || label).replace(/[\x00-\x1f\ufffe\uffff]/g, '') || label;
       recordings.push({...recording,filepath,title});
       Object.assign(trace,{status:'exported',targetFile:filepath,durationSeconds:recording.duration,
+        recordedAt:Math.floor(recording.recordedAt/1000)*1000,
         timingPreserved:false,pageAssociationPreserved:recording.page==null?null:false});
     }
   }

@@ -11,7 +11,7 @@ import {crc32,unzip,zipStore} from '../src/archive.js';
 import {importHiNote} from '../src/hinote.js';
 import {importGoodNotes} from '../src/goodnotes.js';
 import {importNotability} from '../src/notability.js';
-import {importFreeNotes} from '../src/freenotes.js';
+import {exportFreeNotes,importFreeNotes} from '../src/freenotes.js';
 
 test('PDF export does not reuse the old document bytes after replacing the paper',async()=>{
   const original=await PDFDocument.create();
@@ -65,6 +65,17 @@ test('PDF backgrounds retain 16-bit PNG samples and the embedded color profile',
   assert.match(operators,/0 0 1 1 re\s+W\s+n\s+\/ImageOpacity-\d+ gs/);
   const states=page.node.Resources().lookup(PDFName.of('ExtGState'));
   assert.equal(states.lookup(states.keys()[0]).lookup(PDFName.of('ca')).asNumber(),.4);
+  const notes=await exportFreeNotes(documentModel('High depth',[sheet([60,60],null,[{...picture,opacity:1}])]));
+  assert.equal(notes.nativeImages,1);
+  const companion=await PDFDocument.create();
+  companion.addPage([60,60]).drawRectangle({x:5,y:20,width:35,height:35});
+  const companionBytes=await companion.save();
+  const preserved=await convert(new File([notes.bytes],'High depth.freenotes'),'pdf',{
+    appearancePdf:new Blob([companionBytes]),
+  });
+  assert.equal(preserved.report.appearancePages[0].objects[0].detail,'image-high-depth');
+  assert.equal(preserved.report.readbackVerification.status,'passed');
+  assert.ok(await samePdfPage({pdf:await readPdf(companionBytes),index:0},await readPdf(preserved.bytes),0));
   const invalidFilter=Buffer.from(row);
   invalidFilter[0]=5;
   for (const compressed of [Buffer.from([1,2,3]),deflateSync(row.subarray(0,6)),deflateSync(invalidFilter)]) {
@@ -477,6 +488,7 @@ test('PDF Form XObjects keep earlier ink underneath and allow later ink to lift'
     '1 J 3 w '+underlay+' S /Cover Do 1 0 0 RG '+disjoint+' S /Cover Do 0 0 1 RG '+overlay+' S')));
   const result=await convert(new File([await pdf.save()],'form-layering.pdf'),'note',{editablePdf:true});
   assert.equal(result.report.readbackVerification.status,'passed');
+  assert.deepEqual(result.report.pdfContentFallbacks,[{page:1,reason:'form-content-preserved-in-background',formDraws:2}]);
   const {pages:[restored]}=await importNotability(await unzip(result.bytes),'form layering');
   assert.deepEqual(restored.annotations.map(item=>item.color),['#ff0000','#0000ff']);
   const paper=streamText(restored.paper);
@@ -540,6 +552,24 @@ test('ICC paints stay in the PDF while later device-color ink can be lifted',asy
   assert.ok(streamText(restored.paper).includes(managed));
   assert.ok(streamText(restored.paper).includes(laterFill));
   assert.match(streamText(restored.paper),/RelativeColorimetric ri 0 0.5 1 RG 40 130 m 90 130 l n/);
+});
+
+test('PDF preserves implicit and explicit managed gray while lifting independent RGB ink',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([400,300]),ctx=pdf.context;
+  page.node.set(PDFName.of('Resources'),ctx.obj({ColorSpace:{DefaultGray:['CalGray',{WhitePoint:[.9505,1,1.089],Gamma:2.2}]}}));
+  const implicit='40 180 m 90 180 l S';
+  const explicit='0.5 G 40 150 m 90 150 l S';
+  const rgb='0 0 1 RG 40 100 m 90 100 l';
+  page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream('1 J 3 w '+implicit+' '+explicit+' '+rgb+' S')));
+  const result=await convert(new File([await pdf.save()],'default-gray.pdf'),'note',{editablePdf:true});
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.deepEqual(result.report.pdfContentFallbacks,[{page:1,reason:'default-color-space-preserved-in-background'}]);
+  const {pages:[restored]}=await importNotability(await unzip(result.bytes),'default gray');
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#0000ff']);
+  const paper=streamText(restored.paper);
+  assert.ok(paper.includes(implicit));
+  assert.ok(paper.includes(explicit));
+  assert.ok(paper.includes(rgb+' n'));
 });
 
 test('unhandled PDF color spaces are reported without changing the background',async()=>{
@@ -703,6 +733,21 @@ test('retained appearance annotations keep overlapping PDF ink and earlier ink a
   }
 });
 
+test('PDF device hairlines keep earlier paint below them and allow later ink to lift',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([200,200]);
+  const under='1 0 0 RG 4 w 20 120 m 100 120 l S';
+  const hairline='0 G 0 w 60 100 m 60 140 l S';
+  const later='0 0 1 RG 2 w 20 65 m 100 65 l';
+  page.node.addContentStream(pdf.context.register(pdf.context.flateStream('1 J '+under+' '+hairline+' '+later+' S')));
+  const result=await convert(new File([await pdf.save()],'hairline.pdf'),'note',{editablePdf:true});
+  const {pages:[restored]}=await importNotability(await unzip(result.bytes),'hairline');
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#0000ff']);
+  const paper=streamText(restored.paper);
+  assert.ok(paper.includes(under+' '+hairline));
+  assert.ok(paper.includes(later+' n'));
+  assert.ok(result.report.pdfContentFallbacks.some(item=>item.page===1 && item.reason==='device-hairline-preserved-in-background'));
+});
+
 test('PDF keeps dashed strokes on paper while lifting independent solid ink',async()=>{
   const pdf=await PDFDocument.create();
   const page=pdf.addPage([200,200]);
@@ -723,30 +768,30 @@ test('PDF keeps dashed strokes on paper while lifting independent solid ink',asy
   assert.match(paper,/30 70 m 120 70 l n/);
 });
 
-test('later round dashed and wide strokes preserve only their overlapping underlay on tagged PDF pages',async()=>{
+test('later round dashed and wide strokes preserve only their overlapping underlay',async()=>{
   const pdf=await PDFDocument.create();
   const covered='1 0 0 RG 30 90 m 80 90 l';
   const independent='0 0 1 RG 135 160 m 165 160 l';
   const covers=['[4 4] 0 d 12 w 40 95 m 70 95 l S', '110 w 40 48 m 70 48 l S'];
   // The first case crosses the earlier stroke with its painted width even
   // though the centerlines are disjoint.
-  for (const cover of covers) {
+  for (const tag of ['','/Span BMC EMC ']) for (const cover of covers) {
     const page=pdf.addPage([200,200]);
     page.node.addContentStream(pdf.context.register(pdf.context.flateStream(
-      '/Span BMC EMC 1 J 1 j 3 w '+covered+' S '+independent+' S q 0 G '+cover+' Q')));
+      tag+'1 J 1 j 3 w '+covered+' S '+independent+' S q 0 G '+cover+' Q')));
   }
   const source=new File([await pdf.save()],'retained-strokes.pdf');
   for (const [target,read] of [['note',importNotability],['freenotes',importFreeNotes]]) {
     const output=await convert(source,target,{editablePdf:true});
     assert.equal(output.report.readbackVerification.status,'passed');
     const {pages}=await read(await unzip(output.bytes),'Retained strokes');
-    assert.equal(pages.length,2);
+    assert.equal(pages.length,4);
     for (const [index,page] of pages.entries()) {
       assert.deepEqual(page.annotations.map(item=>item.color),['#0000ff']);
       const paper=streamText(page.paper);
       assert.ok(paper.includes(covered+' S'));
       assert.ok(paper.includes(independent+' n'));
-      assert.ok(paper.includes(covers[index]));
+      assert.ok(paper.includes(covers[index%covers.length]));
     }
   }
 });

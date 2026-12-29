@@ -328,16 +328,26 @@ async function lift(pdf,page,cache,contentInk) {
   const scanInk=annotationCount>0&&annotationCount<=5000;
   const resource=(type,key)=>get(get(resources,type),key.slice(1));
   const stack=[],items=[],shows=[],fontOps=[];
+  const defaultColorSpace=components=>resource('ColorSpace',components===3?'/DefaultRGB':'/DefaultGray');
 
   let g={sx:1,sy:1,b:0,c:0,x:0,y:0,alpha:1,fillAlpha:1,ink:'#000000',fill:'#000000',
     inkComponents:1,fillComponents:1,width:1,dashed:false,cap:0,join:0,Tc:0,Tw:0,Tz:100,Ts:0};
   let args=[],start,textStart=null,liftedShow=null,shown=false,tm,path=[],simple=true;
   let clipPending=false,rectangularPath=false,hasLocalClip=false,hasIccColor=false,hasNonNormalBlend=false;
   let markedDepth=0,hasMarkedContent=false;
-  let hasPattern=false,hasForm=false;
-  let hasClipPaint=false;
+  let hasPattern=false,formDraws=0;
+  let hasDefaultColorSpace=Boolean(defaultColorSpace(1));
+  if (hasDefaultColorSpace) g.ink=g.fill=null;
+  let hasClipPaint=false,hasHairline=false;
   let pathBounds=null,currentPoint,subpathStart,hasFillOverlap=false,hasImageOverlap=false;
-  const requiresStrokeSuffix=()=>hasLocalClip || hasIccColor || hasNonNormalBlend || hasMarkedContent || hasPattern || hasForm || hasClipPaint;
+  const requiresStrokeSuffix=()=>hasLocalClip || hasIccColor || hasDefaultColorSpace || hasNonNormalBlend || hasMarkedContent || hasPattern || formDraws>0 || hasClipPaint;
+  const selectDeviceColor=(channel,components)=>{
+    const managed=Boolean(defaultColorSpace(components));
+    if (managed && !requiresStrokeSuffix() && items.some(({item})=>!item.pdfRoundStroke)) items.length=0;
+    hasDefaultColorSpace ||= managed;
+    g[channel+'Components']=components;
+    g[channel]=managed ? null : '#000000';
+  };
   const point=(x,y)=>[g.x+x*g.sx+y*g.c,box.height-g.y-y*g.sy-x*g.b];
   const inside=([x,y])=>x>=0 && y>=0 && x<=box.width && y<box.height;
   // PDF /Rotate turns the entire sheet clockwise. Native frames rotate about
@@ -477,9 +487,7 @@ async function lift(pdf,page,cache,contentInk) {
         }
         const components=space==='/DeviceRGB'?3:space==='/DeviceGray'?1:0;
         if(!components) throw Object.assign(Error('Unsupported PDF color space'),{pdfOperator:op});
-        check(!resource('ColorSpace',components===3?'/DefaultRGB':'/DefaultGray'));
-        g[channel+'Components']=components;
-        g[channel]='#000000';
+        selectDeviceColor(channel,components);
         break;
       }
       case 'ri':
@@ -492,9 +500,7 @@ async function lift(pdf,page,cache,contentInk) {
         const channel=op===op.toLowerCase()?'fill':'ink';
         if(op.length===1 || op.toLowerCase()==='rg') {
           const components=op.length===1?1:3;
-          check(!resource('ColorSpace',components===3?'/DefaultRGB':'/DefaultGray'));
-          g[channel+'Components']=components;
-          g[channel]='#000000';
+          selectDeviceColor(channel,components);
         }
         if(g[channel+'Components']==='pattern') {
           check(op.toLowerCase()==='scn' && a.length===1 && typeof x==='string' && x.startsWith('/'));
@@ -589,6 +595,12 @@ async function lift(pdf,page,cache,contentInk) {
         const scale=Math.hypot(g.sx,g.b),width=g.width*scale;
         const uniform=Math.abs(scale-Math.hypot(g.c,g.sy))<scale*1e-4 && Math.abs(g.sx*g.c+g.b*g.sy)<scale*scale*1e-4;
         if(op==='s') path.push(path[0]);
+        // A zero-width stroke paints a device-dependent hairline. There is no
+        // fixed page-space bound for safely moving earlier ink above it.
+        if (g.width===0 && !['f','F','f*'].includes(op)) {
+          hasHairline=true;
+          items.length=0;
+        }
         // Preserve filled paths including compound glyphs and holes.
         if((op==='S'||op==='s')&&simple&&path.length>=2&&path.length<=4096&&path.every(inside)&&uniform&&g.alpha>0&&g.alpha<=1&&width>0&&width<=100) {
           if(scanInk) {
@@ -609,13 +621,16 @@ async function lift(pdf,page,cache,contentInk) {
         }
         // A retained round stroke can affect only its control hull expanded
         // by the pen radius. Unknown caps, joins and clips use the fallback.
-        if (requiresStrokeSuffix() && !clipPending && items.length && items.length===candidatesBefore && simple &&
+        if (!clipPending && items.length && items.length===candidatesBefore && simple &&
             (op==='S' || op==='s') && uniform && width>0 && g.cap===1 &&
             (path.length===2 || g.join===1) && pathBounds) {
           const margin=width/2+0.25;
           retainCoveredStrokes(pathBounds.map((value,i)=>value+(i<2?-margin:margin)));
           disjointPaint=true;
         }
+        // An unlifted stroked path may cover earlier candidates even on a
+        // page without special graphics state. Unknown bounds keep the order.
+        if (!disjointPaint && items.length===candidatesBefore && !['f','F','f*'].includes(op)) items.length=0;
         path=[];pathBounds=null;simple=true;rectangularPath=false;clipPending=false;break;
       }
       case 'BT': nums(0);check(textStart===null);textStart=at;liftedShow=null;shown=false;tm=null;break;
@@ -692,7 +707,7 @@ async function lift(pdf,page,cache,contentInk) {
         if(subtype==='/Form') {
           // A form is clipped to its own BBox. Check it in page space before
           // moving any earlier paint above it, including transparency groups.
-          hasForm=true;
+          formDraws++;
           const box=get(obj.dict,'BBox');
           const matrix=get(obj.dict,'Matrix');
           if (items.length && !get(obj.dict,'OC') && box?.size?.()===4 &&
@@ -750,7 +765,7 @@ async function lift(pdf,page,cache,contentInk) {
   check(!stack.length && !args.length && !markedDepth && textStart===null);
   // A local clip can change what would be visible after moving content above the paper.
   return clipPending ? null : {items,bytes,resources,shows,fontOps,annotationCount,
-    strokeSuffixOnly:requiresStrokeSuffix(),hasIccColor,hasNonNormalBlend,hasMarkedContent,hasPattern,hasFillOverlap,hasImageOverlap};
+    strokeSuffixOnly:requiresStrokeSuffix(),hasIccColor,hasNonNormalBlend,hasMarkedContent,hasPattern,hasFillOverlap,hasImageOverlap,formDraws,hasDefaultColorSpace,hasHairline};
 }
 
 function applyContentLift(pdf,page,cache,plan,coincident,retainedBounds) {
@@ -806,8 +821,11 @@ export async function liftPdfObjects(model,pdf,{preservePdfText=false,trimFonts=
         ...(/^[A-Za-z][A-Za-z*]{0,15}$/.test(operator??'') ? {operator} : {})});
       return null;
     });
+    if(plan?.hasHairline) model.pdfContentFallbacks.push({page:i+1,reason:'device-hairline-preserved-in-background'});
+    if(plan?.hasDefaultColorSpace) model.pdfContentFallbacks.push({page:i+1,reason:'default-color-space-preserved-in-background'});
     if(plan?.hasIccColor) model.pdfContentFallbacks.push({page:i+1,reason:'icc-color-preserved-in-background'});
     if(plan?.hasMarkedContent) model.pdfContentFallbacks.push({page:i+1,reason:'marked-content-preserved-in-background'});
+    if(plan?.formDraws) model.pdfContentFallbacks.push({page:i+1,reason:'form-content-preserved-in-background',formDraws:plan.formDraws});
     if(plan?.hasPattern) model.pdfContentFallbacks.push({page:i+1,reason:'pattern-preserved-in-background'});
     if(plan?.hasFillOverlap) model.pdfContentFallbacks.push({page:i+1,reason:'ink-under-fill-preserved-in-background'});
     if(plan?.hasImageOverlap) model.pdfContentFallbacks.push({page:i+1,reason:'objects-under-image-preserved-in-background'});
