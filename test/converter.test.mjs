@@ -1882,6 +1882,16 @@ test('FreeNotes experimental erasure clips between samples and preserves pressur
   }
   const converted=await convert(file,'goodnotes',{recoverErasedInk:true});
   assert.equal(converted.report.erasureRecovery.maskedStrokes,1);
+  const invalidSample=field(2,concat([field(1,pairs(NaN,20)),field(3,pairs(2,2))]));
+  const invalidInk=concat([field(2,wrapper.sub(1).data(2)),
+    field(4,concat([wrapper.sub(1).data(4),invalidSample])),mask]);
+  const invalidFiles=new Map(files);
+  invalidFiles.set(layer,field(3,concat([field(1,'invalid-erased-stroke'),field(2,field(1,invalidInk))])));
+  await assert.rejects(convert(new File([zipStore([...invalidFiles])],file.name),'goodnotes',{recoverErasedInk:true}),error=>{
+    assert.equal(error.report.failureObjects[0].sourceObjectId,'invalid-erased-stroke');
+    assert.match(error.report.failureObjects[0].reason,/原始笔迹采样点含无效坐标/);
+    return true;
+  });
   const traces=converted.report.objectEncoding.filter(trace=>trace.erasureFragment);
   assert.deepEqual(traces.map(trace=>trace.erasureFragment),[1,2].map(index=>({sourceObjectId:'partial-erase',index,count:2})));
   assert.ok(traces.every(trace=>trace.targetObjects.length===1));

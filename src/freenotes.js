@@ -1129,14 +1129,25 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             throw objectFailure(pageNumber,'FreeNotes 图形',
               '无法读取吸附图形的原生几何记录（类型 '+nativeGeometry.num(1)+'）');
           }
+          if (rawMasks.length && !geometry && (path.fields.get(2)??[]).some(value=>!(value instanceof Uint8Array))) {
+            throw unsupportedMask('原始笔迹采样记录类型无效');
+          }
           if (geometry) {
             for (const point of geometry.points) {
               points.push(transform(point));
               diameters.push(geometry.width*widthScale);
             }
           } else for (const value of path.all(2)) {
-            const sample = new Wire(value), p = sample.sub(1), x=p.num(1), y=p.num(2);
-            const diameter = sample.sub(3).num(1,1);
+            const sample = new Wire(value), p = sample.sub(1), size=sample.sub(3);
+            // Protobuf can omit zero coordinates. An explicitly invalid value
+            // must not become a point at the origin before applying the mask.
+            if (rawMasks.length && ([sample.fields.get(1),sample.fields.get(3)].some(values=>
+              values && (values.length!==1 || !(values[0] instanceof Uint8Array))) ||
+              [p.fields.get(1),p.fields.get(2),size.fields.get(1)].some(values=>
+                values && (values.length!==1 || !Number.isFinite(values[0]))) || size.num(1,1)<0)) {
+              throw unsupportedMask('原始笔迹采样点含无效坐标或线宽');
+            }
+            const x=p.num(1), y=p.num(2), diameter=size.num(1,1);
             points.push(transform([x,y]));
             diameters.push(diameter);
           }
