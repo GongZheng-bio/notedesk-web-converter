@@ -1,7 +1,7 @@
 import {wellnoteStatus} from './wellnote.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {english} from './language.js';
-import {inputFormats as formats, inputExtensions, supportsNoteAudio, supportsPdfObjectExtraction, defaultTarget, sourceKind, targets, outputName} from './formats.js';
+import {inputFormats as formats, inputExtensions, supportsNoteAudio, supportsPdfObjectExtraction, defaultTarget, sourceKind, targets, outputName, supportMatrix} from './formats.js';
 
 const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
@@ -51,6 +51,26 @@ function attachReport(row,report) {
 let en = new URL(location.href).searchParams.get('lang') === 'en';
 let lastStatus = '';
 const localized = value => en ? english(value) : value;
+function renderSupportMatrix() {
+  const table=$('support-matrix-table');
+  const head=document.createElement('thead');
+  const header=head.insertRow();
+  const headers=en ? ['Source','Target','Status'] : ['来源格式','目标格式','当前状态'];
+  for (const value of headers) {
+    const cell=element('th',value);
+    cell.scope='col';
+    header.append(cell);
+  }
+  const body=document.createElement('tbody');
+  const names=new Map(targetButtons.map(button=>[button.dataset.format,button.lastElementChild.textContent]));
+  for (const item of supportMatrix) {
+    const row=body.insertRow();
+    row.insertCell().textContent=names.get(item.source);
+    row.insertCell().textContent=names.get(item.target);
+    row.insertCell().textContent=localized(item.label)+(item.visualOnly ? (en ? ' · Visual output' : ' · 视觉输出') : '');
+  }
+  table.replaceChildren(head,body);
+}
 const showStatus = message => { lastStatus = message; $('status').textContent = localized(message); };
 const labels = [...document.querySelectorAll('[data-en]')].map(node => ({
   text:node.firstChild, zh:node.firstChild.data, en:node.dataset.en
@@ -98,6 +118,7 @@ function renderLanguage() {
   for (const label of labels) label.text.data = en ? label.en : label.zh;
   for (const {node, zh} of aria) node.setAttribute('aria-label', en ? node.dataset.enLabel : zh);
   queue.forEach(labelRow);
+  renderSupportMatrix();
   showStatus(lastStatus);
   renderErrors();
 }
@@ -340,8 +361,8 @@ $('convert').addEventListener('click', async () => {
       const blob = new Blob([result.bytes], {type:mime});
       row.result = {name, url:URL.createObjectURL(blob), blob};
       attachReport(row,result.report);
-      const appCheck = en ? 'Target-app visual and editing checks: not performed' : '目标软件视觉及编辑实测：未进行';
-      updateRow(row, result.pages + ' 页 · ' + result.note + ' · ' + appCheck);
+      const direction=result.report.directionStatus?.label ?? '目标软件视觉及编辑实测：未进行';
+      updateRow(row, result.pages + ' 页 · ' + result.note + ' · ' + direction);
       success++;
     } catch (error) {
       if (run !== generation) return;

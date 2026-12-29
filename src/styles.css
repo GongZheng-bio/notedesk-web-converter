@@ -23,6 +23,13 @@ button:disabled { cursor: default; opacity: .5; }
 .notice a { color: #2454c2; text-underline-offset: 3px; }
 .notice p { margin: 5px 0 0; }
 .section-label { margin: 0 0 12px; font-size: 15px; font-weight: 650; }
+.support-matrix { margin: -4px 0 20px; border: 1px solid #e2e7ef; border-radius: 12px; padding: 10px 14px 14px; }
+.support-matrix summary { cursor: pointer; color: #2454c2; font-size: 14px; font-weight: 650; }
+.support-matrix > .status { margin: 10px 0; }
+.matrix-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px; }
+.matrix-table :is(th, td) { padding: 7px 8px; border: 1px solid #e8ecf1; text-align: start; overflow-wrap: anywhere; }
+.matrix-table th { background: #f3f7ff; color: #40516a; }
+.matrix-table td:last-child { color: #586579; }
 .targets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
 .target {
   position: relative; display: grid; justify-items: center; align-content: center; gap: 9px;

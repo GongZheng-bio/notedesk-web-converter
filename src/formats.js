@@ -2,6 +2,25 @@ export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', 
 export const experimentalFormats = {onenote:'OneNote（实验）'};
 export const inputFormats = {...formats, ...experimentalFormats};
 export const inputExtensions = [...Object.keys(formats),'one','onepkg','wellnote'];
+const directionStatusCodes = Object.freeze({
+  implementedUnverified: 'implemented-unverified',
+  experimentalUnverified: 'experimental-unverified',
+});
+export const directionStatusLabels = Object.freeze({
+  [directionStatusCodes.implementedUnverified]: '已实现，未完成实际软件验证',
+  [directionStatusCodes.experimentalUnverified]: '实验性实现，未完成实际软件验证',
+});
+export function directionStatus(source,target,options) {
+  if (!Object.hasOwn(inputFormats,source) || !targets(source,options).includes(target)) return null;
+  const experimental=source==='onenote' || target==='onenote' ||
+    ['hinote','marginpkg','starnote'].includes(source) || ['hinote','marginpkg','starnote'].includes(target);
+  const code=experimental ? directionStatusCodes.experimentalUnverified : directionStatusCodes.implementedUnverified;
+  return Object.freeze({code,label:directionStatusLabels[code],visualOnly:target==='pdf'});
+}
+export const supportMatrix = Object.freeze(Object.keys(formats).flatMap(source =>
+  targets(source).map(target => Object.freeze({
+    source,target,...directionStatus(source,target),
+  }))));
 export const supportsPdfObjectExtraction = (kind,target) => kind==='pdf'
   ? Boolean(target && target!=='starnote')
   : kind==='marginpkg' && ['goodnotes','freenotes','note'].includes(target);

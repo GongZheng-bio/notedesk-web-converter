@@ -1,5 +1,8 @@
 // Translate only application messages. Never run replacements over the DOM or user filenames.
 const phrases = new Map(Object.entries({
+  '已实现，未完成实际软件验证':'Implemented, pending target-app verification',
+  '实验性实现，未完成实际软件验证':'Experimental, pending target-app verification',
+  '目标软件视觉及编辑实测：未进行':'Target-app visual and editing checks pending',
   '无法读取 Wellnote 目录，请检查文件或重新导出。':'Cannot read the Wellnote archive. Check the file or export it again.',
   '未识别出 Wellnote 笔记结构，请检查文件。':'Unrecognized Wellnote archive. Check the file.',
   'Wellnote 笔记已加密，无法直接转换。请从 Wellnote 导出含批注的 PDF，再添加 PDF。':'This Wellnote file is encrypted. Export a PDF with annotations from Wellnote and add the PDF here.',

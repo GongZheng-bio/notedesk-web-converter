@@ -17,10 +17,10 @@ import {importOneNote,importOneNotePackage} from './onenote.js';
 import {analyzeOneNoteExport,exportOneNoteSectionCandidate} from './onenote-export.js';
 export {exportOneNote,exportOneNoteInPlace,exportOneNotePackage,exportOneNotePackageInPlace,appendOneNoteText,appendOneNoteTexts,appendOneNoteStrokes,appendOneNoteModelObjects,analyzeOneNoteExport,inspectOneNotePageTrees,inspectOneNoteWritePlan,inspectOneNoteRevisionWritePlan,inspectOneNoteStorageLayout,inspectOneNoteTextEdit,reviseOneNoteText,verifyPreservedOneNote,verifyPreservedOneNotePackage} from './onenote-export.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
-import {sourceKind, targets, supportsNoteAudio, supportsPdfObjectExtraction} from './formats.js';
+import {sourceKind, targets, supportsNoteAudio, supportsPdfObjectExtraction, directionStatus} from './formats.js';
 
 const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNotes, exportFreeNotes, restampMaskedInk], goodnotes: [importGoodNotes, exportGoodNotes], note: [importNotability, exportNotability], marginpkg: [importMarginNote, exportMarginNote], starnote: [importStarNote, exportStarNote]};
-export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName, formatCapabilities} from './formats.js';
+export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName, formatCapabilities, directionStatus, supportMatrix} from './formats.js';
 
 async function readExportedModel(bytes,target,name,cardRecords,reuseErasure,reuseRecordingFiles) {
   if (target==='onenote') return importOneNote(bytes,name,{includeStoredPageSize:true});
@@ -797,7 +797,7 @@ export function failedConversionReport(state,error) {
     'quantizedStrokeObjects','recordingCounts','attachmentCounts','recordingEncoding','omittedSourceRecordings',
     'omittedAttachments','fontVerification','warnings'];
   const diagnostics=Object.fromEntries(diagnosticKeys.filter(key=>Object.hasOwn(state,key)).map(key=>[key,state[key]]));
-  return {version:1,status:'failed',...failureState,...diagnostics,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
+  return {version:1,status:'failed',...failureState,...diagnostics,directionStatus:state.directionStatus??null,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
     editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'},
     modelObjects:state.modelObjects??null,nativeObjects:state.nativeObjects??null,
     objectTraceCoverage:state.objectTraceCoverage??null,
@@ -899,6 +899,7 @@ async function runConversion(file,target,options,state) {
   state.source=source;
   const sameFormat=options?.roundTrip===true && source===target && (source==='pdf' || Object.hasOwn(adapters,source));
   if (!source || (!sameFormat && !targets(source,options).includes(target))) throw Error('暂不支持此转换方向');
+  state.directionStatus=directionStatus(source,target,options);
   if (target==='onenote' && !options.oneNoteTemplate?.size) throw Error('请添加空白 OneNote .one 分区模板');
   const dot = file.name.lastIndexOf('.');
   const name = dot > 0 ? file.name.slice(0,dot) : file.name;

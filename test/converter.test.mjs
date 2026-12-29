@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PDFDocument,PDFName,PDFString,PDFHexString,degrees,decodePDFRawStream,rgb} from '../src/vendor/pdf-lib.mjs';
 import {auditObjectTraceCoverage,convert,formats,targets,sourceKind,outputName,zipDownloads,verifyExportReadback} from '../src/converter.js';
+import {directionStatus,supportMatrix} from '../src/formats.js';
 import {concat,unzip,zipStore} from '../src/archive.js';
 import {isBlankPdfContent,makePdf,readPdf,pageSize,samePdfPage,readPdfDocumentAttachments} from '../src/pdf.js';
 import {documentModel,sheet,stroke} from '../src/model.js';
@@ -17,6 +18,26 @@ import {exportMarginNote,importMarginNote} from '../src/marginnote.js';
 import {importStarNote} from '../src/starnote.js';
 import {exportStarNote} from '../src/starnote-export.js';
 const readers={marginpkg:importMarginNote,hinote:importHiNote,freenotes:importFreeNotes,goodnotes:importGoodNotes,note:importNotability,starnote:importStarNote};
+
+test('conversion direction status stays explicit until a target app is tested',()=>{
+  assert.deepEqual(directionStatus('goodnotes','note'),{
+    code:'implemented-unverified',label:'已实现，未完成实际软件验证',visualOnly:false,
+  });
+  assert.deepEqual(directionStatus('starnote','goodnotes'),{
+    code:'experimental-unverified',label:'实验性实现，未完成实际软件验证',visualOnly:false,
+  });
+  assert.deepEqual(directionStatus('goodnotes','pdf'),{
+    code:'implemented-unverified',label:'已实现，未完成实际软件验证',visualOnly:true,
+  });
+  assert.equal(directionStatus('goodnotes','goodnotes'),null);
+  assert.equal(directionStatus('unknown','note'),null);
+  assert.equal(directionStatus('note','unknown'),null);
+  assert.equal(directionStatus('goodnotes','onenote'),null);
+  assert.equal(directionStatus('goodnotes','onenote',{experimentalOneNote:true})?.code,'experimental-unverified');
+  assert.equal(supportMatrix.length,42);
+  assert.equal(new Set(supportMatrix.map(item=>item.source+'>'+item.target)).size,42);
+  assert.ok(supportMatrix.every(item=>item.code && item.label && item.target!==item.source));
+});
 
 test('object trace coverage reports missing, duplicate, unexpected and invalid model mappings',()=>{
   const model=documentModel('Trace audit',[sheet([200,300],null,[
