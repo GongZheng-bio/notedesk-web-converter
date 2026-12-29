@@ -92,8 +92,9 @@ function linkedExcerpts(raw,note) {
 function selectionMedia(raw) {
   const keys=new Set();
   const textPages=new Set();
+  const textRectangleCounts=new Map();
   const selections=[];
-  if(!raw) return {keys,textPages,selections};
+  if(!raw) return {keys,textPages,textRectangleCounts,selections};
   const {root,value}=keyedValues(raw);
   const entries=value(root?.['NS.objects']);
   if(!Array.isArray(entries)) throw Error();
@@ -117,6 +118,13 @@ function selectionMedia(raw) {
         const rect=selection.get('rect');
         const encodedRect=typeof rect==='string' ? rect : rect?.['NS.special']===3 ? value(rect['NS.rectval']) : null;
         textSelection.push(selection.size===2 && typeof encodedRect==='string' ? [page,encodedRect] : null);
+        if (typeof encodedRect==='string') {
+          const match=encodedRect.match(/^\s*\{\s*\{([^,{}]+),([^,{}]+)\}\s*,\s*\{([^,{}]+),([^,{}]+)\}\s*\}\s*$/);
+          const values=match?.slice(1).map(value=>value.trim()?Number(value):NaN);
+          if (values?.every(Number.isFinite) && values[2]>0 && values[3]>0) {
+            textRectangleCounts.set(page,(textRectangleCounts.get(page)??0)+1);
+          }
+        }
       }
     }
     const key=fields.get('coords_hash');
@@ -130,14 +138,14 @@ function selectionMedia(raw) {
     selections.push(knownFields && masks?.every(mask=>typeof mask==='string') && textSelection.every(Boolean)
       ? [key??null,textSelection,masks] : null);
   }
-  return {keys,textPages,selections};
+  return {keys,textPages,textRectangleCounts,selections};
 }
 
-function coordinateSelectionPages(db,keys,start,end) {
-  const pages=new Set();
+function coordinateSelectionCounts(db,keys,start,end) {
+  const pages=new Map();
   try {
     for (const key of keys) {
-      const rows=db.exec('SELECT ZDATA FROM ZMEDIA WHERE ZMD5=? LIMIT 2',[key])[0]?.values;
+      const rows=db.exec('SELECT DISTINCT ZDATA FROM ZMEDIA WHERE ZMD5=? LIMIT 2',[key])[0]?.values;
       if (rows?.length!==1) return null;
       const {root,value}=keyedValues(rows[0][0]);
       const bytes=value(root?.['NS.data']??root);
@@ -152,7 +160,7 @@ function coordinateSelectionPages(db,keys,start,end) {
         if (!Number.isInteger(page) || page<start || page>end || Object.keys(entry).some(key=>key!=='page' && key!=='rect') || !rect ||
             rect._jsonvalueType!=='CGRect' || ![rect.x,rect.y,rect.w,rect.h].every(Number.isFinite) ||
             rect.w<=0 || rect.h<=0) return null;
-        pages.add(page);
+        pages.set(page,(pages.get(page)??0)+1);
         hasRectangle=true;
       }
       if (!hasRectangle) return null;
@@ -268,9 +276,9 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
     }
     const parts=[...new Set([title,quote,note].map(s=>s?.trim()).filter(Boolean))];
     const problems=[];
-    let selectionKeys=new Set(), textPages=new Set(), selections=[];
+    let selectionKeys=new Set(), textPages=new Set(), textRectangleCounts=new Map(), selections=[];
     let unreadableSelection=false;
-    try {({keys:selectionKeys,textPages,selections}=selectionMedia(highlights));}
+    try {({keys:selectionKeys,textPages,textRectangleCounts,selections}=selectionMedia(highlights));}
     catch {unreadableSelection=true;}
     let paint,mask,blankPage,rotation;
     const excerpts=excerptsByRow.get(row)??[];
@@ -303,7 +311,7 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
         }
         const issues=appearanceIssues??unresolvedCards;
         const coordinatePages=!unreadableSelection && selectionKeys.size
-          ? coordinateSelectionPages(db,selectionKeys,no,last) : null;
+          ? coordinateSelectionCounts(db,selectionKeys,no,last) : null;
         for(let local=no;local<=last;local++) {
           if (textOnly && !textPages.has(local)) continue;
           if (coordinatePages && !coordinatePages.has(local) && !textPages.has(local)) continue;
@@ -321,6 +329,8 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
           }
           const issue={page,type:'MarginNote 原文标记',sourceObjectId:id??null,
             sourceDocument:document.name,sourceDocumentPage:local,
+            ...(coordinatePages?.has(local) ? {sourceCoordinateRectangles:coordinatePages.get(local)} : {}),
+            ...(textRectangleCounts.has(local) ? {sourceTextSelectionRectangles:textRectangleCounts.get(local)} : {}),
             ...(highlightStyle ? {sourceStyle:highlightStyle} : {}),
             reason:appearanceIssues ? reason : reason+'，请添加同一学习集按原文档顺序导出的完整批注 PDF'};
           issues.push(issue);

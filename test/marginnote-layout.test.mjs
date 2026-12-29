@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import initSqlJs from '../src/vendor/sql-wasm-node.js';
-import {PDFDocument,PDFName} from '../src/vendor/pdf-lib.mjs';
+import {PDFDocument,PDFName,degrees} from '../src/vendor/pdf-lib.mjs';
 import {UID,writePlist} from '../src/plist.js';
 import {insertBlanks,mindPage} from '../src/margin-layout.js';
 import {documentModel,sheet} from '../src/model.js';
@@ -332,8 +332,20 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   const coords=new TextEncoder().encode(JSON.stringify([{},
     {page:1,rect:{_jsonvalueType:'CGRect',x:10,y:20,w:100,h:12}}]));
   db.run('INSERT INTO ZMEDIA VALUES (?,?)',[key,writePlist({$objects:['$null',{'NS.data':coords}],$top:{root:new UID(1)}})]);
+  db.run('INSERT INTO ZMEDIA SELECT ZMD5,ZDATA FROM ZMEDIA WHERE ZMD5=?',[key]);
   const coordinateRecords=db.export();
   const coordinateFile=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',coordinateRecords]])],'sample.marginpkg');
+  const rotatedCompanion=await PDFDocument.load(originalBytes);
+  const rotatedPage=rotatedCompanion.getPage(0);
+  rotatedPage.drawRectangle({x:10,y:20,width:100,height:12,opacity:0.25});
+  rotatedPage.setRotation(degrees(180));
+  await assert.rejects(convert(coordinateFile,'goodnotes',{appearancePdf:new Blob([await rotatedCompanion.save()])}),error=>{
+    assert.equal(error.objectIssue?.page,1);
+    assert.deepEqual(error.objectIssue.expectedSize,error.objectIssue.actualSize);
+    assert.equal(error.objectIssue.expectedRotation,0);
+    assert.equal(error.objectIssue.actualRotation,180);
+    return true;
+  });
   const maskedSelection=mask=>writePlist({$objects:['$null',{'NS.objects':[new UID(2)]},
     {'NS.keys':['coords_hash','maskList'],'NS.objects':[key,new UID(3)]},
     {'NS.objects':[mask]}],$top:{root:new UID(1)}});
@@ -430,6 +442,7 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
     error.objectIssue?.page===1 && /原笔记第 2 页的底图相同.*核对页序/.test(error.message));
   await assert.rejects(convert(coordinateFile,'goodnotes'),error=>{
     assert.deepEqual(error.report.failureObjects.map(({page})=>page),[1]);
+    assert.equal(error.report.failureObjects[0].sourceCoordinateRectangles,1);
     return true;
   });
   await assert.rejects(convert(differentMasks,'goodnotes'),error=>{
@@ -440,6 +453,7 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   await assert.rejects(convert(textOnlyFile,'goodnotes'),error=>{
     assert.deepEqual(error.report.failureObjects.map(({page,type,sourceObjectId})=>[page,type,sourceObjectId]),
       [[1,'MarginNote 原文标记','card']]);
+    assert.equal(error.report.failureObjects[0].sourceTextSelectionRectangles,1);
     return true;
   });
   await assert.rejects(convert(mirroredText,'goodnotes'),error=>{
@@ -456,13 +470,28 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
       [sourceDocument,sourceDocumentPage]),[['sample',1],['sample',2]]);
     return true;
   });
-  await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([originalBytes])}),/与原底图相同/);
+  await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([originalBytes])}),error=>{
+    const failures=error.report.failureObjects.filter(issue=>issue.type==='MarginNote 批注 PDF');
+    assert.deepEqual(failures.map(issue=>issue.page),[1,2]);
+    assert.ok(failures.every(issue=>/与原底图相同/.test(issue.reason)));
+    return true;
+  });
+  if (typeof OffscreenCanvas!=='undefined') {
+    const offPageCompanion=await PDFDocument.load(originalBytes);
+    offPageCompanion.getPage(0).drawRectangle({x:500,y:500,width:20,height:20});
+    await assert.rejects(convert(coordinateFile,'goodnotes',{appearancePdf:new Blob([await offPageCompanion.save()])}),error=>
+      error.objectIssue?.page===1 && /渲染后与原底图相同/.test(error.message));
+  }
   const companion=await PDFDocument.load(originalBytes);
   const context=companion.context;
   const link=context.register(context.obj({Type:'Annot',Subtype:'Link',Rect:[10,20,110,32],
     Border:[0,0,1],Dest:[companion.getPage(1).ref,PDFName.of('Fit')]}));
   companion.getPage(0).node.set(PDFName.of('Annots'),context.obj([link]));
   companion.getPage(0).node.Contents().push(context.register(context.flateStream('% rewritten PDF\n')));
+  await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([await companion.save()])}),error=>
+    error.objectIssue?.page===1 && /与原底图相同/.test(error.message));
+  const hidden=context.register(context.obj({Type:'Annot',Subtype:'Highlight',Rect:[10,20,110,32],F:32}));
+  companion.getPage(0).node.Annots().push(hidden);
   await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([await companion.save()])}),error=>
     error.objectIssue?.page===1 && /与原底图相同/.test(error.message));
   companion.getPage(0).drawRectangle({x:10,y:20,width:100,height:12,opacity:0.25});

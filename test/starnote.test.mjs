@@ -1480,6 +1480,11 @@ test('StarNote retains document recordings and remaps page-linked recordings aft
   }
   const [index]=[...files].filter(([path])=>path.includes('/resource/pb/'));
   assert.equal(new Wire(index[1]).all(1).length,2);
+  const verify=traces=>verifyExportReadback(out.bytes,'starnote',model.name,model,
+    out.objectEncoding,out.pdfBackgrounds,[],traces);
+  assert.equal((await verify(out.recordingEncoding)).verifiedRecordings,2);
+  await assert.rejects(verify([documentTrace,{...pageTrace,targetPage:1},excludedTrace]),error=>
+    error.objectIssue?.page===1 && error.objectIssue.type==='录音' && /关联页/.test(error.message));
 });
 
 test('StarNote preserves plain default-font text when there is no native text encoding',async()=>{

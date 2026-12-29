@@ -287,6 +287,46 @@ export async function matchCompanionVisualPages(sourcePages,bytes,indices) {
   },true);
 }
 
+export async function unchangedCompanionPages(bytes, papers) {
+  if (typeof OffscreenCanvas==='undefined' || !papers.length) return new Set();
+  const unchanged=new Set();
+  const groups=new Map();
+  for (const entry of papers) {
+    const key=entry.paper.originalBytes;
+    if (!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(entry);
+  }
+  return withPdf(bytes,async reference=>{
+    for (const [originalBytes,entries] of groups) {
+      await withPdf(originalBytes,async original=>{
+        for (const {number,paper} of entries) {
+          const source=await original.getPage(paper.index+1);
+          const target=await reference.getPage(number);
+          const sourceView=source.getViewport({scale:inkRenderScale});
+          const targetView=target.getViewport({scale:inkRenderScale});
+          if (Math.abs(sourceView.width-targetView.width)>0.01 ||
+              Math.abs(sourceView.height-targetView.height)>0.01) continue;
+          const width=Math.ceil(sourceView.width), height=Math.ceil(sourceView.height);
+          if (width*height>4_000_000) continue;
+          const canvas=new OffscreenCanvas(width,height), context=canvas.getContext('2d');
+          try {
+            await source.render({canvas,canvasContext:context,viewport:sourceView,annotationMode:0}).promise;
+            const before=context.getImageData(0,0,width,height).data;
+            await target.render({canvas,canvasContext:context,viewport:targetView,annotationMode:0}).promise;
+            const after=context.getImageData(0,0,width,height).data;
+            if (before.every((value,index)=>value===after[index])) unchanged.add(number);
+          } finally {
+            canvas.width=canvas.height=0;
+            source.cleanup();
+            target.cleanup();
+          }
+        }
+      },true);
+    }
+    return unchanged;
+  },true);
+}
+
 // Inspect the composited page so clipped or overpainted ink cannot pass.
 export async function checkMarginBlankInk(bytes, requests) {
   if (typeof OffscreenCanvas==='undefined') throw Error('当前环境无法渲染批注 PDF');

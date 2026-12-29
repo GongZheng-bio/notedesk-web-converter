@@ -682,6 +682,15 @@ function scalePage(page, sx, sy) {
       const key=PDFName.of(field), array=annotation.lookup(key);
       if (array instanceof PDFArray) annotation.set(key,scaleCoordinates(array));
     }
+    if (annotation.get(PDFName.of('Subtype'))===PDFName.of('Line')) {
+      for (const field of ['LL','LLE','LLO']) {
+        const key=PDFName.of(field);
+        if (annotation.has(key)) annotation.set(key,scaleNumber(annotation.get(key),widthScale));
+      }
+      const captionOffset=PDFName.of('CO');
+      const offset=annotation.lookup(captionOffset);
+      if (offset instanceof PDFArray) annotation.set(captionOffset,scaleCoordinates(offset));
+    }
     const inkListKey=PDFName.of('InkList');
     const inkList=annotation.lookup(inkListKey);
     if (inkList instanceof PDFArray) annotation.set(inkListKey,context.obj(inkList.asArray().map(value=>{
@@ -950,7 +959,8 @@ export function pdfPageRecord(page) {
     return bytes ? [bytes.length,crc32(bytes)] : null;
   });
   const appearanceKeys=['Subtype','Rect','AP','AS','F','C','IC','CA','ca','Border','BS','BE',
-    'InkList','QuadPoints','Vertices','L','LE','Contents','DA','Q','RD','Rotate'].map(PDFName.of);
+    'InkList','QuadPoints','Vertices','L','LE','LL','LLE','LLO','Cap','CP','CO',
+    'Contents','DA','Q','RD','Rotate'].map(PDFName.of);
   const annotations=page.node.Annots()?.asArray()??[];
   const annotationChecksums=annotations.map(ref=>{
     const annotation=context.lookup(ref);
@@ -975,7 +985,7 @@ export function pdfPageRecord(page) {
     }
     return [];
   });
-  const presentationKeys=['MediaBox','CropBox','Rotate','UserUnit','Group'].map(PDFName.of);
+  const presentationKeys=['MediaBox','CropBox','BleedBox','TrimBox','ArtBox','Rotate','UserUnit','Group'].map(PDFName.of);
   return {pageRef:String(page.ref),contents:streams.map(String),contentChecksums,annotationChecksums,
     presentationChecksum:pdfObjectChecksum(context,...presentationKeys.map(key=>page.node.get(key))),
     linkDestinations,resourceChecksum:pdfObjectChecksum(context,page.node.Resources())};
@@ -1110,10 +1120,12 @@ function paperScale(page, source) {
 export function matchesPdfPaperGeometry(page, actual) {
   const source=page.paper.pdf.getPage(page.paper.index);
   if ((source.getRotation().angle-actual.getRotation().angle)%360!==0) return false;
+  const userUnit=pdfPage=>pdfPage.node.lookupMaybe(PDFName.of('UserUnit'),PDFNumber)?.asNumber()??1;
+  if (userUnit(source)!==userUnit(actual)) return false;
   // Template resizing extends the page boxes without stretching the artwork.
   const resize=page.paper.preserveTemplateScale;
   const [sx,sy]=resize ? [1,1] : paperScale(page,source)??[1,1];
-  return ['MediaBox','CropBox'].every(name=>{
+  return ['MediaBox','CropBox','BleedBox','TrimBox','ArtBox'].every(name=>{
     const before=source['get'+name](), after=actual['get'+name]();
     if (resize) {
       const media=source.getMediaBox();

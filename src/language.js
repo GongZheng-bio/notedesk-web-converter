@@ -138,6 +138,8 @@ function detail(value) {
   if (pdfRecords) return 'Checked page order and content stream references for '+pdfRecords[1]+' pages in the output PDF.';
   const pdfPaperGeometry=value.match(/^回读核对 (\d+) 页的 PDF 底图裁切框和旋转$/);
   if (pdfPaperGeometry) return 'Checked PDF background crop boxes and rotation for '+pdfPaperGeometry[1]+' pages.';
+  const pdfPaperUnits=value.match(/^回读核对 (\d+) 页的 PDF 底图裁切框、旋转和页面单位$/);
+  if (pdfPaperUnits) return 'Checked PDF background page boxes, rotation, and units for '+pdfPaperUnits[1]+' pages.';
   const strokes = value.match(/^按页核对 (\d+) 条笔迹记录$/);
   if (strokes) return 'Matched ' + strokes[1] + ' stroke records by page.';
   const backgroundReferences = value.match(/^回读确认 ([0-9]+) 页有有效的 PDF 底图引用$/);

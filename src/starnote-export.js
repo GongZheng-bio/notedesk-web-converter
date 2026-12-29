@@ -498,6 +498,7 @@ async function goodNotesAppearance(model, appearancePdf) {
       const {checkGoodNotesCompanionOrder}=await import('./margin-paper-match.js');
       orderChecks=await checkGoodNotesCompanionOrder(outputPages,referenceBytes,orderChecks,pdf.getPages().map(pageSize));
     }
+    const renderChecks=[];
     for (const {page,index,objects} of rows) {
       currentPage=index+1;
       if (await sameNotebookPaper(page,pdf,index,{ignoreLinkAnnotations:true,ignoreFileAttachments:true})) throw Error('提供的 PDF 对应页与原底图相同');
@@ -508,9 +509,26 @@ async function goodNotesAppearance(model, appearancePdf) {
       const foldedAnnotationCount=reference.node.Annots()?.size()
         ? foldPdfAnnotationAppearances(reference,undefined,{preserveInteractiveAnnotations:true}) : 0;
       if (isBlankPdfContent(reference)) throw Error('提供的 PDF 对应页没有绘制内容');
+      if (!foldedAnnotationCount && page.paper?.originalBytes) {
+        renderChecks.push({number:currentPage,paper:page.paper});
+      }
       outputPages[index]={...sheet(page.size,{pdf,index}),links:page.links,
         ...(page.paper ? {linkSource:page.paper} : {})};
       appearancePages.push({page:currentPage,objects,backgroundOrderCheck,foldedAnnotationCount,flattenedObjects:page.annotations.length});
+    }
+    let unchanged;
+    if (renderChecks.length && typeof OffscreenCanvas!=='undefined') {
+      try {
+        const {unchangedCompanionPages}=await import('./margin-paper-match.js');
+        unchanged=await unchangedCompanionPages(referenceBytes,renderChecks);
+      } catch {
+        // Structural checks still apply when rendering is unavailable.
+      }
+    }
+    if (unchanged?.size) {
+      const failures=[...unchanged].map(page=>objectFailure(page,'Goodnotes 配套 PDF',
+        '提供的 PDF 对应页渲染后与原底图相同，未发现可见标记'));
+      throw Object.assign(failures[0],{objectIssues:failures.map(error=>error.objectIssue)});
     }
     const changed=new Set(rows.map(row=>row.index));
     const pdfLinkTargetPagesAdded=[];
@@ -533,7 +551,7 @@ async function goodNotesAppearance(model, appearancePdf) {
     return {...model,outputPages,appearancePages,pdfLinkTargetPagesAdded};
   } catch (error) {
     const failure=error.objectIssue ? error : objectFailure(currentPage,'Goodnotes 配套 PDF',error.message);
-    failure.objectIssues=[...issues,failure.objectIssue];
+    failure.objectIssues=[...issues,...(failure.objectIssues??[failure.objectIssue])];
     throw failure;
   }
 }

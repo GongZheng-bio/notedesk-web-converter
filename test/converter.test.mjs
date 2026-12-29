@@ -537,6 +537,22 @@ test('Goodnotes to StarNote uses companion PDF for unsupported text while preser
   assert.equal(result.report.pdfBackgroundObjects,1);
 });
 
+test('Goodnotes to StarNote rejects an altered companion with no visible changes to the source paper',async t=>{
+  if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+  const size=[300,220];
+  const pdf=await PDFDocument.create();
+  pdf.addPage(size).drawRectangle({x:20,y:140,width:60,height:10,color:rgb(0,.2,.7)});
+  const text={kind:'text',text:'Rotated text',fontKey:'Helvetica',fontSize:14,
+    rect:[20,30,150,70],color:'#213547',opacity:1,rotation:15};
+  const source=await exportGoodNotes(documentModel('Invisible changes',[sheet(size,{pdf,index:0},[text])]));
+  const file=new File([source.bytes],'Invisible changes.goodnotes');
+  const reopened=await importGoodNotes(await unzip(source.bytes),'Invisible changes');
+  const companion=await readPdf(reopened.pages[0].paper.originalBytes);
+  companion.getPage(0).drawRectangle({x:500,y:500,width:20,height:20});
+  await assert.rejects(convert(file,'starnote',{appearancePdf:new Blob([await companion.save()])}), error=>
+    error.objectIssue?.page===1 && /渲染后与原底图相同/.test(error.message));
+});
+
 for (const withOriginalPaper of [false,true]) test('Goodnotes to StarNote retains the tape PDF and linked '+(withOriginalPaper?'original paper':'blank paper'), async()=>{
   const ink=stroke([[20,30],[100,45]],[2,3],'#2357ab',1);
   const tape={...stroke([[20,60],[100,60]],[18,18],'#ff9f49',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
@@ -1509,6 +1525,9 @@ test('rebuilt PDF readback checks scaled crop origin and rotation independently 
   const original=await PDFDocument.create();
   const source=original.addPage([300,400]);
   source.setCropBox(10,20,270,340);
+  source.setTrimBox(15,25,250,320);
+  source.setBleedBox(12,22,265,335);
+  source.setArtBox(17,30,240,310);
   source.setRotation(degrees(270));
   source.drawText('Background');
   const paper=await readPdf(await original.save());
@@ -1518,6 +1537,9 @@ test('rebuilt PDF readback checks scaled crop origin and rotation independently 
   assert.deepEqual(ok.pdfPageGeometryVerifiedPages,[1]);
   for (const change of [
     pdf=>pdf.getPage(0).setCropBox(21,40,540,680),
+    pdf=>pdf.getPage(0).setTrimBox(31,50,500,640),
+    pdf=>pdf.getPage(0).setBleedBox(25,44,530,670),
+    pdf=>pdf.getPage(0).setArtBox(35,60,480,620),
     pdf=>pdf.getPage(0).setRotation(degrees(90)),
   ]) {
     const altered=await readPdf(bytes);
@@ -1792,22 +1814,53 @@ test('Notability readback rejects a replaced rebuilt PDF at the same resource an
     error.objectIssues?.[0].page===1 && /打包前生成的内容不一致/.test(error.message));
 });
 
-test('StarNote readback rejects a PDF background added to a plain page',async()=>{
+for (const [target,write] of [['goodnotes',exportGoodNotes],['freenotes',exportFreeNotes],
+  ['note',exportNotability],['starnote',exportStarNote]]) test(target+' readback rejects a drawn PDF background added to a plain page',async()=>{
   const size=[200,300];
   const pdf=await PDFDocument.create();
   pdf.addPage(size).drawRectangle({x:20,y:30,width:40,height:50});
   const paper={pdf,index:0};
   const model=documentModel('Paper and plain page',[sheet(size,paper),sheet(size)]);
-  const planned=await exportStarNote(model);
-  const verify=bytes=>verifyExportReadback(bytes,'starnote',model.name,model,
+  const planned=await write(model);
+  const verify=bytes=>verifyExportReadback(bytes,target,model.name,model,
     planned.objectEncoding,planned.pdfBackgrounds,[],[],[],planned.pdfResources);
-  assert.deepEqual((await verify(planned.bytes)).packagedPdfVerifiedPages,[1]);
-  const unexpected=await exportStarNote({...model,pages:[model.pages[0],sheet(size,paper)]});
+  const hasBlankPlaceholder=['freenotes','note'].includes(target);
+  assert.deepEqual((await verify(planned.bytes)).packagedPdfVerifiedPages,hasBlankPlaceholder ? [1,2] : [1]);
+  const unexpected=await write({...model,pages:[model.pages[0],sheet(size,paper)]});
   await assert.rejects(verify(unexpected.bytes),error=>{
+    if (hasBlankPlaceholder) {
+      assert.ok(error.objectIssues.some(issue=>issue.type==='PDF 底图' && /资源或页码|打包前生成的内容/.test(issue.reason)));
+      return true;
+    }
     assert.deepEqual(error.objectIssues,[{page:2,sourcePage:2,type:'PDF 底图',
       reason:'导出回读发现未计划的 PDF 底图页引用'}]);
     return true;
   });
+});
+
+test('PDF to Goodnotes readback rejects changes to crop, rotation or page units',async()=>{
+  const pdf=await PDFDocument.create();
+  const page=pdf.addPage([220,320]);
+  page.setMediaBox(10,20,220,320);
+  page.setCropBox(23,36,190,283);
+  page.node.set(PDFName.of('UserUnit'),pdf.context.obj(2));
+  page.drawRectangle({x:32,y:65,width:48,height:18});
+  const bytes=await pdf.save();
+  const input=new File([bytes],'Geometry.pdf');
+  const {report}=await convert(input,'goodnotes');
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.deepEqual(report.readbackVerification.pdfPageGeometryVerifiedPages,[1]);
+  const model=documentModel('Geometry',[sheet([220,320],{pdf,index:0})]);
+  model.sourceFormat='pdf';
+  for (const change of [p=>p.setRotation(degrees(180)),p=>p.setCropBox(31,36,190,283),
+    p=>p.node.delete(PDFName.of('UserUnit'))]) {
+    const changed=await readPdf(bytes);
+    change(changed.getPage(0));
+    const output=await exportGoodNotes({...model,pages:[sheet([220,320],{pdf:changed,index:0})]});
+    await assert.rejects(verifyExportReadback(output.bytes,'goodnotes',model.name,model,
+      output.objectEncoding,output.pdfBackgrounds,[],[],[],output.pdfResources),
+    error=>error.objectIssue?.page===1 && error.objectIssue.sourcePage===1 && /裁切框或旋转/.test(error.message));
+  }
 });
 
 test('PDF → Huawei Notes embeds the original PDF bytes',async()=>{
@@ -5014,9 +5067,15 @@ test('FreeNotes recording export reports page-link loss and rejects invalid audi
   const changedAudioFiles=await unzip(converted.bytes);
   const changedAudioPath=[...changedAudioFiles.keys()].find(path=>path.endsWith('/'+recordedTrace.targetFile));
   changedAudioFiles.set(changedAudioPath,Uint8Array.of(99,98,97));
-  await assert.rejects(verifyExportReadback(zipStore(changedAudioFiles),
+  await assert.rejects(verifyExportReadback(zipStore([...changedAudioFiles]),
     'freenotes','Recording metadata',await importNotability(await unzip(source.bytes),'Recording metadata'),
-    [],[],[],[recordedTrace]));
+    [],[],[],[recordedTrace]),error=>error.objectIssue?.type==='录音' && /字节一致/.test(error.message));
+  const withoutRecordingIndex=await unzip(converted.bytes);
+  const recordingIndex=[...withoutRecordingIndex.keys()].find(path=>path.endsWith('Records/record.dat'));
+  assert.ok(withoutRecordingIndex.delete(recordingIndex));
+  await assert.rejects(verifyExportReadback(zipStore([...withoutRecordingIndex]),
+    'freenotes','Recording metadata',await importNotability(sourceFiles,'Recording metadata'),
+    [],[],[],[recordedTrace]),error=>error.objectIssue?.type==='录音' && /录音时长/.test(error.message));
   const notabilityFiles=sourceFiles;
   const realAudio=[...notabilityFiles].find(([path])=>path.startsWith('Recording metadata/Recordings/') && path.endsWith('.m4a'))[1];
   const audioModel=documentModel('Recording metadata',[sheet([200,300]),sheet([200,300])]);
@@ -6505,7 +6564,9 @@ test('Goodnotes scales PDF highlight and ink geometry in the exported paper atta
   const ink={Type:'Annot',Subtype:'Ink',Rect:[22,22,121,121],
     InkList:[sharedPath,[66,110,110,33]],BS:{W:11},C:[1,0,0]};
   const secondInk={...ink,InkList:[sharedPath],C:[0,0,1]};
-  page.node.set(PDFName.of('Annots'),context.obj([highlight,ink,secondInk].map(mark=>context.register(context.obj(mark)))));
+  const line={Type:'Annot',Subtype:'Line',Rect:[22,22,121,121],L:[33,55,110,55],
+    LL:-22,LLE:11,LLO:5.5,Cap:true,CO:[11,-5.5]};
+  page.node.set(PDFName.of('Annots'),context.obj([highlight,ink,secondInk,line].map(mark=>context.register(context.obj(mark)))));
   const sourceBytes=await pdf.save();
   const result=await convert(new File([sourceBytes],'markup.pdf'),'goodnotes');
   const {pages}=await importGoodNotes(await unzip(result.bytes),'markup');
@@ -6513,7 +6574,7 @@ test('Goodnotes scales PDF highlight and ink geometry in the exported paper atta
   const values=array=>array.asArray().map(value=>Math.round(value.asNumber()*1e8)/1e8);
   assert.ok(pageSize(paper).every((size,axis)=>Math.abs(size-[180,240][axis])<1e-8));
   const marks=paper.node.Annots();
-  assert.equal(marks.size(),3);
+  assert.equal(marks.size(),4);
   assert.deepEqual(values(marks.lookup(0).lookup(PDFName.of('QuadPoints'))),[24,186,60,186,24,174,60,174]);
   const savedInk=marks.lookup(1);
   assert.deepEqual(savedInk.lookup(PDFName.of('InkList')).asArray().map(values),[[18,18,30,60],[36,60,60,18]]);
@@ -6522,6 +6583,10 @@ test('Goodnotes scales PDF highlight and ink geometry in the exported paper atta
   const originalMarks=original.getPage(0).node.Annots();
   assert.deepEqual(values(originalMarks.lookup(1).lookup(PDFName.of('InkList')).lookup(0)),[33,33,55,110]);
   assert.equal(savedInk.lookup(PDFName.of('BS')).lookup(PDFName.of('W')).asNumber(),6);
+  const savedLine=marks.lookup(3);
+  assert.deepEqual(values(savedLine.lookup(PDFName.of('L'))),[18,30,60,30]);
+  assert.deepEqual(['LL','LLE','LLO'].map(key=>savedLine.lookup(PDFName.of(key)).asNumber()),[-12,6,3]);
+  assert.deepEqual(values(savedLine.lookup(PDFName.of('CO'))),[6,-3]);
 });
 
 test('Notability round trip retains native dash records at their output curve indices',async()=>{

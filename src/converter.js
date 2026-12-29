@@ -333,12 +333,20 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   }
   let verifiedRecordings=0;
   for (const trace of recordingEncoding.filter(item=>item.status==='exported')) {
+    const source=model.recordings?.[trace.object-1];
+    const page=trace.page??source?.page??null;
     const targetName=trace.targetFile?.split('/').at(-1);
-    const matches=(restored.recordings??[]).filter(recording=>recording.name?.split('/').at(-1)===targetName &&
-      sameBytes(recording.bytes,model.recordings?.[trace.object-1]?.bytes));
-    if (matches.length!==1) {
-      throw objectFailure(trace.page??model.recordings?.[trace.object-1]?.page??null,'录音',
-        '回读未找到唯一且字节一致的录音文件 '+(targetName??''));
+    const matches=(restored.recordings??[]).filter(recording=>recording.name?.split('/').at(-1)===targetName);
+    const [recording]=matches;
+    if (matches.length!==1 || !sameBytes(recording?.bytes,source?.bytes)) {
+      throw objectFailure(page,'录音','回读未找到唯一且字节一致的录音文件 '+(targetName??''));
+    }
+    if (Number.isFinite(trace.durationSeconds) &&
+        (!Number.isFinite(recording.duration) || Math.abs(recording.duration-trace.durationSeconds)>1e-6)) {
+      throw objectFailure(page,'录音','回读录音时长与导出记录不一致 '+targetName);
+    }
+    if (target==='starnote' && trace.targetPage!==undefined && (recording.page??null)!==trace.targetPage) {
+      throw objectFailure(page,'录音','回读录音关联页与导出计划不一致 '+targetName);
     }
     verifiedRecordings++;
   }
@@ -447,7 +455,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       if (!source.paper) continue;
       const matches=matchesPdfPaperGeometry(source,actual);
       if (matches===false) {
-        const error=objectFailure(index+1,'PDF 底图','回读页面的裁切框或旋转不一致');
+        const error=objectFailure(index+1,'PDF 底图','回读页面的裁切框或旋转不一致，或页面单位发生变化');
         error.objectIssue.sourcePage=sourcePage;
         throw error;
       }
@@ -485,7 +493,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       if (expectedBackground) {
         backgroundPages.push(index+1);
         verifiedPdfBackgroundPages.set(index+1,{page:index+1,sourcePage,resource:paper.resource??null,resourcePage:paper.index+1});
-      } else if (target==='starnote' && pdfResources) {
+      } else if (pdfResources && (target==='starnote' || !isBlankPdfContent(paper.pdf.getPage(paper.index)))) {
         missingBackgrounds.push({page:index+1,sourcePage,type:'PDF 底图',reason:'导出回读发现未计划的 PDF 底图页引用'});
       }
     } else if (expectedBackground) {
@@ -496,6 +504,20 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     {objectIssues:missingBackgrounds});
   const {originalPdfVerifiedPages,packagedPdfVerifiedPages}=verifyPdfBackgroundMappings(
     model,restored,pdfBackgrounds,verifiedPdfBackgroundPages,target,objectEncoding,pdfResources);
+  if (target==='goodnotes' && model.sourceFormat==='pdf') {
+    for (const [page,{sourcePage}] of verifiedPdfBackgroundPages) {
+      const source=model.pages[sourcePage-1];
+      const actual=restored.pages[page-1].paper;
+      if (!source.paper || source.edits?.length) continue;
+      const scaled={...source,size:source.size.map(value=>value*6/11)};
+      if (!matchesPdfPaperGeometry(scaled,actual.pdf.getPage(actual.index))) {
+        const error=objectFailure(page,'PDF 底图','Goodnotes 回读底图的裁切框或旋转与源 PDF 不一致，或页面单位发生变化');
+        error.objectIssue.sourcePage=sourcePage;
+        throw error;
+      }
+      pdfPageGeometryVerifiedPages.push(page);
+    }
+  }
   const blankBackgrounds=restored.pages.flatMap((page,index)=>{
     const sourcePage=model.pageOrder?.[index]??index+1;
     const source=model.pages[sourcePage-1];
@@ -1131,22 +1153,27 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     const textMatch=textMatches?.[index];
     const gaps=page.marginNoteGaps??[];
     const original=originalPapers?.get(number);
+    const normalizeRotation=angle=>((angle%360)+360)%360;
+    const originalRotation=original && normalizeRotation(original.pdf.getPage(original.index).getRotation().angle);
+    const referenceRotation=normalizeRotation(reference.getRotation().angle);
+    const rotationMatches=!original || originalRotation===referenceRotation;
     const widthScale=size[0]/page.size[0];
     const insertedSpaceHeight=gaps.reduce((total,gap)=>total+gap.height,0);
     const scaledHeight=(page.originalHeight??page.size[1])*widthScale+insertedSpaceHeight;
     const matchedMarginGeometry=original && textMatch?.page===number && textMatch.confirmedRows>=3 &&
       textMatch.confirmedBands===gaps.length+1 &&
-      reference.getRotation().angle===original.pdf.getPage(original.index).getRotation().angle &&
+      rotationMatches &&
       (Math.abs(size[1]-scaledHeight)<=0.5*widthScale ||
         (gaps.length && textMatch.extraHeight>0 && textMatch.misalignedRows===0));
     const scaledMarginPaper=matchedMarginGeometry && !gaps.length;
     const nativeGaps=matchedMarginGeometry && gaps.length>0;
-    if (!expand && !sizeMatches && !scaledMarginPaper && !nativeGaps) {
+    if (!rotationMatches || (!expand && !sizeMatches && !scaledMarginPaper && !nativeGaps)) {
       const reason=matchedMarginGeometry && gaps.length
         ? '留白位置与页高已核对，仍需确认批注 PDF 中的留白笔迹'
         : '页面尺寸或方向与原笔记不一致';
       const error=objectFailure(number,type,reason);
       Object.assign(error.objectIssue,{expectedSize:page.size,actualSize:size,
+        ...(!rotationMatches ? {expectedRotation:originalRotation,actualRotation:referenceRotation} : {}),
         ...(textMatches?.[index]?.page===number ? {matchedSourcePage:number,pageIdentityMethod:'unique-normalized-pdf-text',
           confirmedTextRows:textMatch.confirmedRows,confirmedTextBands:textMatch.confirmedBands,
           ...(textMatch.extraHeight!==undefined ? {rowsShiftedByExtraHeight:textMatch.rowsShiftedByExtraHeight,
@@ -1186,6 +1213,7 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     if (marginPageErrors.length>1) first.message+='（另有 '+(marginPageErrors.length-1)+' 页待核对，详见转换报告）';
     throw Object.assign(first,{objectIssues:marginPageErrors.map(error=>error.objectIssue)});
   }
+  const marginRenderChecks=[];
   let inkEvidence=new Map();
   if (inkChecks.length) {
     try { inkEvidence=await checkMarginBlankInk(referenceBytes,inkChecks); }
@@ -1225,7 +1253,15 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
         throw error;
       }
       const foldedAnnotationCount=foldPdfAnnotationAppearances(reference,undefined,{preserveInteractiveAnnotations:true});
+      if (original && !foldedAnnotationCount &&
+          (await sameNotebookPaper(comparisonPage,pdf,index,{ignoreAnnotations:true}) ||
+           (comparisonPage!==originalPage && await sameNotebookPaper(originalPage,pdf,index,{ignoreAnnotations:true})))) {
+        throw Error('提供的 PDF 对应页与原底图相同');
+      }
       if (isBlankPdfContent(reference)) throw Error('提供的 PDF 对应页没有绘制内容');
+      if (original?.originalBytes && !foldedAnnotationCount && (expand || !page.marginNoteGaps?.length)) {
+        marginRenderChecks.push({number,paper:original});
+      }
       let retained=0;
       const labels=originalPapers ? page.annotations.filter(item=>item.marginNoteCardLabel) : [];
       if (expand) {
@@ -1267,7 +1303,28 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
         }} : {}),...(inkEvidence.has(number) ? {verifiedBlankInk:blankInk.length,
           blankInkVerification:'rendered-path-and-color'} : {}),...(expand ? {retainedBlankInk:retained} : {}),flattenedObjects:page.annotations.length-retained-labels.length+(parsedObjects ? 0 :
           objects.filter(issue=>!issue.alreadyCounted && issue.type!=='Goodnotes 胶带').length)});
-    } catch (error) { throw error.objectIssue ? error : objectFailure(number,type,error.message); }
+    } catch (error) {
+      const failure=error.objectIssue ? error : objectFailure(number,type,error.message);
+      if (!originalPapers) throw failure;
+      marginPageErrors.push(failure);
+    }
+  }
+  if (referenceBytes && marginRenderChecks.length && typeof OffscreenCanvas!=='undefined') {
+    let unchanged;
+    try {
+      const {unchangedCompanionPages}=await import('./margin-paper-match.js');
+      unchanged=await unchangedCompanionPages(referenceBytes,marginRenderChecks);
+    } catch {
+      // Structural checks still apply when a PDF cannot be rendered for comparison.
+    }
+    for (const page of unchanged??[]) {
+      marginPageErrors.push(objectFailure(page,type,'提供的 PDF 对应页渲染后与原底图相同，未发现可见标记'));
+    }
+  }
+  if (marginPageErrors.length) {
+    const [first]=marginPageErrors;
+    if (marginPageErrors.length>1) first.message+='（另有 '+(marginPageErrors.length-1)+' 页待核对，详见转换报告）';
+    throw Object.assign(first,{objectIssues:marginPageErrors.map(error=>error.objectIssue)});
   }
   for (const [index,page] of model.pages.slice(0,pageCount).entries()) {
     if (byPage.has(index+1)) {
@@ -1984,7 +2041,7 @@ async function runConversion(file,target,options,state) {
       (uncheckedPageOrder.length ? '。第 '+uncheckedPageOrder.join('、')+' 页无法通过底图区分或确认页序' : ''));
   }
   if (readback.pdfPageRecordVerifiedPages) details.push('回读核对 '+readback.pdfPageRecordVerifiedPages.length+' 页的输出 PDF 页序与内容流引用');
-  if (readback.pdfPageGeometryVerifiedPages) details.push('回读核对 '+readback.pdfPageGeometryVerifiedPages.length+' 页的 PDF 底图裁切框和旋转');
+  if (readback.pdfPageGeometryVerifiedPages) details.push('回读核对 '+readback.pdfPageGeometryVerifiedPages.length+' 页的 PDF 底图裁切框、旋转和页面单位');
   if (readback.readbackObjectKinds) details.push('回读对象分类：笔迹 '+readback.readbackObjectKinds.stroke+'、文本 '+readback.readbackObjectKinds.text+'、图片 '+readback.readbackObjectKinds.image+'、图形 '+readback.readbackObjectKinds.shape);
   if (readback.readbackRecordings) details.push('回读录音 '+readback.readbackRecordings+' 段');
   if (rasterizedSvgObjects) details.push(rasterizedSvgObjects+' 个 StarNote SVG 对象已按位图保留，路径无法单独编辑，详见报告');
