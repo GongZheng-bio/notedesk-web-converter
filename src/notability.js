@@ -66,6 +66,18 @@ function readShapePath(bytes) {
 }
 
 const uuidBytes=()=>Uint8Array.from(uuid().replaceAll('-','').match(/../g),part=>parseInt(part,16));
+const markerIndexPath='notedesk/freenotes-marker-curves.v1.json';
+
+function readMarkerIndex(bytes) {
+  if (!bytes?.length || bytes.length>5_000_000) return new Set();
+  try {
+    const ids=JSON.parse(new TextDecoder().decode(bytes));
+    if (Array.isArray(ids)) return new Set(ids.filter(id=>typeof id==='string' &&
+      /^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/.test(id)));
+  } catch { /* Optional metadata can be absent or damaged. */ }
+  return new Set();
+}
+
 function archiveId(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length!==16 || !bytes.some(Boolean)) return {};
   const hex=Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('').toUpperCase();
@@ -153,6 +165,7 @@ export async function importNotability(files, name) {
   const keys = [...files.keys()].filter(path => !path.startsWith('__MACOSX/') && /(^|\/)session\.plist$/i.test(path));
   if(keys.length!==1) throw Error('Notability 会话文件缺失或重复');
   const key=keys[0], root=key.slice(0,-'session.plist'.length);
+  const markerIds=readMarkerIndex(files.get(root+markerIndexPath));
   const archive=readNotabilitySession(files.get(key)), objects=archive.$objects;
   const objectAt=objects instanceof PlistObjectTable ? objects.get : i=>objects[i];
   const value=v=>{
@@ -579,6 +592,11 @@ export async function importNotability(files, name) {
         if (!known) item.notabilityUnknownDashStyle=true;
         else if (dash.pattern!==0) item.notabilityDashPattern=dash.pattern;
       }
+      // Width is already in target units. Only restore PDF compositing provenance.
+      if (item.notabilityBlendedCurve && item.reviewPattern===undefined &&
+          !item.notabilityUnknownDashStyle && markerIds.has(item.targetObjectId)) {
+        item.freeNotesMarkerCompositing=true;
+      }
       pages[page].annotations.push(item);
     }
     for (const index of [...new Set([...slots.keys(),...groups.keys()])].sort((a,b)=>a-b)) flushShapes(index);
@@ -828,6 +846,7 @@ export async function exportNotability(model, {editableText = false, includeReco
   const shapeTable={indices:[],kinds:[],shapes:[]};
   const pictures=[], objects=[], widthChanges=[], brushChanges=[], objectEncoding=[], curveIds=[];
   const pathPlans=new Map();
+  const markerIds=[];
   let nativeText=0;
   let nativeStrokes=0;
   let flattenedForOrder=0;
@@ -958,8 +977,15 @@ export async function exportNotability(model, {editableText = false, includeReco
           path.points.every(([x,y],i)=>x===nativeCurve.points[i][0] && y===nativeCurve.points[i][1] &&
             (path.widthFactors?.[i]??1)===nativeCurve.widthFactors[i]);
         track(review?'tape':'stroke',id);
-        const curveStyle=review ? 6 : (path.notabilityBlendedCurve || path.highlighter || ink.highlighter) && path.blend ? 4 : 3;
+        // FreeNotes composites its marker group with Multiply over the paper.
+        // The source marker flag survives here even when displayPaths adjusts its width.
+        const multiplyMarker=ink.sourceHighlighter==='freenotes';
+        const curveStyle=review ? 6 : multiplyMarker ||
+          ((path.notabilityBlendedCurve || path.highlighter || ink.highlighter) && path.blend) ? 4 : 3;
         trace.targetObjects.at(-1).curveStyle=curveStyle;
+        if(curveStyle===4 && (multiplyMarker || ink.freeNotesMarkerCompositing)) {
+          markerIds.push(trace.targetObjects.at(-1).targetObjectId);
+        }
         if (reuseCurve) trace.targetObjects.at(-1).nativeCurveReused=true;
         const locate=([x,y])=>{
           const documentY=y/scale+top;
@@ -1201,6 +1227,9 @@ export async function exportNotability(model, {editableText = false, includeReco
   const {bytes:backgroundPdf,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings:linkWarnings}=background;
   const resource=root+'PDFs/'+pdfName;
   const files=[[root+'PDFs/',empty],[root+'Images/',empty],[root+'metadata.plist',metadata],[root+'Session.plist',session],[resource,backgroundPdf]];
+  if(markerIds.length && markerIds.length<=125_000) {
+    files.push([root+markerIndexPath,new TextEncoder().encode(JSON.stringify(markerIds))]);
+  }
   for(const {ink,path} of pictures) files.push([root+path,ink.bytes]);
   files.push([root+'Recordings/',empty]);
   files.push([root+'Recordings/library.plist',new TextEncoder().encode(await recordingLibrary(recordings))]);

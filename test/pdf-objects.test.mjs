@@ -442,6 +442,67 @@ test('PDF ActualText stays with marked content while later ink is lifted',async(
   assert.ok(paper.includes('40 130 m 90 130 l n'));
 });
 
+test('PDF keeps tagged tiling patterns in the background and lifts later solid ink once',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([400,300]),ctx=pdf.context;
+  const pattern=ctx.register(ctx.flateStream('1 0 0 rg 0 0 2 2 re f',{
+    Type:'Pattern',PatternType:1,PaintType:1,TilingType:1,BBox:[0,0,4,4],XStep:4,YStep:4,Resources:{},
+  }));
+  page.node.set(PDFName.of('Resources'),ctx.obj({Pattern:{P:pattern}}));
+  const marked='/Figure << /MCID 1 >> BDC q /Pattern cs /P scn 40 130 70 80 re f Q EMC';
+  page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
+    '1 J 3 w 40 180 m 90 180 l S '+marked+' 0 0 1 RG 40 130 m 90 130 l S')));
+  const result=await convert(new File([await pdf.save()],'tagged-pattern.pdf'),'note',{editablePdf:true});
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.deepEqual(result.report.pdfContentFallbacks.map(item=>item.reason),[
+    'marked-content-preserved-in-background','pattern-preserved-in-background',
+  ]);
+  const {pages:[restored]}=await importNotability(await unzip(result.bytes),'tagged pattern');
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#0000ff']);
+  const paper=streamText(restored.paper);
+  assert.ok(paper.includes(marked));
+  assert.ok(paper.includes('40 180 m 90 180 l S'));
+  assert.ok(paper.includes('40 130 m 90 130 l n'));
+});
+
+test('PDF Form XObjects keep earlier ink underneath and allow later ink to lift',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([400,300]),ctx=pdf.context;
+  const form=ctx.register(ctx.flateStream('1 1 1 rg 0 0 90 90 re f',{
+    Type:'XObject',Subtype:'Form',BBox:[0,0,90,90],Matrix:[1,0,0,1,50,125],Resources:{},
+  }));
+  page.node.set(PDFName.of('Resources'),ctx.obj({XObject:{Cover:form}}));
+  const underlay='40 180 m 90 180 l';
+  const overlay='40 130 m 90 130 l';
+  page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
+    '1 J 3 w '+underlay+' S /Cover Do 0 0 1 RG '+overlay+' S')));
+  const result=await convert(new File([await pdf.save()],'form-layering.pdf'),'note',{editablePdf:true});
+  assert.equal(result.report.readbackVerification.status,'passed');
+  const {pages:[restored]}=await importNotability(await unzip(result.bytes),'form layering');
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#0000ff']);
+  const paper=streamText(restored.paper);
+  assert.ok(paper.includes(underlay+' S /Cover Do'));
+  assert.ok(paper.includes(overlay+' n'));
+});
+
+test('PDF rebuild uses Multiply for FreeNotes markers after width compensation',async()=>{
+  const original=await PDFDocument.create(),page=original.addPage([200,200]);
+  page.drawRectangle({x:20,y:20,width:100,height:100,color:rgb(.4,.5,.6)});
+  const points=[[35,110],[95,110]];
+  const marker={kind:'stroke',line:'solid',points,width:4,opacity:.5,color:'#ffcc00',sourceHighlighter:'freenotes'};
+  const pen={...marker,points:[[35,90],[95,90]],sourceHighlighter:undefined};
+  const second={...marker,points:[[60,100],[60,120]],opacity:.35};
+  const model=documentModel('Markers',[sheet([200,200],{pdf:original,index:0},[marker,second,pen,marker])]);
+  const output=await readPdf(await makePdf(model));
+  const get=(dict,key)=>dict.lookup(PDFName.of(key));
+  const states=get(output.getPage(0).node.Resources(),'ExtGState');
+  assert.deepEqual(states.keys().map(key=>String(get(states.lookup(key),'BM'))),['/Multiply','undefined','/Multiply']);
+  const forms=get(output.getPage(0).node.Resources(),'XObject');
+  const group=forms.keys().map(key=>forms.lookup(key)).find(form=>String(get(get(form.dict,'Group')??output.context.obj({}),'I'))==='true');
+  assert.ok(group);
+  const opacity=get(get(group.dict,'Resources'),'ExtGState');
+  assert.deepEqual(opacity.keys().map(key=>get(opacity.lookup(key),'ca').asNumber()),[.5,.35]);
+  assert.ok(opacity.keys().every(key=>!get(opacity.lookup(key),'BM')));
+});
+
 test('PDF Multiply strokes preserve their underlay while independent later ink is lifted',async()=>{
   const pdf=await PDFDocument.create(),page=pdf.addPage([400,300]),ctx=pdf.context;
   page.node.set(PDFName.of('Resources'),ctx.obj({ExtGState:{Multiply:{BM:'Multiply'}}}));
@@ -523,6 +584,32 @@ test('PDF text extraction preserves spacing adjustments and dependent text advan
   assert.ok(paper.includes(dependent));
   assert.ok(paper.includes(spaced));
   assert.ok(!paper.includes('[<0004>] TJ'));
+});
+
+test('PDF literal TJ arrays retain their layout while later ink remains editable',async()=>{
+  const pdf=await PDFDocument.create(),ctx=pdf.context;
+  const font=ctx.register(ctx.obj({Type:'Font',Subtype:'Type1',BaseFont:'Helvetica',Encoding:'WinAnsiEncoding'}));
+  const array=String.raw`[(A\(B\) C\134 D\]) -125 <45> (F)]`;
+  const ink='20 80 m 60 80 l';
+  for(const operand of [array,array.slice(0,-1)]) {
+    const page=pdf.addPage([400,300]);
+    page.node.set(PDFName.of('Resources'),ctx.obj({Font:{F:font}}));
+    page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
+      'BT /F 12 Tf 1 0 0 1 40 230 Tm '+operand+' TJ ET 2 w '+ink+' S')));
+  }
+  const result=await convert(new File([await pdf.save()],'literal-tj.pdf'),'note',{editablePdf:true});
+  assert.equal(result.report.readbackVerification.status,'passed');
+  const {pages:[valid,incomplete]}=await importNotability(await unzip(result.bytes),'literal TJ');
+  assert.equal(valid.annotations.length,1);
+  const [stroke]=valid.annotations;
+  assert.equal(stroke.kind,'stroke');
+  assert.deepEqual(stroke.points.map(point=>point.map(value=>+value.toFixed(5))),[[20,220],[60,220]]);
+  assert.ok(Math.abs(stroke.width-2)<1e-5);
+  assert.ok(streamText(valid.paper).includes(array+' TJ'));
+  assert.ok(streamText(valid.paper).includes(ink+' n'));
+  assert.deepEqual(incomplete.annotations,[]);
+  assert.ok(streamText(incomplete.paper).includes(ink+' S'));
+  assert.deepEqual(result.report.pdfContentFallbacks,[{page:2,reason:'unsupported-content'}]);
 });
 
 test('Notability editable PDF text is not duplicated over its original vector text',async()=>{
@@ -615,6 +702,39 @@ test('full-page rectangle clipping permits ink extraction while local and compou
   for(const page of pages.slice(1)) assert.match(streamText(page.paper),/30 70 m 120 70 l S/);
 });
 
+test('ink after a painted clipping path is lifted without changing the clip or its fill',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([400,300]),ctx=pdf.context;
+  const clipped='q 30 30 90 90 re W* f 20 80 m 150 80 l S Q';
+  const later='140 130 m 190 130 l';
+  page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
+    '1 J 3 w '+clipped+' 0 0 1 RG '+later+' S')));
+  const result=await convert(new File([await pdf.save()],'painted-clip.pdf'),'note',{editablePdf:true});
+  const {pages:[restored]}=await importNotability(await unzip(result.bytes),'painted clip');
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#0000ff']);
+  assert.ok(streamText(restored.paper).includes(clipped));
+  assert.ok(streamText(restored.paper).includes(later+' n'));
+});
+
+test('a rounded stroke can lift from inside nested rectangular clips',async()=>{
+  const pdf=await PDFDocument.create(),ctx=pdf.context;
+  const rect='20 20 130 130 re W n';
+  const stroke='40 80 m 80 80 l';
+  for(const inner of ['30 30 80 80 re W n','41 30 80 80 re W n','30 30 80 80 re 45 75 20 10 re W* n']) {
+    const page=pdf.addPage([200,200]);
+    page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
+      'q '+rect+' q '+inner+' 1 J 3 w '+stroke+' S Q Q')));
+  }
+  const result=await convert(new File([await pdf.save()],'nested-clips.pdf'),'note',{editablePdf:true});
+  const {pages}=await importNotability(await unzip(result.bytes),'nested clips');
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.deepEqual(pages.map(page=>page.annotations.length),[1,0,0]);
+  assert.ok(Math.abs(pages[0].annotations[0].width-3)<0.001);
+  assert.deepEqual(pages[0].annotations[0].points.map(point=>point.map(Math.round)),[[40,120],[80,120]]);
+  assert.ok(streamText(pages[0].paper).includes(stroke+' n'));
+  for(const page of pages.slice(1)) assert.ok(streamText(page.paper).includes(stroke+' S'));
+});
+
 test('ink painted after a restored local clip can be lifted without changing clipped content',async()=>{
   const pdf=await PDFDocument.create();
   const page=pdf.addPage([200,200]);
@@ -629,6 +749,60 @@ test('ink painted after a restored local clip can be lifted without changing cli
   const paper=streamText(restored.paper);
   assert.ok(paper.includes(earlier+' '+clipped));
   assert.match(paper,/30 90 m 120 90 l n/);
+});
+
+test('a retained grayscale PDF image keeps overlapping ink below it',async()=>{
+  const pdf=await PDFDocument.create(),ctx=pdf.context;
+  const image=ctx.register(ctx.flateStream(Uint8Array.of(255),{
+    Type:'XObject',Subtype:'Image',Width:1,Height:1,ColorSpace:'DeviceGray',BitsPerComponent:8,
+  }));
+  for(const x of [50,150]) {
+    const page=pdf.addPage([200,200]);
+    page.node.set(PDFName.of('Resources'),ctx.obj({XObject:{Cover:image}}));
+    page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
+      '1 J 3 w 0 0 1 RG 30 90 m 120 90 l S q 30 0 0 20 '+x+
+      ' 80 cm /Cover Do Q 1 0 0 RG 30 110 m 120 110 l S')));
+  }
+  const result=await convert(new File([await pdf.save()],'image-cover.pdf'),'note',{editablePdf:true});
+  const {pages:[overlap,disjoint]}=await importNotability(await unzip(result.bytes),'image cover');
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.deepEqual(result.report.pdfContentFallbacks,[{page:1,reason:'objects-under-image-preserved-in-background'}]);
+  assert.deepEqual(overlap.annotations.map(item=>item.color),['#ff0000']);
+  assert.deepEqual(disjoint.annotations.map(item=>item.color),['#0000ff','#ff0000']);
+  assert.ok(streamText(overlap.paper).includes('30 90 m 120 90 l S'));
+  assert.ok(streamText(overlap.paper).includes('/Cover Do'));
+  assert.ok(streamText(overlap.paper).includes('30 110 m 120 110 l n'));
+});
+
+test('a rectangular fill on an unclipped PDF page keeps covered ink below it',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([200,200]),ctx=pdf.context;
+  const covered='0 0 1 RG 30 90 m 120 90 l S 1 g 50 80 30 20 re f';
+  const later='30 110 m 120 110 l';
+  page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
+    '1 J 3 w '+covered+' 1 0 0 RG '+later+' S 10 10 10 10 re f')));
+  const result=await convert(new File([await pdf.save()],'unclipped-cover.pdf'),'note',{editablePdf:true});
+  assert.equal(result.report.readbackVerification.status,'passed');
+  const {pages:[restored]}=await importNotability(await unzip(result.bytes),'unclipped cover');
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#ff0000']);
+  const paper=streamText(restored.paper);
+  assert.ok(paper.includes(covered));
+  assert.ok(paper.includes(later+' n'));
+});
+
+test('a curved compound PDF fill keeps covered ink below it',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([200,200]),ctx=pdf.context;
+  const covered='0 0 1 RG 48 95 m 90 95 l S';
+  const fill='1 g 10 10 5 5 re 50 70 m 50 120 90 120 90 70 c h f*';
+  const independent='130 140 m 170 140 l';
+  page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
+    '1 J 3 w '+covered+' '+fill+' 1 0 0 RG '+independent+' S')));
+  const {bytes,report}=await convert(new File([await pdf.save()],'curved-cover.pdf'),'note',{editablePdf:true});
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.deepEqual(report.pdfContentFallbacks,[{page:1,reason:'ink-under-fill-preserved-in-background'}]);
+  const {pages:[restored]}=await importNotability(await unzip(bytes),'curved cover');
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#ff0000']);
+  assert.ok(streamText(restored.paper).includes(covered+' '+fill));
+  assert.ok(streamText(restored.paper).includes(independent+' n'));
 });
 
 test('a later PDF fill keeps covered ink in the background of a clipped page',async()=>{

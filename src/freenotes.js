@@ -8,7 +8,7 @@ import {hasCharacterHighlight} from './text-render.js';
 import {readPlist, writePlist, UID, PlistReal} from './plist.js';
 import md5 from './vendor/md5.js';
 import {freeNotesTextTemplate} from './freenotes-template.js';
-import {concat as join, zipCompact} from './archive.js';
+import {concat as join, crc32, zipCompact} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
 import {hasFreeNotesStandardWidth,dashRuns,displayPaths,objectFailure,paintBounds,paintBoundsIndex,recordInkChange,documentModel, sampledEllipse, sheet, stroke, hexColor} from './model.js';
 import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, createCompanionPaperOrderCheck, sameBytes, samePdfApartFromInfo, sameNotebookPaper, samePdfPage} from './pdf.js';
@@ -1028,6 +1028,18 @@ function eraseStrokeFragments(points,diameters,erasers) {
   return fragments;
 }
 
+const pdfInkWidthsPath='notedesk/pdf-ink-widths.v1.json';
+const pdfInkWidthsLimit=5_000_000;
+
+function readPdfInkWidths(bytes) {
+  if (!bytes?.length || bytes.length>pdfInkWidthsLimit) return {};
+  try {
+    const index=JSON.parse(new TextDecoder().decode(bytes));
+    if (index && typeof index==='object' && !Array.isArray(index)) return index;
+  } catch { /* Optional metadata may be damaged. */ }
+  return {};
+}
+
 export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false,preserveTextAppearance=false,requireTapeTextureAppearance=false,preserveHighlighterAppearance=false,textFallback,imageNeedsSourceAppearance,reuseTapeStyle=false,reuseErasure=false,reuseRecordingFiles=false} = {}) {
   const roots = [...files.keys()].filter(path => path.endsWith('.frnote/document.dat'));
   if (roots.length !== 1) throw Error('自由笔记文档目录无效');
@@ -1037,6 +1049,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     if (!bytes) throw Error('自由笔记缺少组件 ' + path);
     return bytes;
   }
+  const pdfInkWidths=readPdfInkWidths(files.get(root+pdfInkWidthsPath));
   const entries = new Wire(read('document.dat')).sub(4).all(1);
   if (!entries.length || entries.length > 3000) throw Error('自由笔记页数无效');
   if (appearancePdf && appearancePdf.getPageCount()!==entries.length) {
@@ -1299,6 +1312,14 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             pen.highlighter = true;
           }
           if (sourceObjectId) Object.assign(pen,{sourceId:sourceObjectId,targetObjectId:sourceObjectId});
+          // Only reuse historical widths while the encoded stroke still matches.
+          const saved=Object.hasOwn(pdfInkWidths,sourceObjectId) ? pdfInkWidths[sourceObjectId] : null;
+          if (tool===1 && !geometry && !rawMasks.length && pen.line==='solid' &&
+              saved?.scale===scale && Array.isArray(saved.widths) && saved.widths.length===points.length &&
+              saved.widths.every(width=>Number.isFinite(width) && width>=0 && width<100000) &&
+              saved.widths.some(width=>width>0) && saved.record===crc32(item)) {
+            pen.freeNotesPdfWidths=saved.widths;
+          }
           if (rawMasks.length && reuseErasure) {
             pen.freeNotesMaskedInk=record.sub(2).data(1);
             pen.freeNotesInkScale=scale;
@@ -1809,6 +1830,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   let splitStrokes=0, outlineShapes=0, inkFillShapes=0, imageShapes=0, flattenedShapes=0, mappedBrushes=0;
   let nativeShapes=0, nativeTapes=0, reusedTapeStyles=0, adjustedStrokes = 0, calibratedMarginStrokes = 0, flattenedObjects = 0;
   const widthChanges=[], brushChanges=[], objectEncoding=[];
+  const pdfInkWidths={};
   const pathPlans=new Map();
   const embeddedFileEncoding=writeEmbeddedFiles(model,include);
   const isUnderlay = item =>
@@ -1937,10 +1959,19 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       if (ink.freeNotesTapeStyle) reusedTapeStyles++;
       const compareResampledStroke=sourceItem.kind==='stroke' && sourceItem.line==='solid';
       const compareDashSegment=sourceItem.kind==='stroke' && ['dashed','dotted'].includes(sourceItem.line);
-      addNative(targetKind, key=>freeStrokeObject(ink,scale,id,now,entries.length,
-        minimum,preservePressureWidths,snap,key,targetKind==='stroke' &&
-          (compareResampledStroke || compareDashSegment || sourceItem.kind==='shape' || sourceItem.tapePattern) ? pathPlans : undefined,
-        compareResampledStroke && !sourceItem.tapePattern ? sourceItem.points.length : undefined));
+      addNative(targetKind,key=>{
+        const record=freeStrokeObject(ink,scale,id,now,entries.length,
+          minimum,preservePressureWidths,snap,key,targetKind==='stroke' &&
+            (compareResampledStroke || compareDashSegment || sourceItem.kind==='shape' || sourceItem.tapePattern) ? pathPlans : undefined,
+          compareResampledStroke && !sourceItem.tapePattern ? sourceItem.points.length : undefined);
+        if(targetKind==='stroke' && tool===1 && compareResampledStroke &&
+            ink.points===original.points && !pathPlans.has(key) && !original.displayWidth) {
+          const widths=original.freeNotesPdfWidths ??
+            (widthChanges.length>previousWidthChanges ? widthChanges.at(-1).before : undefined);
+          if(widths) pdfInkWidths[key]={scale,record:crc32(record),widths};
+        }
+        return record;
+      });
       trace.targetObjects.at(-1).brushCode=tool;
       if (ink.freeNotesTapeStyle) trace.targetObjects.at(-1).nativeTapeStyleReused=true;
       if (from) brushChanges.at(-1).targetObjectId=trace.targetObjects.at(-1).targetObjectId;
@@ -2280,6 +2311,10 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   }));
   include('document.dat',join([f(1,2),f(2,doc),f(4,join([...pages,f(2,state),f(5,customGrid ? 1 : 4)])),f(6,now),f(7,2)]));
   include('metadata.dat',join([f(1,doc),f(3,model.name),f(4,model.name),f(6,now),f(8,now),f(11,6)]));
+  if(Object.keys(pdfInkWidths).length) {
+    const index=new TextEncoder().encode(JSON.stringify(pdfInkWidths));
+    if(index.length<=pdfInkWidthsLimit) include(pdfInkWidthsPath,index);
+  }
   include('layout.dat',join([f(1,doc),real(2,width),...rows,...[...bands].map(([b,values])=>f(4,join([b?real(1,b*3000):empty,...values])))]));
   include('layerInfo.dat',join([f(1,uuid()),f(2,join([f(1,'图层1'),f(3,1)])),f(4,now),f(5,'00000000-0000-0000-0000-000000000000'),f(6,1)]));
   include('PDFs/idMap.dat',join([f(1,doc),f(2,join([f(1,customGrid ? templateName : ref),f(2,asset)]))]));

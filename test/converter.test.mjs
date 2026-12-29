@@ -2504,8 +2504,10 @@ test('FreeNotes whole-notebook PDF preserves populated and blank pages without n
   assert.equal(direct.report.appVerification,'not-tested');
   assert.match(direct.note,/导出 PDF 与配套 PDF 字节一致/);
   await assert.rejects(convert(input,'note',{preserveAllPdfPages:true}),/需要添加/);
-  const {bytes,report}=await convert(input,'note',{appearancePdf,preserveAllPdfPages:true});
+  const {bytes,report,note}=await convert(input,'note',{appearancePdf,preserveAllPdfPages:true});
   assert.equal(report.readbackVerification.status,'passed');
+  assert.equal(report.pdfPageContentMode,'background-only');
+  assert.match(note,/页面内容随 PDF 底图保留，原有文字、图片和笔迹无法在目标笔记中单独编辑/);
   assert.equal(report.pdfLayerObjects,1);
   assert.deepEqual(report.appearancePages.map(({page,flattenedObjects})=>[page,flattenedObjects]),[[1,1],[2,0]]);
   const reopened=await importNotability(await unzip(bytes),'visual');
@@ -3082,6 +3084,36 @@ test('Goodnotes preserves pencil and fine pen alongside ordinary ink', async () 
   const output=await exportGoodNotes(documentModel('brushes',[sheet([100,100],null,items)]));
   const restored=await importGoodNotes(await unzip(output.bytes),'brushes');
   assert.deepEqual(restored.pages[0].annotations.map(a=>a.brush),items.map(a=>a.brush));
+});
+
+test('FreeNotes PDF reconstruction restores original widths only for matching archive records', async () => {
+  const pen=stroke([[20,30],[40,32],[60,30]],[.5,0,.9],'#123456',1);
+  const model={...documentModel('Thin ink',[sheet([1560,900],null,[pen])]),sourceFormat:'marginpkg'};
+  const output=await exportFreeNotes(model);
+  const files=await unzip(output.bytes);
+  const {pages:[page]}=await importFreeNotes(files,'Thin ink');
+  assert.equal(page.annotations.length,1);
+  assert.ok(page.annotations[0].width>4);
+  assert.deepEqual(page.annotations[0].freeNotesPdfWidths,[.5,0,.9]);
+  const restored=await convert(new File([output.bytes],'Thin ink.freenotes'),'pdf');
+  const [widths]=restored.report.restoredPdfInkWidths;
+  assert.equal(widths.page,1);
+  assert.equal(widths.sourceObjectId,page.annotations[0].sourceId);
+  assert.deepEqual(widths.after,[.5,0,.9]);
+  assert.ok(widths.before[0]>4);
+  assert.match(restored.note,/PDF 已按原始逐点线宽重建 1 条笔迹/);
+  const expected={...page,annotations:[{...pen,points:page.annotations[0].points}]};
+  const expectedPdf=await readPdf(await makePdf(documentModel('Thin ink',[expected])));
+  assert.ok(await samePdfPage({pdf:expectedPdf,index:0},await readPdf(restored.bytes),0));
+  const indexPath=[...files.keys()].find(path=>path.endsWith('/pdf-ink-widths.v1.json'));
+  const index=JSON.parse(new TextDecoder().decode(files.get(indexPath)));
+  Object.values(index)[0].record=-1;
+  files.set(indexPath,new TextEncoder().encode(JSON.stringify(index)));
+  const {pages:[stale]}=await importFreeNotes(files,'Thin ink');
+  assert.equal(stale.annotations[0].freeNotesPdfWidths,undefined);
+  assert.equal(stale.annotations[0].width,page.annotations[0].width);
+  const staleResult=await convert(new File([zipStore([...files])],'Thin ink.freenotes'),'pdf');
+  assert.equal(staleResult.report.restoredPdfInkWidths,undefined);
 });
 
 test('Notability to FreeNotes reports the display floor for wholly thin standard ink', async () => {
@@ -4270,6 +4302,10 @@ test('Notability reports FreeNotes highlighter display width per sample',async()
   assert.deepEqual(change.after,[3,0,6]);
   const reopened=await importNotability(await unzip(output.bytes),model.name);
   const [ink]=reopened.pages[0].annotations;
+  assert.equal(ink.notabilityCurveStyle,4);
+  assert.equal(ink.blend,true);
+  assert.equal(ink.freeNotesMarkerCompositing,true);
+  assert.equal(ink.sourceHighlighter,undefined);
   assert.equal(change.targetObjectId,ink.targetObjectId);
   assert.deepEqual(ink.widthFactors.map(factor=>+(factor*ink.width).toFixed(6)),change.after);
   const verified=await verifyExportReadback(output.bytes,'note',model.name,model,
@@ -4289,6 +4325,27 @@ test('Notability reports FreeNotes highlighter display width per sample',async()
   const highlighterDifference=verified.strokeComparison.attributeDifferences.find(item=>item.property==='highlighter');
   assert.equal(highlighterDifference?.before,true);
   assert.equal(highlighterDifference?.after,false);
+});
+
+test('Notability round trips preserve marker compositing without scaling widths again',async()=>{
+  const marker={...stroke([[10,20],[25,20]],[2,4],'#ffcc00',.4),highlighter:true,sourceHighlighter:'freenotes'};
+  const other={...stroke([[15,10],[15,30]],[2,2],'#cc8800',.5,true),notabilityBlendedCurve:true};
+  const original=await exportNotability(documentModel('Markers',[sheet([100,100],null,[marker,marker,other])]));
+  const input=new File([original.bytes],'Markers.note');
+  const roundTrip=await convert(input,'note',{roundTrip:true});
+  const files=await unzip(roundTrip.bytes);
+  const {pages:[page]}=await importNotability(files,'Markers');
+  assert.deepEqual(page.annotations.map(ink=>ink.freeNotesMarkerCompositing),[true,true,undefined]);
+  assert.deepEqual(page.annotations.map(ink=>Math.round(ink.width)),[6,6,2]);
+  const result=await convert(new File([roundTrip.bytes],'Returned.note'),'pdf');
+  const pdf=await readPdf(result.bytes);
+  const forms=pdf.getPage(0).node.Resources().lookup(PDFName.of('XObject'));
+  assert.equal(forms.keys().filter(key=>String(forms.lookup(key).dict.lookup(PDFName.of('Group'))?.lookup(PDFName.of('I')))==='true').length,1);
+  const index=[...files.keys()].find(key=>key.endsWith('/freenotes-marker-curves.v1.json'));
+  assert.ok(index);
+  files.delete(index);
+  const {pages:[legacy]}=await importNotability(files,'Markers');
+  assert.ok(legacy.annotations.every(ink=>ink.blend && !ink.freeNotesMarkerCompositing));
 });
 
 test('Notability separates both rails of a FreeNotes double line',async()=>{

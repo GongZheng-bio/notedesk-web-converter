@@ -1300,10 +1300,26 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
     const entries=page.annotations.entries();
     const foreground=(model.sourceFormat==='starnote' || model.sourceFormat==='goodnotes') && page.annotations.some(a=>a.behindContent)
       ? Array.from(entries).sort(([,a],[,b])=>Number(!!b.behindContent)-Number(!!a.behindContent)) : entries;
-    const ordered=page.backgroundImages?.length
-      ? [...page.backgroundImages.map((item,index)=>[index,item]),...foreground] : foreground;
-    for (const [index,item] of ordered) {
+    const ordered=[...(page.backgroundImages??[]).map((item,index)=>[index,item]),...foreground];
+    const isFreeNotesMarker=item=>item?.kind==='stroke' &&
+      (item.sourceHighlighter==='freenotes' || item.freeNotesMarkerCompositing===true);
+    const embedTransparencyGroup=async (layer,isolated=false)=>{
+      const embedded=await pdf.embedPage(layer);
+      await embedded.embed();
+      pdf.context.lookup(embedded.ref).dict.set(PDFName.of('Group'),pdf.context.obj({
+        S:'Transparency',CS:'DeviceRGB',...(isolated ? {I:true} : {}),
+      }));
+      return embedded;
+    };
+    let markerGroup;
+    for (const [paintIndex,[index,item]] of ordered.entries()) {
       try {
+        // displayPaths can clear the marker provenance when it adjusts width.
+        const multiplyFreeNotesMarker=isFreeNotesMarker(item);
+        const nextMarker=isFreeNotesMarker(ordered[paintIndex+1]?.[1]);
+        if(multiplyFreeNotesMarker && nextMarker && !markerGroup) {
+          markerGroup=(await PDFDocument.create()).addPage([width,height]);
+        }
         for (const ink of displayPaths(item)) {
           if (ink.kind==='stroke' && ink.tapeRect && ink.tapePattern==='TAPE_FILL_STYLE_PURE_COLOR') {
             const [left,top,right,bottom]=ink.tapeRect;
@@ -1329,7 +1345,7 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
             continue;
           }
           const dashed=ink.kind==='stroke' && ink.points.length>1 && ['dashed','dotted'].includes(ink.line);
-          const outlinedDash=dashed && (ink.blend || ink.airbrush || ink.widthFactors?.some(factor=>factor!==1));
+          const outlinedDash=dashed && (ink.blend || multiplyFreeNotesMarker || ink.airbrush || ink.widthFactors?.some(factor=>factor!==1));
           if (dashed && !outlinedDash) {
             const path=ink.points.map((pos,i)=>{const p=point(pos);return (i?'L ':'M ')+p.x+' '+(-p.y);}).join(' ');
             output.drawSvgPath(path,{x:0,y:0,borderColor:rgbHex(ink.color),borderWidth:ink.width,borderOpacity:ink.opacity,...dashOptions(ink)});
@@ -1490,8 +1506,8 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
           if (ink.kind !== 'stroke') throw Error('此页面含有尚未支持的覆盖对象');
           const color = rgbHex(ink.color);
           const scale = Math.min(display[0] / page.size[0], display[1] / page.size[1]);
-          const diameter = i => ink.width * (ink.widthFactors?.[i] ?? 1) * scale;
-          const multiply=ink.blend || (model.sourceFormat==='starnote' && ink.behindContent);
+          const diameter = i => (ink.freeNotesPdfWidths?.[i] ?? ink.width * (ink.widthFactors?.[i] ?? 1)) * scale;
+          const multiply=ink.blend || multiplyFreeNotesMarker || (model.sourceFormat==='starnote' && ink.behindContent);
           const translucent = ink.opacity !== 1 || multiply;
           const overlay = translucent ? await PDFDocument.create() : null;
           const layer = overlay ? overlay.addPage([width,height]) : output;
@@ -1518,13 +1534,20 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
           } else paintInk(layer,1);
           // A transparency group keeps joins of the same stroke from darkening.
           if (overlay) {
-            const embedded=await pdf.embedPage(layer);
-            await embedded.embed();
-            pdf.context.lookup(embedded.ref).dict.set(PDFName.of('Group'),PDFDict.fromMapWithContext(new Map([
-              [PDFName.of('S'),PDFName.of('Transparency')], [PDFName.of('CS'),PDFName.of('DeviceRGB')]
-            ]),pdf.context));
-            output.drawPage(embedded,{x,y,opacity:ink.opacity,blendMode:multiply?BlendMode.Multiply:undefined});
+            if(markerGroup) {
+              const embedded=await markerGroup.doc.embedPage(layer);
+              await embedded.embed();
+              markerGroup.drawPage(embedded,{opacity:ink.opacity});
+            } else {
+              const embedded=await embedTransparencyGroup(layer);
+              output.drawPage(embedded,{x,y,opacity:ink.opacity,blendMode:multiply?BlendMode.Multiply:undefined});
+            }
           }
+        }
+        if(markerGroup && !nextMarker) {
+          // FreeNotes applies Multiply after compositing the translucent markers.
+          output.drawPage(await embedTransparencyGroup(markerGroup,true),{x,y,blendMode:BlendMode.Multiply});
+          markerGroup=undefined;
         }
       } catch (cause) {
         const reason = cause?.message ?? String(cause);

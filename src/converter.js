@@ -1801,6 +1801,11 @@ async function runConversion(file,target,options,state) {
   if (omittedRecordings) warnings.push(omittedRecordings+' 段录音未随笔记导出');
   if (pendingAttachments.length) warnings.push(pendingAttachments.length+' 项附件未随笔记导出');
   const widthChanges=output.widthChanges??[];
+  const restoredPdfInkWidths=source==='freenotes' && target==='pdf' ?
+    model.pageOrder.flatMap((sourcePage,index)=>model.pages[sourcePage-1].annotations.flatMap((ink,object)=>
+      ink.freeNotesPdfWidths ? [{page:index+1,sourcePage,object:object+1,sourceObjectId:ink.sourceId,
+        before:ink.points.map((_,sample)=>ink.width*(ink.widthFactors?.[sample]??1)),
+        after:ink.freeNotesPdfWidths}] : [])) : [];
   state.widthChanges=widthChanges;
   state.adjustedStrokeObjects=new Set(widthChanges.map(({page,object})=>page+'/'+object)).size;
   state.brushChanges=output.brushChanges??[];
@@ -2044,9 +2049,11 @@ async function runConversion(file,target,options,state) {
     .map(({page,backgroundOrderCheck})=>({page,method:backgroundOrderCheck}));
   const uncheckedPageOrder=(appearancePages??[]).filter(page=>!hasPageOrderEvidence(page)).map(({page})=>page);
   const verifiedMarginInkPages=(appearancePages??[]).filter(page=>page.verifiedBlankInk>0);
-  const backgroundOnlyPdf=source==='pdf' && target!=='pdf' && nativeTotal===0 &&
+  const allPagesFromCompanion=appearancePages?.length===state.pages;
+  const backgroundOnlyPdf=(source==='pdf' || allPagesFromCompanion) && target!=='pdf' && nativeTotal===0 &&
     readback.pdfBackgroundReferencePages?.length===state.pages;
   const report={version:1,status:'exported',...state,
+    ...(restoredPdfInkWidths.length ? {restoredPdfInkWidths} : {}),
     ...(backgroundOnlyPdf ? {pdfPageContentMode:'background-only'} : {}),
     ...(recognitionText ? {recognitionText} : {}),
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
@@ -2138,6 +2145,7 @@ async function runConversion(file,target,options,state) {
   if (readback.pdfPageRecordVerifiedPages) details.push('回读核对 '+readback.pdfPageRecordVerifiedPages.length+' 页的输出 PDF 页序与内容流引用');
   if (readback.pdfPageGeometryVerifiedPages) details.push('回读核对 '+readback.pdfPageGeometryVerifiedPages.length+' 页的 PDF 底图裁切框、旋转和页面单位');
   if (readback.readbackObjectKinds) details.push('回读对象分类：笔迹 '+readback.readbackObjectKinds.stroke+'、文本 '+readback.readbackObjectKinds.text+'、图片 '+readback.readbackObjectKinds.image+'、图形 '+readback.readbackObjectKinds.shape);
+  if (restoredPdfInkWidths.length) details.push('PDF 已按原始逐点线宽重建 '+restoredPdfInkWidths.length+' 条笔迹，详见报告');
   if (readback.readbackRecordings) details.push('回读录音 '+readback.readbackRecordings+' 段');
   if (rasterizedSvgObjects) details.push(rasterizedSvgObjects+' 个 StarNote SVG 对象已按位图保留，路径无法单独编辑，详见报告');
   if (readback.matchedStrokeRecords) details.push('按页核对 '+readback.matchedStrokeRecords+' 条笔迹记录');
