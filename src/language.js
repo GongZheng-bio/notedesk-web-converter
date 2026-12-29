@@ -51,6 +51,7 @@ const phrases = new Map(Object.entries({
   'Notability 文本字体审计：源字体 ':'Notability text font audit. Source fonts ',
   '；原生文本 ':'; native text objects ',
   ' 个，PDF 底图保留 ':' and PDF background text objects ',
+  '；底图原因 ':'; fallback reasons ',
   ' 个。客户端字体替换数量未知，尚未实际验证':'. Client font substitutions are unknown. App rendering has not been verified.'
 }));
 const counts = new Map(Object.entries({
@@ -86,6 +87,10 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  const fontAudit=value.match(/^Notability 文本字体审计：源字体 (.*)；原生文本 (\d+) 个，PDF 底图保留 (\d+) 个；底图原因 (.*)。客户端字体替换数量未知，尚未实际验证$/);
+  if (fontAudit) return 'Notability text font audit. Source fonts '+fontAudit[1]+'; native text objects '+fontAudit[2]+
+    ', PDF background text objects '+fontAudit[3]+'; fallback reasons '+(fontAudit[4]||'none')+
+    '. Client font substitutions are unknown. App rendering has not been verified.';
   const flattenedPressure=value.match(/^([0-9]+) 个笔迹对象因最小线宽限制丢失了粗细变化$/);
   if (flattenedPressure) return 'The minimum width removed width variation from '+flattenedPressure[1]+' stroke(s).';
   if (value === '1 个文本对象写入 MarginNote 可编辑卡片，已从 PDF 底图中排除')
@@ -148,6 +153,8 @@ function detail(value) {
   if (tape) return 'The supplied PDF replaces the following pages to preserve tape appearance: ' + tape[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check the tape coverage in the PDF.';
   const textLayout=value.match(/^第 (\d+(?:、\d+)*) 页使用配套 PDF 保留原字体及文字排版，页内对象不可单独编辑$/);
   if (textLayout) return 'Pages '+textLayout[1].replaceAll('、', ', ')+' use the supplied PDF to preserve the original fonts and text layout. Page objects cannot be edited separately.';
+  const fontUnverified=value.match(/^第 (\d+(?:、\d+)*) 页含未验证的自由笔记字体，已用配套 PDF 保留外观，文字不可作为 Notability 原生对象编辑$/);
+  if (fontUnverified) return 'Pages '+fontUnverified[1].replaceAll('、', ', ')+' contain unverified FreeNotes fonts. The supplied PDF preserves their appearance. The text is not editable as native Notability text.';
   const n = value.match(/^(\d+) (.+)$/);
   if (n && counts.has(n[2])) return n[1] + ' ' + counts.get(n[2]);
   return phrases.get(value) ?? value;

@@ -789,9 +789,26 @@ function paintBoundsIndex([width,height]) {
 
 const defaultPageWidth=610;
 
-export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,allowHighlight=false}={}) {
+// Notability stores a font name without embedding the font. Unknown FreeNotes
+// fonts can therefore be silently substituted by the client.
+function normalizeNotabilityFont(font) {
+  return font.replace(/[\s_-]+/g,'').toLowerCase()
+    .replace(/mt$/,'')
+    .replace(/(?:bolditalic|boldoblique|mediumitalic|italic|oblique|semibold|medium|regular|light|bold)$/,'');
+}
+
+const notabilitySafeFont = /^(?:helvetica(?:neue)?|arial|georgia|times(?:newroman(?:ps)?)?|courier(?:new)?|menlo|monaco|avenir(?:next)?|futura|pingfang(?:sc|tc|hk)?|songti(?:sc|tc)?|stheiti|hiragino(?:sansgb|minchopron)|applecoloremoji|sf(?:pro(?:display|text)?|mono|compact|arabic|camera|ui)|noteworthy)$/;
+
+function hasNotabilitySafeFont(item) {
+  const fonts=[item.fontKey,...(item.runs??[]).map(run=>run.fontKey)]
+    .filter(font=>typeof font==='string' && font);
+  return fonts.length>0 && fonts.every(font=>notabilitySafeFont.test(normalizeNotabilityFont(font)));
+}
+
+export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,allowHighlight=false,sourceFormat}={}) {
   if (item.backgroundColor) return 'text-background';
   if (!allowHighlight && (item.highlightColor || item.runs?.some(run=>run.highlightColor))) return 'character-highlight';
+  if (sourceFormat==='freenotes' && !hasNotabilitySafeFont(item)) return 'font-unverified';
   // The native box origin is offset by a rotated five-unit inset.
   const angle=(item.rotation??0)*Math.PI/180;
   const originY=item.rect[1]-5*(size[0]/pageWidth)*(Math.sin(angle)+Math.cos(angle));

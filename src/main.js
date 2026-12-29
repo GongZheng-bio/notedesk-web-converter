@@ -34,6 +34,7 @@ const completed = () => queue.filter(row => row.result);
 const release = row => {
   if (row.result) URL.revokeObjectURL(row.result.url);
   if (row.reportUrl) URL.revokeObjectURL(row.reportUrl);
+  for (let index=errors.length-1; index>=0; index--) if (errors[index].row===row) errors.splice(index,1);
   row.result = null;
   row.reportUrl = null;
   row.reportFile = null;
@@ -73,6 +74,9 @@ function labelRow(row) {
     : row.kind==='starnote'
     ? (en ? 'Optional PDF exported from this StarNote notebook with all objects visible and all pages in order'
       : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序')
+    : row.kind==='freenotes' && row.target==='note'
+    ? (en ? 'Optional PDF exported from this FreeNotes notebook with the original fonts, lettering, highlights, tape and all pages in order. TTF and OTF files in the separate appearance-assets option are used only for FreeNotes to Goodnotes.'
+      : '可选：同一本自由笔记导出的 PDF，须包含原字体、专用字、荧光笔、胶带和全部页面，并保持原页序。单独的字体素材选项只用于自由笔记转 Goodnotes，Notability 不会使用这些字体素材。')
     : row.kind==='marginpkg'
     ? (en ? 'Optional PDF from the same MarginNote study set. Include all document pages and their annotations in order.'
       : '可选：同一 MarginNote 学习集导出的批注 PDF，须包含全部原文页面及批注，并保持原页序和尺寸')
@@ -194,7 +198,9 @@ function updateRow(row, message) {
 function setRowTarget(row, target) {
   if (row.target === target) return;
   release(row);
+  renderErrors();
   row.target = row.select.value = target;
+  labelRow(row);
   updateRow(row, target ? formats[row.kind] + ' · 待转换' : '已是目标格式');
 }
 async function append(files) {
@@ -251,6 +257,7 @@ async function append(files) {
       const resetConversion=()=>{
         release(row);
         updateRow(row,formats[row.kind]+' · 待转换');
+        renderErrors();
         updateActions();
       };
       row.appearancePdf.addEventListener('change',resetConversion);
@@ -264,6 +271,7 @@ async function append(files) {
       release(row);
       queue.splice(queue.indexOf(row), 1);
       node.remove();
+      renderErrors();
       updateActions();
       showStatus('');
     });
@@ -299,12 +307,13 @@ function stop() {
 input.addEventListener('change', () => { append(input.files); input.value = ''; });
 $('clear-appearance').addEventListener('click', () => { appearanceFiles.value=''; appearanceFiles.dispatchEvent(new Event('change')); });
 for (const option of [editableHiNote,editablePdf,preservePdfText,compressPhotos,appearanceFiles,vectorShapes,noteText,noteAudio,nativeTape]) option.addEventListener('change', () => {
-  for (const row of completed()) {
+  for (const row of queue.filter(row => row.result || errors.some(error => error.row===row))) {
     if (option===editableHiNote ? row.target!=='hinote' : option===editablePdf || option===preservePdfText ? (row.kind!=='pdf' || row.target==='starnote') : option===nativeTape ? row.kind!=='starnote' || !['note','goodnotes','freenotes'].includes(row.target) : option===noteAudio ? !supportsNoteAudio(row.kind,row.target) : option===noteText ? row.target!=='note' : option===vectorShapes ? row.kind!=='goodnotes' || row.target!=='freenotes' : row.target !== 'goodnotes' || (option===appearanceFiles && row.kind!=='freenotes')) continue;
     release(row);
     updateRow(row, formats[row.kind] + ' · 待转换');
   }
   showStatus('');
+  renderErrors();
   updateActions();
 });
 for (const type of ['dragenter', 'dragover']) drop.addEventListener(type, event => { event.preventDefault(); drop.classList.add('drag'); });
@@ -345,7 +354,7 @@ $('convert').addEventListener('click', async () => {
         : '';
       const message=error.message+issueSummary;
       updateRow(row, (en ? 'Conversion failed · ' : '转换失败 · ') + message);
-      errors.push({name:row.file.name, message});
+      errors.push({row,name:row.file.name, message});
     }
   }
   batchBusy = false;

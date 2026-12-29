@@ -171,6 +171,29 @@ test('Goodnotes unknown objects can use a companion PDF across output formats',a
   }
 });
 
+test('FreeNotes source PDF pages remain referenced as full-page fallbacks in Goodnotes readback',async()=>{
+  const size=[200,300];
+  const sourcePdf=await PDFDocument.create();
+  sourcePdf.addPage(size).drawText('Source paper',{x:20,y:240});
+  sourcePdf.addPage(size).drawRectangle({x:35,y:90,width:80,height:24,opacity:.35});
+  const sourceBytes=await sourcePdf.save();
+  const pen=stroke([[20,30],[100,45]],[2,3],'#2357ab',1);
+  const source=await exportFreeNotes(documentModel('PDF fallback readback',[sheet(size,null,[pen]),sheet(size,null,[pen])]));
+  const converted=await convert(new File([source.bytes],'PDF fallback readback.freenotes'),'goodnotes',{
+    appearancePdf:new Blob([sourceBytes]),preserveAllPdfPages:true});
+  assert.deepEqual(converted.report.appearancePages.map(page=>page.page),[1,2]);
+  assert.deepEqual(converted.report.readbackVerification.packagedPdfVerifiedPages,[1,2]);
+  const reopened=await importGoodNotes(await unzip(converted.bytes),'PDF fallback readback');
+  assert.ok(reopened.pages.every(page=>page.paper?.pdf && page.annotations.length===0));
+  const rebuilt=await makePdf(reopened);
+  const actual=await readPdf(rebuilt), expected=await readPdf(sourceBytes);
+  assert.equal(actual.getPageCount(),2);
+  for(let page=0;page<2;page++) {
+    assert.deepEqual(pageSize(actual.getPage(page)),pageSize(expected.getPage(page)));
+    assert.equal(await isBlankPdfContent(actual.getPage(page)),await isBlankPdfContent(expected.getPage(page)));
+  }
+});
+
 for (const rotation of [0,90,180,270]) test('StarNote preserves an incoming link to a companion rotated '+rotation+' degrees',async()=>{
   const source=await PDFDocument.create();
   const first=source.addPage([200,300]), second=source.addPage([200,300]);
@@ -944,6 +967,35 @@ test('failed archive readback retains completed conversion counts and marks unru
   for(const [key,value] of Object.entries(expected)) assert.deepEqual(report[key],value,key);
   assert.equal(report.readbackVerification.status,'failed');
   assert.equal(report.appVerification,'not-tested');
+});
+
+test('failed reports retain conversion diagnostics collected before the failure',async()=>{
+  const {failedConversionReport}=await import('../src/converter.js');
+  const state={source:'freenotes',target:'note',pages:2,modelObjects:{stroke:1,text:1,image:0,shape:0,total:2},
+    objectTraceCoverage:{status:'complete',expectedModelObjects:2,tracedModelObjects:2},
+    widthQuantization:[{page:1,object:1,before:0.2,after:0.25}],
+    widthChangeOutput:{nativeObjects:1,pdfBackgroundObjects:0,partlyFlattenedObjects:0,unclassifiedObjects:0},
+    recordingCounts:{parsed:1,exported:0,omittedAtImport:0},
+    attachmentCounts:{parsed:1,media:0,exportedMedia:0,omitted:1,omittedMedia:0},
+    fontVerification:{status:'client-not-tested',sourceTextObjects:1,pdfBackgroundTextObjects:1,
+      fallbackReasons:[{reason:'legacy-glyph',objects:1}]},
+    warnings:['第 1 页使用 PDF 底图'],failureObjects:[]};
+  const report=failedConversionReport(state,new Error('无法写入目标文件'));
+  for (const key of ['objectTraceCoverage','widthQuantization','widthChangeOutput','recordingCounts',
+    'attachmentCounts','fontVerification','warnings']) assert.deepEqual(report[key],state[key],key);
+  assert.equal(report.status,'failed');
+});
+
+test('failed reports retain appearance and link diagnostics collected before the failure',async()=>{
+  const {failedConversionReport}=await import('../src/converter.js');
+  const state={source:'goodnotes',target:'starnote',pages:2,appearancePages:[{page:2,objects:[{page:2,type:'Goodnotes 胶带',reason:'外观无法确认'}]}],
+    sourceAppearanceIssues:{pages:[2],objects:1},omittedLinks:3};
+  const report=failedConversionReport(state,new Error('无法继续转换'));
+  assert.deepEqual(report.appearancePages,state.appearancePages);
+  assert.deepEqual(report.sourceAppearanceIssues,state.sourceAppearanceIssues);
+  assert.equal(report.omittedLinks,3);
+  assert.equal(report.failureObjects.length,1);
+  assert.equal(report.failureObjects[0].page,2);
 });
 for (const [kind,label] of Object.entries({goodnotes:'Goodnotes',freenotes:'FreeNotes',note:'Notability',hinote:'华为笔记'})) {
   test(kind+' reports the page with a missing or corrupt PDF background',async()=>{
@@ -1808,6 +1860,7 @@ test('FreeNotes to Notability uses the companion PDF for legacy glyphs and retai
   assert.equal(result.report.pdfLayerObjects,2);
   const glyphReport=result.report.fontVerification;
   assert.equal(glyphReport.pdfBackgroundTextObjects,1);
+  assert.deepEqual(glyphReport.fallbackReasons,[{reason:'legacy-glyph',objects:1,fonts:['CustomFace']}]);
   assert.ok(glyphReport.objects.some(item=>item.page===1 && item.representation==='legacy-glyph' &&
     item.output==='pdf-background' && /legacy glyph appearance/.test(item.reason)));
   assert.equal(result.report.unidentifiedObjects,0);
@@ -2060,6 +2113,9 @@ test('FreeNotes to Notability keeps safe text native when other pages need their
   }
   assert.equal(report.nativeObjects.text,1);
   assert.equal(report.nativeObjects.stroke,1);
+  assert.deepEqual(report.fontVerification.fallbackReasons,[
+    {reason:'page-origin',objects:1,fonts:['Helvetica']},{reason:'other-pdf-fallback',objects:1,fonts:['Helvetica']},
+  ]);
   assert.deepEqual(report.readbackVerification.packagedPdfVerifiedPages,[1,2,3]);
   const expected=await readPdf(pdfBytes);
   const restored=await importNotability(await unzip(bytes),'Mixed text');
@@ -3339,6 +3395,7 @@ test('FreeNotes to Notability preserves distinct rich-text font runs on export a
   assert.equal(converted.report.fontVerification.sourceTextObjects,1);
   assert.equal(converted.report.fontVerification.nativeTextObjects,1);
   assert.equal(converted.report.fontVerification.pdfBackgroundTextObjects,0);
+  assert.deepEqual(converted.report.fontVerification.fallbackReasons,[]);
   assert.deepEqual(converted.report.fontVerification.encodedFontNames,['Arial','Georgia','PingFangSC-Regular']);
   assert.deepEqual(converted.report.fontVerification.sourceFontNames,['Arial','Georgia','PingFangSC-Regular']);
   assert.equal(fontRecord.page,1);
@@ -3351,7 +3408,54 @@ test('FreeNotes to Notability preserves distinct rich-text font runs on export a
   assert.match(converted.report.fontVerification.reason,/字体替换数量未知/);
   assert.match(converted.note,/Notability 文本字体审计：源字体 Arial、Georgia、PingFangSC-Regular/);
   assert.match(converted.note,/原生文本 1 个，PDF 底图保留 0 个/);
+  assert.match(converted.note,/底图原因/);
+  const {english}=await import('../src/language.js');
+  assert.match(english(converted.pages+' 页 · '+converted.note),/fallback reasons/);
   assert.match(converted.note,/客户端字体替换数量未知，尚未实际验证/);
+});
+
+test('FreeNotes unknown fonts require a companion PDF for Notability',async()=>{
+  const size=[300,200];
+  const text={kind:'text',text:'自定义字体',fontKey:'CustomFace',fontSize:18,color:'#123456',rect:[20,30,180,65]};
+  const source=await exportFreeNotes(documentModel('Unknown font',[sheet(size,null,[text])]));
+  const input=new File([source.bytes],'Unknown font.freenotes');
+  await assert.rejects(convert(input,'note',{editableText:true}),error=>{
+    assert.equal(error.objectIssue.page,1);
+    assert.equal(error.objectIssue.type,'FreeNotes 文本');
+    assert.equal(error.objectIssue.detail,'font-unverified');
+    return true;
+  });
+  const pdf=await PDFDocument.create();
+  pdf.addPage(size).drawText('appearance',{x:20,y:145,size:18});
+  const result=await convert(input,'note',{editableText:true,appearancePdf:new File([await pdf.save()],'appearance.pdf')});
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.deepEqual(result.report.fontVerification.fallbackReasons,[{reason:'font-unverified',objects:1,fonts:['CustomFace']}]);
+  assert.equal(result.report.appearancePages[0].objects[0].detail,'font-unverified');
+  assert.equal((await importNotability(await unzip(result.bytes),'Unknown font')).pages[0].annotations.length,0);
+});
+
+test('FreeNotes Helvetica Neue remains eligible for Notability native text',async()=>{
+  const text={kind:'text',text:'System face',fontKey:'Helvetica Neue',fontSize:18,rect:[20,30,180,65]};
+  const source=await exportFreeNotes(documentModel('Helvetica Neue',[sheet([300,200],null,[text])]));
+  const result=await convert(new File([source.bytes],'Helvetica Neue.freenotes'),'note',{editableText:true});
+  assert.equal(result.report.fontVerification.nativeTextObjects,1);
+  assert.equal(result.report.fontVerification.pdfBackgroundTextObjects,0);
+  assert.deepEqual(result.report.fontVerification.fallbackReasons,[]);
+});
+
+test('FreeNotes common macOS font names with spaces remain eligible for Notability native text',async()=>{
+  const fonts=['PingFang SC','SF Pro Display Bold','Times New Roman','Apple Color Emoji','TimesNewRomanPS-BoldMT'];
+  const annotations=fonts.map((font,index)=>({kind:'text',text:'Font '+index,fontKey:font,fontSize:18,
+    rect:[20,30+index*35,180,60+index*35]}));
+  const source=await exportFreeNotes(documentModel('Common macOS fonts',[sheet([300,240],null,annotations)]));
+  const result=await convert(new File([source.bytes],'Common macOS fonts.freenotes'),'note',{editableText:true});
+  assert.equal(result.report.fontVerification.nativeTextObjects,fonts.length);
+  assert.equal(result.report.fontVerification.pdfBackgroundTextObjects,0);
+  assert.deepEqual(result.report.fontVerification.fallbackReasons,[]);
+  assert.deepEqual(result.report.fontVerification.sourceFontNames,[...fonts].sort());
+  const reopened=await importNotability(await unzip(result.bytes),'Common macOS fonts');
+  assert.deepEqual(reopened.pages[0].annotations.map(({text,fontKey})=>[text,fontKey]),
+    annotations.map(({text,fontKey})=>[text,fontKey]));
 });
 
 test('cross-format conversion reports unknown Notability rich-text attributes',async()=>{

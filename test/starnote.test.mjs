@@ -37,7 +37,7 @@ import {documentModel,sheet} from '../src/model.js';
 import {field,Wire} from '../src/wire.js';
 import {concat,jsonBytes,unzip} from '../src/archive.js';
 import {importStarNote} from '../src/starnote.js';
-import {exportFreeNotes} from '../src/freenotes.js';
+import {exportFreeNotes,importFreeNotes} from '../src/freenotes.js';
 import {exportGoodNotes} from '../src/goodnotes.js';
 import {exportNotability} from '../src/notability.js';
 import {drawFeatures} from '../src/starnote-geometry.js';
@@ -504,6 +504,37 @@ test('StarNote SVG attachments identify the loss of editable paths after export'
   assert.equal(output.report.unidentifiedObjects,0);
   assert.equal(output.report.readbackVerification.readbackObjectKinds.image,1);
   assert.match(output.note,/1 个 StarNote SVG 对象已按位图保留/);
+});
+
+test('StarNote SVG object uses a companion PDF while other page objects remain editable',async()=>{
+  const {PDFDocument,StandardFonts}=await import('../src/vendor/pdf-lib.mjs');
+  const pageInfoMap={p:{width:1000,height:1000},q:{width:1000,height:1000}};
+  const index=field(1,concat([field(12,jsonBytes({pageInfoMap})),field(20,jsonBytes({pageNameList:['p','q']}))]));
+  const caption=field(1,concat([field(1,'caption'),field(12,16),field(7,jsonBytes({left:20,top:40,right:220,bottom:100})),
+    field(9,jsonBytes({textSize:24,fontFace:'Helvetica'})),field(10,'Editable')]));
+  const vector=field(1,concat([field(1,'vector'),field(12,35),field(7,jsonBytes({left:300,top:200,right:500,bottom:400})),
+    field(14,jsonBytes({relativePath:'asset.svg'}))]));
+  const svg=new TextEncoder().encode('<svg width="50" height="50"><circle cx="25" cy="25" r="24" fill="#123456"/></svg>');
+  const archive=zipStore([['doc/note/pb/note_info',index],['doc/resource/data/asset.svg',svg],
+    ['doc/shape/p#r#1.zip',zipStore([['rows',vector]])],
+    ['doc/shape/q#r#1.zip',zipStore([['rows',caption]])]]);
+  const pdf=await PDFDocument.create();
+  const page=pdf.addPage([1000*72/254,1000*72/254]);
+  page.drawCircle({x:400*72/254,y:600*72/254,size:70,color:{type:'RGB',red:0.07,green:0.2,blue:0.34}});
+  pdf.addPage([1000*72/254,1000*72/254]).drawText('Editable',{font:await pdf.embedFont(StandardFonts.Helvetica),x:20,y:260,size:18});
+  const result=await convert(new File([archive],'SVG fallback.note'),'freenotes',{
+    appearancePdf:new File([await pdf.save()],'appearance.pdf'),editableText:true});
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.equal(result.report.appearancePages[0].objects[0].type,'StarNote 对象 35');
+  assert.equal(result.report.appearancePages[0].objects[0].sourceObjectId,'vector');
+  assert.equal(result.report.modelObjects.text,1);
+  assert.equal(result.report.nativeObjects.text,1);
+  assert.equal(result.report.pdfBackgroundObjects,1);
+  assert.equal(result.report.sourceObjects.find(item=>item.sourceId==='vector').representation,'companion-pdf-page');
+  const restored=await importFreeNotes(await unzip(result.bytes),'SVG fallback');
+  assert.equal(restored.pages[0].annotations.length,0);
+  assert.equal(restored.pages[1].annotations.length,1);
+  assert.equal(restored.pages[1].annotations[0].text,'Editable');
 });
 
 test('StarNote reports SVG backgrounds with unsupported drawing instructions', async () => {
@@ -1067,6 +1098,7 @@ test('StarNote to Notability preserves native polygon fill, border and layer ord
     'Filled polygon test',tamperedModel,out.report.objectEncoding,out.report.pdfBackgrounds);
   assert.equal(tamperedVerification.shapeComparison.comparedRecords,2);
   assert.equal(tamperedVerification.shapeComparison.attributeMismatches,1);
+  assert.deepEqual(tamperedVerification.shapeComparison.attributeDifferences[0].differences.map(item=>item.property),['width']);
   const missingVertices={...note,pages:note.pages.map((page,index)=>index===0?{...page,annotations:page.annotations.map((item,objectIndex)=>
     objectIndex===1?{...item,points:undefined,width:item.width+0.5}:item)}:page)};
   const incompleteVerification=await (await import('../src/converter.js')).verifyExportReadback(out.bytes,'note',

@@ -494,7 +494,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   const reportedSplitObjects=new Set();
   let verifiedNativeBrushRecords=0;
   const shapeComparison={matchedRecords:0,comparedRecords:0,uncomparedRecords:0,geometryMismatches:0,
-    attributeMismatches:0,uncomparedAttributeMismatches:0,uncomparedRecordsDetails:[]};
+    attributeMismatches:0,uncomparedAttributeMismatches:0,attributeDifferences:[],uncomparedRecordsDetails:[]};
   for (const {direct, ...record} of trackedStrokes) {
     const candidates=objectsByPage[record.page-1]?.get(record.targetObjectId)??[];
     const paired=target==='goodnotes' && record.kind==='shape' && candidates.length===2 &&
@@ -572,7 +572,11 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       if (geometryCompared) {
         shapeComparison.comparedRecords++;
         if (!pointsMatch) shapeComparison.geometryMismatches++;
-        if (differences.length) shapeComparison.attributeMismatches+=differences.length;
+        if (differences.length) {
+          shapeComparison.attributeMismatches+=differences.length;
+          shapeComparison.attributeDifferences.push({page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,
+            targetObjectId:record.targetObjectId,modelObject:record.modelObject,differences});
+        }
       } else {
         shapeComparison.uncomparedRecords++;
         shapeComparison.uncomparedAttributeMismatches+=differences.length;
@@ -781,7 +785,12 @@ export async function convert(file, target, options) {
 export function failedConversionReport(state,error) {
   const {appearancePages,...failureState}=state;
   const exportIssues=error.objectIssues??(error.objectIssue?[error.objectIssue]:[]);
-  return {version:1,status:'failed',...failureState,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
+  const diagnosticKeys=['appearancePages','sourceAppearanceIssues','objectTraceCoverage','objectEncoding','widthQuantization','widthChangeOutput',
+    'pressureVariationFlattenedStrokeObjects','visibilityAdjustedStrokeObjects','rendererCompensatedStrokeObjects',
+    'quantizedStrokeObjects','recordingCounts','attachmentCounts','recordingEncoding','omittedSourceRecordings',
+    'omittedAttachments','fontVerification','warnings'];
+  const diagnostics=Object.fromEntries(diagnosticKeys.filter(key=>Object.hasOwn(state,key)).map(key=>[key,state[key]]));
+  return {version:1,status:'failed',...failureState,...diagnostics,pages:state.pages??error.pageCount??null,visualPreservation:'failed',
     editing:{select:'not-tested',erase:'not-tested',move:'not-tested',continueEditing:'not-tested',reopenAfterEdit:'not-tested'},
     modelObjects:state.modelObjects??null,nativeObjects:state.nativeObjects??null,
     objectTraceCoverage:state.objectTraceCoverage??null,
@@ -790,6 +799,7 @@ export function failedConversionReport(state,error) {
     unidentifiedObjects:state.unidentifiedObjects??null,widthChanges:state.widthChanges??null,
     adjustedStrokeObjects:state.adjustedStrokeObjects??null,brushChanges:state.brushChanges??null,
     brushMappingObjects:state.brushMappingObjects??null,fontSubstitutions:state.fontSubstitutions??null,
+    omittedLinks:state.omittedLinks??null,
     failureObjects:[...(appearancePages??[]).flatMap(page=>page.objects),...exportIssues],
     pageMismatches:error.pageMismatches??[],error:error.message,
     readbackVerification:state.readbackVerification==='failed'
@@ -932,7 +942,8 @@ async function runConversion(file,target,options,state) {
         preserveTextAppearance:target==='pdf' || (target==='note' && options?.editableText!==true),
         requireTapeTextureAppearance:!sameFormat,
         preserveHighlighterAppearance:target==='pdf',
-        textFallback:target==='note' && options?.editableText===true ? notabilityTextFallback : undefined,
+        textFallback:target==='note' && options?.editableText===true
+          ? (item,size)=>notabilityTextFallback(item,size,{sourceFormat:source}) : undefined,
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});
     } else if (source==='goodnotes') {
       model=await importGoodNotes(archive,name,{collectObjectFailures:true});
@@ -1045,7 +1056,9 @@ async function runConversion(file,target,options,state) {
         model.warnings.push('第 '+pages+' 页改用提供的 StarNote 整页 PDF，页内对象不可单独编辑，尚未逐对象核对外观');
       } else {
         const first=issues[0];
-        const error=objectFailure(first.page,first.type,first.reason);
+        const reason=first.reason+'。请添加同一本 StarNote 笔记导出的完整页面 PDF，以保留该对象所在页的视觉结果；笔记内部纸张资源不能证明包含此对象外观';
+        const error=objectFailure(first.page,first.type,reason);
+        error.objectIssue={...error.objectIssue,...first,reason};
         error.objectIssues=issues;
         throw error;
       }
@@ -1333,7 +1346,10 @@ async function runConversion(file,target,options,state) {
           output==='native' ? null : trace.reason??'text object has no verified output record';
     return [{page:trace.page,sourcePage:trace.sourcePage??model.pageOrder[trace.page-1],
       modelObject:trace.modelObject??trace.object,sourceObjectId:trace.sourceObjectId??null,
-      representation:legacyGlyph?'legacy-glyph':'text',fonts,output,reason,encodedFonts:trace.textFonts?.encoded??[]}];
+      representation:legacyGlyph?'legacy-glyph':'text',fonts,output,reason,
+      ...(fallbackIssues.length && fallbackIssues.some(issue=>issue.detail)
+        ? {detail:[...new Set(fallbackIssues.map(issue=>issue.detail).filter(Boolean))].join('、')} : {}),
+      encodedFonts:trace.textFonts?.encoded??[]}];
   });
   const fontVerification=target==='note' && textFontRecords.length ? {
     status:'client-not-tested',
@@ -1342,6 +1358,18 @@ async function runConversion(file,target,options,state) {
     pdfBackgroundTextObjects:textFontRecords.filter(item=>item.output==='pdf-background').length,
     encodedFontNames:[...new Set(textFontRecords.flatMap(item=>item.encodedFonts))].sort(),
     sourceFontNames:[...new Set(textFontRecords.flatMap(item=>item.fonts))].sort(),
+    fallbackReasons:Object.entries(textFontRecords.reduce((counts,item)=>{
+      if(item.output!=='pdf-background') return counts;
+      const reason=item.representation==='legacy-glyph' ? 'legacy-glyph' :
+        /页面边界|page-origin/.test(item.reason??'') || /page-origin/.test(item.detail??'') ? 'page-origin' :
+        /字符高亮|character-highlight/.test(item.reason??'') || /character-highlight/.test(item.detail??'') ? 'character-highlight' :
+        /字体未验证|font-unverified/.test(item.reason??'') || /font-unverified/.test(item.detail??'') ? 'font-unverified' :
+        'other-pdf-fallback';
+      const entry=counts[reason]??={objects:0,fonts:new Set()};
+      entry.objects++;
+      for (const font of item.fonts) entry.fonts.add(font);
+      return counts;
+    },{})).map(([reason,{objects,fonts}])=>({reason,objects,fonts:[...fonts].sort()})),
     objects:textFontRecords,
     clientSubstitutedObjects:null,
     reason:'字体替换数量未知，Notability 客户端显示和编辑尚未实际验证',
@@ -1463,7 +1491,9 @@ async function runConversion(file,target,options,state) {
   if (report.fontSubstitutions) details.push(report.fontSubstitutions+' 个对象的字体发生替换，详见报告');
   if (report.fontVerification) details.push('Notability 文本字体审计：源字体 '+report.fontVerification.sourceFontNames.join('、')+
     '；原生文本 '+report.fontVerification.nativeTextObjects+' 个，PDF 底图保留 '+
-    report.fontVerification.pdfBackgroundTextObjects+' 个。客户端字体替换数量未知，尚未实际验证');
+    report.fontVerification.pdfBackgroundTextObjects+' 个；底图原因 '+(report.fontVerification.fallbackReasons.length
+      ? report.fontVerification.fallbackReasons.map(item=>item.reason+' '+item.objects+' 个').join('、') : '无')+
+    '。客户端字体替换数量未知，尚未实际验证');
   if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的线宽被调整，调整前后宽度见报告');
   if (report.widthChangeOutput) details.push('线宽调整对象去向：原生 '+report.widthChangeOutput.nativeObjects+' 个，PDF 底图 '+
     report.widthChangeOutput.pdfBackgroundObjects+' 个，原生与底图混合 '+report.widthChangeOutput.partlyPdfBackgroundObjects+

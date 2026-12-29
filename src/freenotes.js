@@ -1394,20 +1394,21 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           reason:'使用配套 PDF 保留荧光笔与底图的叠色及笔尖外观'});
       }
     }
-    if (preserveLegacyGlyphAppearance || (appearancePdf && (preserveHighlightedTextAppearance || preserveTextAppearance || textFallback))) {
+    if (preserveLegacyGlyphAppearance || (appearancePdf && (preserveHighlightedTextAppearance || preserveTextAppearance)) || textFallback) {
       for (const [index,{item}] of annotations.entries()) {
         if (item.kind!=='text') continue;
         const legacyGlyph=preserveLegacyGlyphAppearance && item.glyphBounds;
         const highlighted=appearancePdf && preserveHighlightedTextAppearance && hasCharacterHighlight(item);
-        const textAppearance=appearancePdf && (item.text?.trim() || item.backgroundColor) &&
-          (preserveTextAppearance ? 'text-layout' : textFallback?.(item,size));
+        const textAppearance=(item.text?.trim() || item.backgroundColor) &&
+          (preserveTextAppearance ? (appearancePdf ? 'text-layout' : undefined) : textFallback?.(item,size));
         if (!legacyGlyph && !highlighted && !textAppearance) continue;
         const detail=highlighted ? 'character-highlight' : legacyGlyph ? undefined : textAppearance;
         appearanceIssues.push({page:pageNumber,type:'FreeNotes 文本',object:index+1,
           sourceObjectId:item.sourceId,fontKey:item.fontKey,status:'appearance-unsupported',alreadyCounted:true,
           ...(detail ? {detail} : {}),
           reason:highlighted ? '使用配套 PDF 保留字符高亮及原文字排版' : legacyGlyph ?
-            'FreeNotes 字形外观不能从字体名称和边界可靠重建' : '使用配套 PDF 保留源字体及文字排版'});
+            'FreeNotes 字形外观不能从字体名称和边界可靠重建' : detail==='font-unverified' ?
+            'FreeNotes 字体未验证，Notability 可能替换字体' : '使用配套 PDF 保留源字体及文字排版'});
       }
     }
     const page = sheet(size, paper, annotations.map(({item})=>item));
@@ -1514,6 +1515,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   if (appearanceIssues.length) {
     const {page,type,reason} = appearanceIssues[0];
     const failure = objectFailure(page,type,reason);
+    failure.objectIssue={...failure.objectIssue,...appearanceIssues[0]};
     failure.message += '。错误页码 '+[...new Set(appearanceIssues.map(issue=>issue.page))].join('、')+'；请在自由笔记中将当前笔记导出为包含手写的 PDF，添加到当前文件行的手写 PDF 栏后重试。';
     failure.objectIssues = appearanceIssues;
     failure.pageCount = entries.length;
@@ -1578,13 +1580,15 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     const unresolvedPages=appearancePages.filter(page=>page.objects.some(issue=>!isMask(issue) && !issue.alreadyCounted));
     const glyphPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 文本' && issue.alreadyCounted && !issue.detail));
     const layoutPages=appearancePages.filter(page=>page.objects.some(issue=>
-      ['text-layout','text-background','text-page-origin'].includes(issue.detail)));
+      ['text-layout','text-background','text-page-origin','font-unverified'].includes(issue.detail)));
     const highlightPages=appearancePages.filter(page=>page.objects.some(issue=>issue.detail==='character-highlight'));
     const markerPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 荧光笔'));
     const tapePages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 印花胶带'));
     if (maskedPages.length) model.warnings.push('第 '+maskedPages.map(item=>item.page).join('、')+' 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹');
     if (unresolvedPages.length) model.warnings.push('第 '+unresolvedPages.map(item=>item.page).join('、')+' 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象');
     if (glyphPages.length) model.warnings.push('第 '+glyphPages.map(item=>item.page).join('、')+' 页的旧版字形使用配套 PDF 保留外观，页内对象不可单独编辑');
+    const fontPages=appearancePages.filter(page=>page.objects.some(issue=>issue.detail==='font-unverified'));
+    if (fontPages.length) model.warnings.push('第 '+fontPages.map(item=>item.page).join('、')+' 页含未验证的自由笔记字体，已用配套 PDF 保留外观，文字不可作为 Notability 原生对象编辑');
     if (layoutPages.length) model.warnings.push('第 '+layoutPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留原字体及文字排版，页内对象不可单独编辑');
     if (markerPages.length) model.warnings.push('第 '+markerPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留荧光笔叠色及笔尖外观');
     if (tapePages.length) model.warnings.push('第 '+tapePages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留胶带印花及遮盖外观，页内对象不可单独编辑');
