@@ -186,22 +186,25 @@ export async function importNotability(files, name) {
     }
     return {text:'', runs:[]};
   }
-  function textColor(raw, crossPlatform) {
+  function textPaint(raw, crossPlatform) {
     const color = dict(raw);
+    const encoded=value(crossPlatform), bytes=value(color.NSRGB);
+    const components=typeof encoded==='string' ? encoded.split(/[:,]/).map(Number) :
+      bytes instanceof Uint8Array ? new TextDecoder().decode(bytes).trim().split(/\s+/).map(Number) : [];
     let rgb = ['UIRed','UIGreen','UIBlue'].map(key => value(color[key]));
     if (!rgb.every(Number.isFinite)) {
       const gray = value(color.UIWhite);
-      const bytes = value(color.NSRGB), encoded = value(crossPlatform);
       if (Number.isFinite(gray)) rgb = [gray,gray,gray];
-      else if (typeof encoded === 'string') rgb = encoded.split(/[:,]/).slice(0,3).map(Number);
-      else if (bytes instanceof Uint8Array) rgb = new TextDecoder().decode(bytes).trim().split(/\s+/).slice(0,3).map(Number);
+      else rgb=components.slice(0,3);
     }
+    const alpha=value(color.UIAlpha)??components[3];
     if (rgb.length === 3 && rgb.every(Number.isFinite)) {
-      return hexColor(rgb.reduce((sum,n) => sum*256+Math.round(Math.min(1,Math.max(0,n))*255),0));
+      return {color:hexColor(rgb.reduce((sum,n) => sum*256+Math.round(Math.min(1,Math.max(0,n))*255),0)),
+        ...(Number.isFinite(alpha) ? {opacity:Math.min(1,Math.max(0,alpha))} : {})};
     }
   }
   function captionStyles(item, runs, text, scale, pageNumber) {
-    const style = {fontSize:16*scale, color:textColor(item.captionFontColor,item.captionFontColorCrossPlatform) ?? '#000000'};
+    const style = {fontSize:16*scale,color:'#000000',...textPaint(item.captionFontColor,item.captionFontColorCrossPlatform)};
     const size = value(item.captionFontSize), name = value(item.captionFontName);
     if (Number.isFinite(size) && size > 0) style.fontSize = size*scale;
     if (typeof name === 'string' && name) style.fontKey = name;
@@ -242,8 +245,11 @@ export async function importNotability(files, name) {
       const fontSize = get(font,'NSFontSizeAttribute'), face = get(font,'NSFontNameAttribute');
       if (Number.isFinite(fontSize) && fontSize > 0) span.fontSize = fontSize*scale;
       if (typeof face === 'string' && face) span.fontKey = face;
-      const rgb = textColor(get(run,'subRangeColorKey'), get(run,'subRangeColorCrossPlatformKey'));
-      if (rgb) span.color = rgb;
+      const paint=textPaint(get(run,'subRangeColorKey'),get(run,'subRangeColorCrossPlatformKey'));
+      if (paint) {
+        span.color=paint.color;
+        if (paint.opacity!==undefined && paint.opacity!==(style.opacity??1)) span.opacity=paint.opacity;
+      }
       for (const [property,key] of [['bold','NSStrokeWidth'],['italic','NSObliqueness'],['underline','NSUnderline'],['strikethrough','NSStrikethrough']]) {
         const setting = get(other,key);
         if (Number.isFinite(setting)) span[property] = property === 'bold' ? setting < 0 : Boolean(setting);
@@ -856,6 +862,7 @@ export async function exportNotability(model, {editableText = false, includeReco
   const objectPatterns={};
   const shapeTable={indices:[],kinds:[],shapes:[]};
   const pictures=[], objects=[], widthChanges=[], brushChanges=[], objectEncoding=[], curveIds=[];
+  const pathPlans=new Map();
   let nativeText=0;
   let nativeStrokes=0;
   let flattenedForOrder=0;
@@ -1042,12 +1049,16 @@ export async function exportNotability(model, {editableText = false, includeReco
           objectPatterns[styles.length]={pattern:path.notabilityDashPattern};
         }
         styles.push(curveStyle);
+        const samples=ink.tapePattern && !review && !reuseCurve ? new Float64Array(path.points.length*3) : null;
         if (reuseCurve) {
           for (const fraction of nativeCurve.fractions) pressures.push(fraction);
-        } else path.points.forEach((_,i)=>{
+        } else path.points.forEach(([x,y],i)=>{
           const factor=path.widthFactors?.[i]??1;
-          pressures.push(liftPath && peak>0 ? adjust(diameter*factor)/peak : factor);
+          const fraction=liftPath && peak>0 ? adjust(diameter*factor)/peak : factor;
+          pressures.push(fraction);
+          if (samples) samples.set([x,y,peak*fraction*scale],i*3);
         });
+        if (samples) pathPlans.set(trace.targetObjects.at(-1).targetObjectId,{samples,color,opacity:alpha/255});
       }
       const change=notabilityBrushChange(ink,trace,model.sourceFormat);
       if (change) brushChanges.push(change);
@@ -1119,8 +1130,10 @@ export async function exportNotability(model, {editableText = false, includeReco
         recordingTimestampString:dict({stringKey:mutable(text),subRangesKey:group([dict({subRangeRangeKey:add('{0, '+text.length+'}'),subRangeOtherAttributesKey:dict({})})])})});
       const paper=add({$class:type('GLModel.PaperAttributes'),paperIdentifier:add('Legacy:0'),lineStyle2:add('No Lines'),
         paperOrientation:add('portrait'),paperSize:add('letter'),paperSizingBehavior:add('deviceBasedWidth'),alignsTextToLines:false,drawRotatedForOrientation:true});
+      const rgb=(item.color??'#000000').slice(1).match(/../g).map(n=>parseInt(n,16)/255);
+      const alpha=item.opacity??1;
       return {$class:type('TextBlockMediaObject','CanvasMediaObject','GenericMediaObject'),textStore,captionFontName:add(item.fontKey||'HelveticaNeue'),
-        captionFontSize:(item.fontSize??16)/scale,captionFontColor:ranges[0].subRangeColorKey,captionFontColorCrossPlatform:ranges[0].subRangeColorCrossPlatformKey,
+        captionFontSize:(item.fontSize??16)/scale,captionFontColor:nativeColor(rgb,alpha),captionFontColorCrossPlatform:add([...rgb,alpha].join(',')),
         captionIsUnderlined:!!item.underline,kCanvasMediaObjectPaperAttributes:paper,paperIndex:-1,lineStyle:0,textWrapMode:1,cornerMode:0};
     }
     const media=list(objects.map(({ink,pixels,scale,top,id,trace},index)=>{
@@ -1237,5 +1250,5 @@ export async function exportNotability(model, {editableText = false, includeReco
     page:index+1,resource,resourcePage:index+1,method,
     flattenedObjects:base.pages[sourcePage-1].annotations.length,
   }));
-  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,warnings};
+  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, pathPlans, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,warnings};
 }

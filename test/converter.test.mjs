@@ -3513,6 +3513,22 @@ test('Notability text blocks preserve UTF-16 spans and rotated inset on a second
   assert.deepEqual(box.runs[1],{...text.runs[0],fontKey:'Georgia'});
 });
 
+test('Notability preserves text opacity and keeps the leading run color separate from the box default',async()=>{
+  const base={kind:'text',text:'中🌙B',rect:[25,45,170,98],fontKey:'Georgia',fontSize:17,color:'#203040',opacity:.6};
+  const rich={...base,runs:[{start:0,end:2,color:'#b33333',opacity:.25}]};
+  const plain={...base,rect:[25,105,170,158]};
+  const model=documentModel('Text paint',[sheet([300,400],null,[rich,plain])]);
+  const output=await exportNotability(model,{editableText:true});
+  const restored=await importNotability(await unzip(output.bytes),model.name);
+  const [richBox,plainBox]=restored.pages[0].annotations;
+  assert.equal(richBox.color,base.color);
+  assert.equal(richBox.opacity,base.opacity);
+  assert.deepEqual(richBox.runs.map(run=>[run.start,run.end,run.color,run.opacity??richBox.opacity]),
+    [[0,2,'#b33333',.25],[2,3,base.color,.6]]);
+  assert.equal(plainBox.color,base.color);
+  assert.equal(plainBox.opacity,base.opacity);
+});
+
 test('FreeNotes to Notability preserves distinct rich-text font runs on export and readback',async()=>{
   const text={kind:'text',text:'English 中文 emoji 🌙',fontKey:'Georgia',fontSize:18,color:'#123456',
     rect:[20,30,260,90],runs:[
@@ -5088,7 +5104,7 @@ test('FreeNotes readback checks split shape outlines against their encoded paths
   }
   assert.ok(Math.abs(runs[0].points.at(-1)[0]-28)<1e-6);
   assert.ok(Math.abs(runs[1].points[0][0]-32)<1e-6);
-  const [id,samples]=output.pathPlans.entries().next().value;
+  const [id,{samples}]=output.pathPlans.entries().next().value;
   samples[2]+=1;
   await assert.rejects(verify(),error=>{
     const [issue]=error.objectIssues;
@@ -5098,6 +5114,45 @@ test('FreeNotes readback checks split shape outlines against their encoded paths
     assert.match(issue.reason,/轮廓笔迹采样数、位置或线宽/);
     return true;
   });
+});
+
+test('StarNote patterned tape readback checks each target stroke locally',async()=>{
+  const tape={...stroke([[30,30],[40,40],[30,60]],[8,8,8],'#90dedd',.8),
+    tapePattern:'TAPE_FILL_STYLE_BIAS',sourceId:'patterned-tape'};
+  const model=documentModel('Tape QA',[sheet([320,480],null,[]),sheet([320,480],null,[tape])]);
+  model.sourceFormat='starnote';
+  for (const [target,exportNote] of [['goodnotes',exportGoodNotes],['freenotes',exportFreeNotes],['note',exportNotability]]) {
+    const output=await exportNote(model);
+    const verify=()=>verifyExportReadback(output.bytes,target,model.name,model,output.objectEncoding,
+      output.pdfBackgrounds,[],[],output.widthChanges??[],output.pdfResources,model,undefined,output.pathPlans);
+    const {convertedPathComparison,strokeComparison}=await verify();
+    const {matchedRecords,comparedColorRecords}=convertedPathComparison;
+    assert.ok(matchedRecords>1,target);
+    assert.equal(matchedRecords,output.objectEncoding[0].targetObjects.length,target);
+    assert.equal(comparedColorRecords,matchedRecords,target);
+    const mark=strokeComparison.attributeDifferences.find(change=>change.property==='color');
+    assert.ok(mark,target);
+    assert.equal(mark.after,mark.planned,target);
+    const plan=output.pathPlans.get(mark.targetObjectId);
+    plan.color='#000000';
+    await assert.rejects(verify(),error=>{
+      const [issue]=error.objectIssues;
+      assert.equal(issue.page,2,target);
+      assert.equal(issue.sourceObjectId,'patterned-tape',target);
+      assert.equal(issue.targetObjectId,mark.targetObjectId,target);
+      assert.equal(issue.actualColor,mark.after,target);
+      assert.match(issue.reason,/颜色或透明度/);
+      return true;
+    });
+    plan.color=mark.after;
+    plan.samples[2]+=1;
+    await assert.rejects(verify(),error=>{
+      const [issue]=error.objectIssues;
+      assert.equal(issue.targetObjectId,mark.targetObjectId,target);
+      assert.match(issue.reason,/位置或线宽/);
+      return true;
+    });
+  }
 });
 
 test('Goodnotes page keys override storage order and Cocoa boxes keep stroke separate from fill',async()=>{

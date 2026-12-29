@@ -591,7 +591,9 @@ function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, preser
       fixed(33,(index-1.1)/120);
     }
   }
-  if (samples) pathPlans.set(key,samples);
+  if (samples) pathPlans.set(key,{samples,...(ink.tapePattern ? {
+    color:ink.color,opacity:(rgba%256)/255,
+  } : {})});
   const path = join([f(1,uuid()),points,f(3,join([now,f(2,(order+1)*10000)])),snap,f(6,4)]);
   const obj = join([f(1,key),f(2,style),f(3,join([real(1,1),real(4,1)])),f(4,path)]);
   return join([f(1,key),f(2,join([f(1,obj),f(2,id),f(3,id)]))]);
@@ -1820,7 +1822,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       if (targetKind==='tape') nativeTapes++;
       if (ink.freeNotesTapeStyle) reusedTapeStyles++;
       addNative(targetKind, key=>freeStrokeObject(ink,scale,id,now,entries.length,
-        minimum,preservePressureWidths,snap,key,targetKind==='stroke' && sourceItem.kind==='shape' ? pathPlans : undefined));
+        minimum,preservePressureWidths,snap,key,targetKind==='stroke' &&
+          (sourceItem.kind==='shape' || sourceItem.tapePattern) ? pathPlans : undefined));
       trace.targetObjects.at(-1).brushCode=tool;
       if (ink.freeNotesTapeStyle) trace.targetObjects.at(-1).nativeTapeStyleReused=true;
       if (from) brushChanges.at(-1).targetObjectId=trace.targetObjects.at(-1).targetObjectId;

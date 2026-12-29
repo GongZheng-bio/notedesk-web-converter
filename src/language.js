@@ -130,8 +130,11 @@ function detail(value) {
   if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum width difference ' + comparison[4] + ' pt, including width adjustments.';
   const encodedWidths = value.match(/^按导出计划核对 ([0-9]+) 个采样点的编码线宽，最大偏差 ([<0-9.]+) pt$/);
   if (encodedWidths) return 'Checked encoded widths at '+encodedWidths[1]+' sample points against the export plan. Maximum difference '+encodedWidths[2]+' pt.';
-  const outlines=value.match(/^按导出计划核对 ([0-9]+) 条轮廓笔迹的 ([0-9]+) 个采样点$/);
-  if (outlines) return 'Checked '+outlines[2]+' samples across '+outlines[1]+' outline strokes against the export plan.';
+  const outlines=value.match(/^按导出计划核对 ([0-9]+) 条转换笔迹的 ([0-9]+) 个采样点，其中 ([0-9]+) 条核对了颜色和透明度$/);
+  if (outlines) return 'Checked '+outlines[2]+' samples across '+outlines[1]+
+    ' converted strokes against the export plan, including color and opacity for '+outlines[3]+' strokes.';
+  const tapeColors=value.match(/^([0-9]+) 条胶带拆分笔迹按计划使用花纹颜色，详见报告$/);
+  if (tapeColors) return tapeColors[1]+' tape strokes use the planned pattern colors. See the conversion report.';
   const widthMismatches=value.match(/^回读发现 ([0-9]+) 条笔迹的实际线宽与导出计划不同，详见报告$/);
   if (widthMismatches) return 'Readback found '+widthMismatches[1]+' strokes with widths that differ from the export plan. See the report.';
   const widthOutput=value.match(/^线宽调整对象去向：原生 (\d+) 个，PDF 底图 (\d+) 个，原生与底图混合 (\d+) 个，无法分类 (\d+) 个$/);

@@ -762,7 +762,7 @@ function encodeInkPath(ink,pencil,fixed,p) {
   return join(fragments);
 }
 
-function encodeInk(ink, author, i, id, sourceFormat) {
+function encodeInk(ink, author, i, id, sourceFormat, pathPlans) {
   const version=join([f(1,2),f(2,i+1)]);
   if (ink.goodNotesTapeReuse) {
     const head=join([f(1,id),f(2,version),f(8,author),f(9,i+10),f(16,24)]);
@@ -779,6 +779,12 @@ function encodeInk(ink, author, i, id, sourceFormat) {
   const p=reuse ? null : ink.points.map(([x,y],n)=>[x,y,ink.width*(ink.widthFactors?.[n]??1)]);
   const fixed=pencil || !ink.goodNotesTape && p.every(point=>point[2]===p[0][2]);
   const packed=reuse ? original.packed : encodeInkPath(ink,pencil,fixed,p);
+  if (ink.tapePattern && !ink.goodNotesTape && p) {
+    const samples=new Float64Array(Math.max(2,p.length)*3);
+    p.forEach((point,index)=>samples.set(point,index*3));
+    if (p.length===1) samples.set([p[0][0]+0.001,p[0][1],p[0][2]],3);
+    pathPlans.set(id,{samples,color:ink.color,opacity:ink.opacity});
+  }
   const offset=reuse ? floats(...original.offset) : empty;
   const nativePen=sourceFormat==='goodnotes' && ink.goodnotesBrushCode===1 && !ink.goodNotesTape && fixed && !ink.brush;
   const tool=pencil ? 5 : nativePen || ink.brush==='fine-pen' || !fixed ? 1 : 0;
@@ -973,6 +979,7 @@ async function photoAsJpeg(bytes) {
 
 export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat==='starnote',nativeTape=false, reuseSourceTape=false, compressPhotos = false, appearanceFiles = []} = {}) {
   const doc=uuid(), author=Date.now(), now=Date.now(), files=[], notes=[], assets=[], events=[];
+  const pathPlans=new Map();
   const stamp=()=>join([real(10,now),f(11,uuid())]);
   const version=f(2,join([f(1,1),f(2,1)]));
   const ver=value=>join([f(1,value),version]);
@@ -1022,7 +1029,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
         const shape=encodeNativeOutline(item,author,indexOnPage,targetObjectId);
         if(shape) { nativeShapes++; return {record:shape,kind:'shape'}; }
       }
-      return encodeInk(item,author,indexOnPage,targetObjectId,model.sourceFormat);
+      return encodeInk(item,author,indexOnPage,targetObjectId,model.sourceFormat,pathPlans);
     }
     const id = uuid();
     files.push(['attachments/'+id,bytes]);
@@ -1213,5 +1220,5 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   if (brushChanges.length) warnings.push(brushChanges.length+' 个笔迹对象存在笔刷映射差异，详见报告');
   const omittedLinks=omittedPageLinks.reduce((sum,page)=>sum+page.count,0);
   if(omittedLinks) warnings.push(omittedLinks+' 条页面跳转链接未随笔记导出');
-  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes,nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources,pdfBackgroundPages:pdfBackgrounds.length,omittedLinks,omittedPageLinks,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
+  return {bytes:await zipCompact([...files,['index.events.pb',join(events)],['index.notes.pb',join(notes)],['index.attachments.pb',join(assets)],['schema.pb',f(1,nativeShapes?35:25)],['document.info.pb',empty],['index.search.pb',empty]]),nativeShapes,nativeStrokes,nativeText,nativeImages,nativeTapes,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources,pdfBackgroundPages:pdfBackgrounds.length,omittedLinks,omittedPageLinks,warnings,imageGlyphs:appearance.glyphs,imageTapes:appearance.tapes,convertedShapes,fontSubstitutions:substitutedGlyphs,objectEncoding,brushChanges,pathPlans,approximateObjects:convertedShapes+appearance.glyphs+appearance.tapes};
 }

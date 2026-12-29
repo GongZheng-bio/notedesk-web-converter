@@ -185,7 +185,12 @@ export function auditObjectTraceCoverage(model,objectEncoding) {
 export function readbackDifferenceDetails(readback) {
   const details=[];
   const stroke=readback.strokeComparison;
-  if (stroke?.attributeDifferences.length) details.push('回读发现 '+stroke.attributeDifferences.length+' 项笔迹属性差异，详见报告');
+  if (stroke?.attributeDifferences.length) {
+    const plannedColors=stroke.attributeDifferences.filter(change=>change.property==='color' && change.planned===change.after).length;
+    const remaining=stroke.attributeDifferences.length-plannedColors;
+    if (plannedColors) details.push(plannedColors+' 条胶带拆分笔迹按计划使用花纹颜色，详见报告');
+    if (remaining) details.push('回读发现 '+remaining+' 项笔迹属性差异，详见报告');
+  }
   if (stroke?.pressureDifferences.length) details.push('回读发现 '+stroke.pressureDifferences.length+' 项逐点压感差异或无法一一比较的笔迹，详见报告');
   if (stroke?.encodedWidthDifferences?.length) details.push('回读发现 '+stroke.encodedWidthDifferences.length+' 条笔迹的实际线宽与导出计划不同，详见报告');
   const objectDifferences=readback.nativeObjectComparison?.attributeDifferences??[];
@@ -490,7 +495,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     attributeDifferences:[],pressureDifferences:[],uncomparedPointRecords:[]};
   const plannedWidths=new Map(widthChanges.filter(change=>change.targetObjectId)
     .map(change=>[JSON.stringify([change.page,change.targetObjectId]),change.after]));
-  const convertedPathComparison={matchedRecords:0,comparedPoints:0,maxPositionDeltaPt:0,maxWidthDeltaPt:0};
+  const convertedPathComparison={matchedRecords:0,comparedPoints:0,comparedColorRecords:0,maxPositionDeltaPt:0,maxWidthDeltaPt:0};
   const reportedSplitObjects=new Set();
   let verifiedNativeBrushRecords=0;
   const shapeComparison={matchedRecords:0,comparedRecords:0,uncomparedRecords:0,geometryMismatches:0,
@@ -593,6 +598,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       }
       continue;
     }
+    const pathPlan=pathPlans?.get(record.targetObjectId);
     if (actual.kind==='stroke' && original?.kind==='stroke') {
       const sourceAttributes={color:original.color??'#000000',opacity:original.opacity??1,blend:!!original.blend,
         brush:original.brush??'standard-ink',line:original.line??'solid',highlighter:!!original.highlighter};
@@ -602,6 +608,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         if (sourceAttributes[key]!==targetAttributes[key]) strokeComparison.attributeDifferences.push({
           page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,targetObjectId:record.targetObjectId,
           modelObject:record.modelObject,property:key,before:sourceAttributes[key],after:targetAttributes[key],
+          ...(pathPlan?.[key]!==undefined ? {planned:pathPlan[key]} : {}),
         });
       }
       const sourceFactors=original.widthFactors??[];
@@ -625,8 +632,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
           modelObject:record.modelObject,sample:index+1,before:sourceFactors[index],after:targetFactors[index]});
       }
     }
-    const plannedPath=pathPlans?.get(record.targetObjectId);
-    if (plannedPath) {
+    if (pathPlan) {
+      const {samples:plannedPath,color,opacity}=pathPlan;
       const points=actual.points??[];
       let maxPosition=0,maxWidth=0;
       for (const [index,[x,y]] of points.entries()) {
@@ -636,16 +643,23 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         maxWidth=Math.max(maxWidth,Math.abs(width-plannedPath[at+2]));
       }
       if (points.length*3!==plannedPath.length || !(maxPosition<=0.001 && maxWidth<=0.001)) {
-        objectIssues.push({...record,sourcePage,reason:'回读的轮廓笔迹采样数、位置或线宽与导出计划不一致',
+        objectIssues.push({...record,sourcePage,reason:color===undefined
+          ? '回读的轮廓笔迹采样数、位置或线宽与导出计划不一致'
+          : '回读的胶带拆分笔迹采样数、位置或线宽与导出计划不一致',
           expectedPoints:plannedPath.length/3,actualPoints:points.length,maxPositionDeltaPt:maxPosition,maxWidthDeltaPt:maxWidth});
+      } else if (color!==undefined && (color.toLowerCase()!==actual.color?.toLowerCase() ||
+          !(Math.abs(opacity-actual.opacity)<=0.000001))) {
+        objectIssues.push({...record,sourcePage,reason:'回读的胶带拆分笔迹颜色或透明度与导出计划不一致',
+          expectedColor:color,actualColor:actual.color,expectedOpacity:opacity,actualOpacity:actual.opacity});
       } else {
         convertedPathComparison.matchedRecords++;
         convertedPathComparison.comparedPoints+=points.length;
+        if (color!==undefined) convertedPathComparison.comparedColorRecords++;
         convertedPathComparison.maxPositionDeltaPt=Math.max(convertedPathComparison.maxPositionDeltaPt,maxPosition);
         convertedPathComparison.maxWidthDeltaPt=Math.max(convertedPathComparison.maxWidthDeltaPt,maxWidth);
       }
+      continue;
     }
-    if (plannedPath) continue;
     const sourcePoints=original?.points?.length??null;
     const targetPoints=actual.points?.length??0;
     const nativeDashRoundTrip=target==='note' && model.sourceFormat==='note' &&
@@ -1473,8 +1487,9 @@ async function runConversion(file,target,options,state) {
     ? ' 项附件已嵌入 PDF 并通过回读，尚未在 PDF 阅读器中验证打开'
     : ' 项附件已写入目标归档并可由 NoteDesk 回读，目标客户端页面内的原生附件显示尚未验证'));
   if (readback.pdfBackgroundReferencePages) details.push('回读确认 '+readback.pdfBackgroundReferencePages.length+' 页有有效的 PDF 底图引用');
-  const outlines=readback.convertedPathComparison;
-  if (outlines) details.push('按导出计划核对 '+outlines.matchedRecords+' 条轮廓笔迹的 '+outlines.comparedPoints+' 个采样点');
+  const paths=readback.convertedPathComparison;
+  if (paths) details.push('按导出计划核对 '+paths.matchedRecords+' 条转换笔迹的 '+paths.comparedPoints+
+    ' 个采样点，其中 '+paths.comparedColorRecords+' 条核对了颜色和透明度');
   const comparison=readback.strokeComparison;
   if (comparison?.comparedPoints) {
     const formatDelta=value=>value>0 && value<0.000001?'<0.000001':String(Number(value.toFixed(6)));
