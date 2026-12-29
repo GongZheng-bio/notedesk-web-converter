@@ -23,7 +23,7 @@ button:disabled { cursor: default; opacity: .5; }
 .notice a { color: #2454c2; text-underline-offset: 3px; }
 .notice p { margin: 5px 0 0; }
 .section-label { margin: 0 0 12px; font-size: 15px; font-weight: 650; }
-.targets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
+.targets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
 .target {
   position: relative; display: grid; justify-items: center; align-content: center; gap: 9px;
   min-width: 0; min-height: 122px; padding: 14px 6px; border: 1px solid #dde3eb; border-radius: 14px; background: #fff;
@@ -59,6 +59,7 @@ button:disabled { cursor: default; opacity: .5; }
 .photo-option { display: flex; align-items: flex-start; gap: 8px; margin-top: 16px; font-size: 14px; }
 .photo-option input { margin-top: 4px; }
 .photo-option small { display: block; margin-top: 3px; color: #586579; font-size: 12px; }
+#onenote-option:not([hidden]) { display: grid; gap: 6px; margin-bottom: 12px; }
 .download:hover, .text-button:hover, .file-row > button:hover { text-decoration: underline; }
 .actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 20px; }
 .primary { min-height: 46px; padding: 0 20px; border: 0; border-radius: 9px; background: #245ee5; color: #fff; font-weight: 650; }
@@ -78,7 +79,6 @@ dialog p { color: #586579; font-size: 14px; }
   .shell { width: calc(100% - 32px); padding-top: 36px; }
   .topbar { margin-bottom: 26px; }
   .targets { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
-  .target[data-format="hinote"] { grid-column: 1 / -1; }
   .target { min-height: 100px; padding: 9px; }
   .file-row { flex-wrap: wrap; gap: 4px 10px; }
   .file-meta { flex: 0 0 100%; }

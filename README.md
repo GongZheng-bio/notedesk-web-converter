@@ -1,14 +1,14 @@
-# NoteDesk 笔记转换器｜MarginNote、Goodnotes、Notability、自由笔记、华为笔记与 PDF 互转
+# NoteDesk 笔记转换器｜OneNote、Goodnotes、Notability 等笔记与 PDF 互转
 
 **简体中文** · [English](./README.en.md)
 
 [**免费打开笔记转换器**](https://gongzheng-bio.github.io/notedesk-web-converter/)
 
-想把 MarginNote、华为笔记、Goodnotes、Notability 或自由笔记互相转换，或批量导出为 PDF？NoteDesk 可以在浏览器里直接转换，笔记文件留在你的设备上，不会上传。
+在浏览器里批量转换 OneNote、MarginNote、华为笔记、Goodnotes、Notability、自由笔记、StarNote 和 PDF。笔记文件留在你的设备上。
 
 ## 支持的格式
 
-以下七种格式均可导入和导出。华为笔记、MarginNote 和 StarNote 导出属于实验功能。大文件建议在电脑上逐个转换，完成后及时下载。可处理的文件大小取决于设备内存和文件内容。笔记解压和 ZIP 打包仍有 256 MB 的限制。
+以下格式均可导入和导出。OneNote、华为笔记、MarginNote 和 StarNote 导出属于实验功能。大文件建议在电脑上逐个转换，完成后及时下载。可处理的文件大小取决于设备内存和文件内容。笔记解压和 ZIP 打包仍有 256 MB 的限制。
 
 | 格式 | 文件扩展名 |
 | --- | --- |
@@ -19,8 +19,18 @@
 | PDF | `.pdf` |
 | MarginNote（实验） | `.marginpkg` |
 | <img src="./src/icons/starnote.png" width="20" alt=""> StarNote（实验） | `.note` |
+| <img src="./src/icons/onenote.png" width="20" alt=""> OneNote（实验导出） | `.one`（导入和导出）、`.onepkg`（导入） |
 
-### 转换方向与验证状态
+### OneNote 转换
+
+- **从 OneNote 转出**。添加 `.one` 分区或单卷 `.onepkg` 笔记本包，再选择目标格式。表格拆成文字和线条，公式转成文字。
+- **转入 OneNote**。选择「OneNote（实验）」，添加要转换的文件，再选择一个新建空白 OneNote 分区的 `.one` 文件作为模板。下载后，在 Mac OneNote 用「文件 → 打开分区」选中生成的 `原文件名-OneNote.one`。分区以只读方式打开，可将页面复制到自己的可编辑分区。
+
+支持的笔迹、文本和图片作为独立对象写入。PDF 底纸渲染为背景图片，填色以独立墨迹近似，部分曲线保留为描边墨迹。附件和录音暂不随实验性分区导出。含无法确认外观的 Goodnotes 胶带时，需要添加同一本笔记导出的配套 PDF。
+
+24 页 Goodnotes 原生样本已在浏览器完成双向转换及文件回读，Mac OneNote 的分区列表显示了全部 24 页。填色颜色、擦除和保存重开尚未达到 1:1 验收。OneNote 图标取自 [Microsoft OneNote macOS 应用](https://apps.apple.com/us/app/microsoft-onenote/id784801555)。
+
+### 其他七种格式的转换方向与验证状态
 
 | 输入 ↓ / 输出 → | Goodnotes | 自由笔记 | Notability | 华为笔记 | MarginNote | PDF | StarNote |
 | --- | --- | --- | --- | --- | --- | --- | --- |

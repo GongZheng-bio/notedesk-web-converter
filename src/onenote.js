@@ -545,7 +545,7 @@ export function readOneNotePage(space,root,files,model,pageNumber) {
   return page;
 }
 
-export function importOneNote(bytes,name='OneNote') {
+export function importOneNote(bytes,name='OneNote',{includeStoredPageSize=false}={}) {
   const {root,spaces,files}=readStore(bytes),pages=[],model={warnings:[],sourceObjectAudit:[]};
   const section=root.objects.get(root.roots.get(1));
   const order=(section?.props()[CHILD]??[]).flatMap(key=>root.objects.get(key)?.props()[7523]??[]);
@@ -554,6 +554,10 @@ export function importOneNote(bytes,name='OneNote') {
     if(!space) throw Error('OneNote 分区缺少页面');
     for(const object of space.objects.values()) if(object.type===PAGE) {
       const page=readOneNotePage(space,object,files,model,pages.length+1);
+      if(includeStoredPageSize) {
+        const properties=object.props();
+        page.storedPageSize=[7169,7170].map(key=>finiteFloat(properties[key])*36);
+      }
       const meta=space.objects.get(space.roots.get(2));
       const title=utf16Value(meta?.props()[7411]).trim() || utf16Value(object.props()[7484]).trim();
       if(title) page.title=title;

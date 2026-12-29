@@ -1,14 +1,14 @@
-# NoteDesk — MarginNote, Goodnotes, Notability, FreeNotes, StarNote, Huawei Notes & PDF Converter
+# NoteDesk — OneNote, Goodnotes, Notability and PDF Converter
 
 **English** · [简体中文](./README.md)
 
 [**Open the free note converter**](https://gongzheng-bio.github.io/notedesk-web-converter/?lang=en)
 
-Move MarginNote, Huawei Notes, Goodnotes, Notability, FreeNotes or StarNote notebooks between formats, or export them to PDF. NoteDesk converts multiple files in your browser. Your notes stay on your device.
+Convert OneNote, MarginNote, Huawei Notes, Goodnotes, Notability, FreeNotes, StarNote and PDF files in your browser. Your notes stay on your device.
 
 ## Supported formats
 
-Each of these seven formats can be used as input or output. StarNote, Huawei Notes and MarginNote export are experimental. For large files, convert one at a time on a computer and download each result promptly. File capacity depends on available memory and content. Unpacking notebooks and creating ZIP archives are still subject to a 256 MB limit.
+Each format can be used as input or output. OneNote, StarNote, Huawei Notes and MarginNote export are experimental. For large files, convert one at a time on a computer and download each result promptly. File capacity depends on available memory and content. Unpacking notebooks and creating ZIP archives are still subject to a 256 MB limit.
 
 | Format | File extension |
 | --- | --- |
@@ -19,6 +19,16 @@ Each of these seven formats can be used as input or output. StarNote, Huawei Not
 | <img src="./src/icons/hinote.png" width="20" alt=""> Huawei Notes (华为笔记) | `.hinote` |
 | PDF | `.pdf` |
 | MarginNote (experimental) | `.marginpkg` |
+| <img src="./src/icons/onenote.png" width="20" alt=""> OneNote (experimental export) | `.one` (input and output), `.onepkg` (input) |
+
+## OneNote
+
+- **Convert from OneNote.** Add a `.one` section or a single-volume `.onepkg` notebook, then choose an output format. Tables are converted to text and lines. Equations become text.
+- **Convert to OneNote.** Choose **OneNote (experimental)**, add your source files, and choose a `.one` template from a newly created blank section. Download the `-OneNote.one` file and use **File → Open Section** in OneNote for Mac. The section opens read-only. Copy pages into an editable section to make changes.
+
+Supported ink, text and pictures are written as separate objects. PDF paper becomes a background image. Fills are approximated as separate ink strokes, and some curves are kept as outline ink. Experimental section export currently omits attachments and recordings. When NoteDesk cannot determine how Goodnotes tape looks, add a companion PDF exported from the same notebook.
+
+A 24-page native Goodnotes notebook converted in both directions in the browser and passed file readback. OneNote for Mac showed all 24 pages in the section list. Fill color, erasing, and saving and reopening still need verification for 1:1 fidelity. The icon comes from the [Microsoft OneNote macOS app](https://apps.apple.com/us/app/microsoft-onenote/id784801555).
 
 ## StarNote (.note)
 

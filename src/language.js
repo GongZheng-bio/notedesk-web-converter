@@ -7,6 +7,7 @@ const phrases = new Map(Object.entries({
   '检测到多个 Goodnotes 笔记目录，请分别导出每本笔记后再转换。':'Multiple Goodnotes folders found. Export each notebook separately and try again.',
   '未找到完整的 Goodnotes 页面索引，请从 Goodnotes 重新导出单本 .goodnotes 文件。':'Missing Goodnotes page indexes. Export a single notebook from Goodnotes as a .goodnotes file and try again.',
   'OneNote（实验） · 待转换':'OneNote (experimental) · Ready',
+  '请添加空白 OneNote .one 分区模板':'Choose a blank OneNote .one section template',
   '华为笔记 · 待转换':'Huawei Notes · Ready',
   '华为文字的字体和换行可能变化':'Fonts and wrapping may change.',
   '喷枪、铅笔或特殊笔刷以近似笔迹呈现':'Airbrush, pencil and special brushes are approximated.',

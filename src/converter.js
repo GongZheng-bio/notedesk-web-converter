@@ -13,7 +13,7 @@ import {insertBlanks} from './margin-layout.js';
 import {importStarNote} from './starnote.js';
 import {exportStarNote,starNoteTextAppearanceIssues} from './starnote-export.js';
 import {importOneNote,importOneNotePackage} from './onenote.js';
-import {analyzeOneNoteExport} from './onenote-export.js';
+import {analyzeOneNoteExport,exportOneNoteSectionCandidate} from './onenote-export.js';
 export {exportOneNote,exportOneNoteInPlace,exportOneNotePackage,exportOneNotePackageInPlace,appendOneNoteText,appendOneNoteTexts,appendOneNoteStrokes,appendOneNoteModelObjects,analyzeOneNoteExport,inspectOneNotePageTrees,inspectOneNoteWritePlan,inspectOneNoteRevisionWritePlan,inspectOneNoteStorageLayout,inspectOneNoteTextEdit,reviseOneNoteText,verifyPreservedOneNote,verifyPreservedOneNotePackage} from './onenote-export.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {sourceKind, targets, supportsNoteAudio} from './formats.js';
@@ -22,6 +22,7 @@ const adapters = {hinote: [importHiNote,exportHiNote], freenotes: [importFreeNot
 export {formats, inputFormats, preferredTarget, sourceKind, targets, outputName, formatCapabilities} from './formats.js';
 
 async function readExportedModel(bytes,target,name,cardRecords,reuseErasure,reuseRecordingFiles) {
+  if (target==='onenote') return importOneNote(bytes,name,{includeStoredPageSize:true});
   if (target==='pdf') {
     const pdf=await readPdf(bytes);
     return documentModel(name,pdf.getPages().map((page,index)=>sheet(pageSize(page),{pdf,index})));
@@ -42,6 +43,7 @@ async function readExportedModel(bytes,target,name,cardRecords,reuseErasure,reus
 function verifyPdfBackgroundMappings(model,restored,backgrounds,readbackMappings,target,objectEncoding,pdfResources) {
   const originalPdfVerifiedPages=[];
   const packagedPdfVerifiedPages=[];
+  if (target==='onenote') return {originalPdfVerifiedPages,packagedPdfVerifiedPages};
   const objectIssues=[];
   const comparedResources=new Map();
   const expectedBackgroundPages=new Set();
@@ -219,16 +221,19 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     }
     verifiedRecordings++;
   }
-  const pages=restored.pages.map(page=>page.size);
+  const pages=restored.pages.map(page=>target==='onenote'?page.storedPageSize:page.size);
   const expected=(model.pageOrder??model.pages.map((_,index)=>index+1)).map(page=>model.pages[page-1].size);
   if (pages.length!==expected.length) throw Error('导出回读页数不一致，预期 '+expected.length+' 页，实际 '+pages.length+' 页');
   const mismatches=[];
   for (let index=0;index<expected.length;index++) {
-    if (expected[index].some((value,axis)=>Math.abs(value-pages[index][axis])>0.02)) {
+    if (expected[index].some((value,axis)=>!Number.isFinite(pages[index][axis]) || Math.abs(value-pages[index][axis])>0.02)) {
       mismatches.push({page:index+1,expected:expected[index],actual:pages[index]});
     }
   }
   if (mismatches.length) throw Object.assign(Error('导出回读页面尺寸不一致'),{pageMismatches:mismatches});
+  const oneNoteCanvasExpansion=target==='onenote' ? restored.pages.flatMap(({size,storedPageSize},index)=>
+    size.some((value,axis)=>value-storedPageSize[axis]>0.02)
+      ? [{page:index+1,storedSize:storedPageSize,importCanvasSize:size}] : []) : [];
   const originalStandalonePdf=target==='pdf' && reusableOriginalPdf(pdfExportModel);
   if (originalStandalonePdf && !sameBytes(bytes,originalStandalonePdf)) {
     throw Error('导出回读与原始 PDF 字节不一致');
@@ -273,11 +278,19 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     if (expectsPdfDrawing(item)) backgroundDrawingPages.add(trace.page);
   }
   const verifiedPdfBackgroundPages=new Map();
+  const oneNoteBackgroundImagePages=[];
   // A standalone PDF has no separate background reference to verify.
   for (const [index,page] of (target==='pdf'?[]:restored.pages).entries()) {
     const sourcePage=model.pageOrder?.[index]??index+1;
     const expectedBackground=Boolean(model.pages[sourcePage-1].paper?.pdf || generatedBackgroundPages.has(index+1) ||
       backgroundObjectPages.has(index+1));
+    if (target==='onenote') {
+      const expectedImages=(model.pages[sourcePage-1].backgroundImages?.length??0)+Number(expectedBackground);
+      if ((page.backgroundImages?.length??0)<expectedImages) {
+        missingBackgrounds.push({page:index+1,sourcePage,type:'OneNote 底图',reason:'导出回读缺少背景图片'});
+      } else if (expectedImages) oneNoteBackgroundImagePages.push(index+1);
+      continue;
+    }
     const paper=page.paper;
     if (paper?.pdf && Number.isInteger(paper.index) && paper.index>=0 && paper.index<paper.pdf.getPageCount()) {
       if (expectedBackground) {
@@ -288,7 +301,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       missingBackgrounds.push({page:index+1,sourcePage,type:'PDF 底图',reason:'导出回读缺少有效的 PDF 底图页引用'});
     }
   }
-  if (missingBackgrounds.length) throw Object.assign(Error('导出回读缺少 PDF 底图'),{objectIssues:missingBackgrounds});
+  if (missingBackgrounds.length) throw Object.assign(Error(target==='onenote'?'导出回读缺少 OneNote 背景图片':'导出回读缺少 PDF 底图'),
+    {objectIssues:missingBackgrounds});
   const {originalPdfVerifiedPages,packagedPdfVerifiedPages}=verifyPdfBackgroundMappings(
     model,restored,pdfBackgrounds,verifiedPdfBackgroundPages,target,objectEncoding,pdfResources);
   const blankBackgrounds=restored.pages.flatMap((page,index)=>{
@@ -684,6 +698,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   return {status:'passed',format:target,pages:pages.length,pageSizes:pages,matchedStrokeRecords:trackedStrokes.length,
     ...(verifiedNativeBrushRecords ? {verifiedNativeBrushRecords} : {}),
     ...(backgroundPages.length ? {pdfBackgroundReferencePages:backgroundPages} : {}),
+    ...(oneNoteBackgroundImagePages.length ? {oneNoteBackgroundImagePages} : {}),
+    ...(oneNoteCanvasExpansion.length ? {oneNoteCanvasExpansion} : {}),
     ...(verifiedPdfBackgroundPages.size ? {pdfBackgroundMappings:[...verifiedPdfBackgroundPages.values()]} : {}),
     ...(originalPdfVerifiedPages.length ? {originalPdfVerifiedPages} : {}),
     ...(originalStandalonePdf ? {originalPdfBytesVerified:true} : {}),
@@ -731,7 +747,7 @@ export function describeEmbeddedFiles(model,recordingEncoding=[],embeddedFileEnc
 export async function convert(file, target, options) {
   const state={source:sourceKind(file.name),target};
   try {
-    if(target==='onenote')throw Error('OneNote 仅支持显式调用实验性对象追加 API，通用转换和其他笔记格式写入尚未开放');
+    if(target==='onenote' && options?.experimentalOneNote!==true) throw Error('请显式启用 OneNote 实验性分区导出');
     return await runConversion(file,target,options,state);
   }
   catch (error) {
@@ -843,7 +859,8 @@ async function runConversion(file,target,options,state) {
   if (await shouldInspectNote(file, source)) source=await identifyNoteArchive(file);
   state.source=source;
   const sameFormat=options?.roundTrip===true && source===target && (source==='pdf' || Object.hasOwn(adapters,source));
-  if (!source || (!sameFormat && !targets(source).includes(target))) throw Error('暂不支持此转换方向');
+  if (!source || (!sameFormat && !targets(source,options).includes(target))) throw Error('暂不支持此转换方向');
+  if (target==='onenote' && !options.oneNoteTemplate?.size) throw Error('请添加空白 OneNote .one 分区模板');
   const dot = file.name.lastIndexOf('.');
   const name = dot > 0 ? file.name.slice(0,dot) : file.name;
   let model;
@@ -1047,7 +1064,16 @@ async function runConversion(file,target,options,state) {
   else if(target==='goodnotes' && sameFormat) exportOptions={...options,reuseSourceTape:true};
   else if(['hinote','starnote','goodnotes'].includes(target) ||
     (target==='freenotes' && ['goodnotes','starnote'].includes(source))) exportOptions=options;
-  const output=target==='pdf' ? await makePdfWithLinkReport(model,model.pageOrder,{verifyPages:true}) : await adapters[target][1](model,exportOptions);
+  let output;
+  if (target==='onenote') {
+    const blank=new Uint8Array(await options.oneNoteTemplate.arrayBuffer());
+    const {bytes,report}=await exportOneNoteSectionCandidate(model,{
+      blank,renderPaper:options.renderOneNotePaper,experimentalShapes:true,experimentalFillInk:true,
+    });
+    output={bytes,oneNoteEncoding:report,flattenedObjects:0};
+  } else {
+    output=target==='pdf' ? await makePdfWithLinkReport(model,model.pageOrder,{verifyPages:true}) : await adapters[target][1](model,exportOptions);
+  }
   const appearancePages=output.appearancePages??model.appearancePages;
   const replacedPages=new Set(appearancePages?.map(({page})=>page));
   const sourceAnnotations=new Map(model.appearanceSourceAnnotations);
@@ -1064,7 +1090,7 @@ async function runConversion(file,target,options,state) {
     ...(output.nativeCards===undefined ? {} : {card:output.nativeCards}),
     ...(output.nativeTags ? {tag:output.nativeTags} : {}),
     ...(['starnote','goodnotes'].includes(target) && output.nativeTapes ? {tape:output.nativeTapes} : {})};
-  const nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
+  let nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
   state.nativeObjects={...native,total:nativeTotal};
   const appearanceObjectCountKnown=appearancePages?.every(page=>page.objectCountKnown!==false &&
     Number.isFinite(page.flattenedObjects))??true;
@@ -1177,6 +1203,10 @@ async function runConversion(file,target,options,state) {
   const readback=await verifyExportReadback(output.bytes??output,target,name,traceModel,objectEncoding,pdfBackgrounds,
     output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources??new Map(),model,output.pdfPageRecords,output.pathPlans);
   delete state.readbackVerification;
+  if (output.oneNoteEncoding) {
+    Object.assign(native,readback.readbackObjectKinds);
+    nativeTotal=Object.values(native).reduce((sum,n)=>sum+n,0);
+  }
   const objectEncodingSummary=objectEncoding?.reduce((counts,{modelKind,targetObjects})=>{
     if (targetObjects.length) counts.sourceObjectsWithNativeRecords++;
     if (targetObjects.length>1) counts.sourceObjectsSplitIntoNativeRecords++;
@@ -1202,6 +1232,7 @@ async function runConversion(file,target,options,state) {
   const report={version:1,status:'exported',...state,
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
     ...(output.nativeCards===undefined?{}:{nativeCards:output.nativeCards}),
+    ...(output.oneNoteEncoding?{oneNoteEncoding:output.oneNoteEncoding}:{}),
     objectEncoding:documentedObjectEncoding,encodedObjects,pdfBackgroundObjects:flattened,partlyFlattenedObjects,
     ...(objectEncodingSummary ? {objectEncodingSummary} : {}),
     ...(appearancePages ? {appearancePages,companionPdfVerification:{

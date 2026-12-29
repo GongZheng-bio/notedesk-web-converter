@@ -6,28 +6,30 @@ export const supportsNoteAudio = (kind,target='note') => target==='note'
   ? ['freenotes','hinote','starnote','onenote'].includes(kind)
   : target==='freenotes' && ['note','hinote','starnote','onenote'].includes(kind);
 export const preferredTarget = {onenote:'goodnotes', hinote:'goodnotes', pdf: 'goodnotes', goodnotes: 'note', note: 'goodnotes', freenotes: 'goodnotes', marginpkg:'goodnotes',starnote:'goodnotes'};
-export function defaultTarget(kind, selectedTarget) {
+export function defaultTarget(kind, selectedTarget, options) {
   if (!kind) return '';
   const target = selectedTarget ?? preferredTarget[kind];
-  return targets(kind).includes(target) ? target : '';
+  return targets(kind,options).includes(target) ? target : '';
 }
 export function sourceKind(name) {
   const extension = name.split('.').pop().toLowerCase();
   return name.includes('.') && ['one','onepkg'].includes(extension) ? 'onenote' : name.includes('.') && extension!=='note' && Object.hasOwn(formats, extension) ? extension : null;
 }
-export function targets(kind) { return Object.keys(formats).filter(target => target !== kind); }
+export function targets(kind,{experimentalOneNote=false}={}) {
+  return Object.keys(experimentalOneNote ? inputFormats : formats).filter(target => target !== kind);
+}
 
 export const formatCapabilities = Object.freeze({
   onenote: Object.freeze({import:true,export:false,nativeRoundTrip:false,editableModel:true,experimental:true,
     nativeTextAppend:true,nativeInkAppend:true,nativeImages:false,nativeDelete:false,
-    nativePageCreation:false,packageWrite:false,clientVerified:false}),
+    nativePageCreation:false,packageWrite:false,clientVerified:false,experimentalSectionExport:true}),
 });
 
 export function outputName(name, target, used) {
   const dot = name.lastIndexOf('.');
   const base = ((dot > 0 ? name.slice(0,dot) : name).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').trim().replace(/[. ]+$/,'') || '笔记');
-  const extension = target === 'starnote' ? 'note' : target;
-  const label = target === 'starnote' ? 'StarNote' : target === 'note' ? 'Notability' : null;
+  const extension = target === 'starnote' ? 'note' : target === 'onenote' ? 'one' : target;
+  const label = target === 'starnote' ? 'StarNote' : target === 'note' ? 'Notability' : target === 'onenote' ? 'OneNote' : null;
   const stem = label ? `${base}-${label}` : base;
   let output = stem + '.' + extension;
   for (let n=2; used.has(output.toLowerCase()); n++) output = stem + ' (' + n + ').' + extension;

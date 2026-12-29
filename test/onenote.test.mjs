@@ -9,14 +9,19 @@ import {zipStore} from '../src/archive.js';
 const oneNoteSample=process.env.ONENOTE_SAMPLE ? await readFile(process.env.ONENOTE_SAMPLE) : null;
 const complexOneNoteSample=process.env.ONENOTE_COMPLEX_SAMPLE ? await readFile(process.env.ONENOTE_COMPLEX_SAMPLE) : null;
 
-test('OneNote input is distinct from writable target formats',()=>{
+test('OneNote section export is an opt-in target with its own filename',async()=>{
+  const {outputName}=await import('../src/formats.js');
   assert.equal(sourceKind('sample.one'),'onenote');
   assert.equal(sourceKind('notebook.onepkg'),'onenote');
   assert.ok(!targets('onenote').includes('onenote'));
   assert.ok(targets('onenote').includes('goodnotes'));
+  assert.ok(!targets('goodnotes').includes('onenote'));
+  assert.ok(targets('goodnotes',{experimentalOneNote:true}).includes('onenote'));
+  assert.ok(!targets('onenote',{experimentalOneNote:true}).includes('onenote'));
+  assert.equal(outputName('sample.goodnotes','onenote',new Set()),'sample-OneNote.one');
   assert.deepEqual(formatCapabilities.onenote,{import:true,export:false,nativeRoundTrip:false,editableModel:true,
     experimental:true,nativeTextAppend:true,nativeInkAppend:true,nativeImages:false,nativeDelete:false,
-    nativePageCreation:false,packageWrite:false,clientVerified:false});
+    nativePageCreation:false,packageWrite:false,clientVerified:false,experimentalSectionExport:true});
 });
 
 test('OneNote page traversal preserves known containers and identifies unknown children',async()=>{
@@ -1295,6 +1300,24 @@ test('OneStore transaction commit matches the native first transaction',()=>{
 });
 
 const standaloneSchema=process.env.ONENOTE_BLANK_SCHEMA ? await readFile(process.env.ONENOTE_BLANK_SCHEMA) : null;
+
+test('converter exports and rereads an opt-in OneNote section',{skip:!standaloneSchema},async()=>{
+  const {convert}=await import('../src/converter.js');
+  const {PDFDocument}=await import('../src/vendor/pdf-lib.mjs');
+  const pdf=await PDFDocument.create();
+  pdf.addPage([28,18]);
+  const file=new File([await pdf.save()],'source.pdf');
+  await assert.rejects(convert(file,'onenote'),/显式启用/);
+  await assert.rejects(convert(file,'onenote',{experimentalOneNote:true}),/空白 OneNote/);
+  const {report}=await convert(file,'onenote',{
+    experimentalOneNote:true,
+    oneNoteTemplate:new File([standaloneSchema],'blank.one'),
+    renderOneNotePaper:async()=>Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABwAAAASCAAAAABtbOE4AAAADklEQVR4nGNgGAWjAAQAAgoAAcb156UAAAAASUVORK5CYII=','base64'),
+  });
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.equal(report.readbackVerification.pages,1);
+  assert.equal(report.oneNoteEncoding.paperEncoding[0].method,'background-image');
+});
 test('standalone OneNote preserves attachment bytes and page association',{skip:!standaloneSchema},async()=>{
   const {writeOneNoteSectionCandidate}=await import('../src/onenote-section.js');
   const {importOneNote}=await import('../src/onenote.js');

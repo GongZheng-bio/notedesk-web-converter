@@ -5,6 +5,8 @@ import {inputFormats as formats, inputExtensions, supportsNoteAudio, defaultTarg
 
 const $ = id => document.getElementById(id);
 const input = $('file-input'), drop = $('dropzone'), items = $('items');
+const oneNoteTemplate = $('onenote-template');
+const targetOptions = {experimentalOneNote:true};
 const appearanceFiles = $('appearance-files');
 const nativeTape = $('native-tape');
 const noteAudio = $('note-audio');
@@ -56,7 +58,7 @@ const aria = [...document.querySelectorAll('[data-en-label]')].map(node => ({nod
 function labelRow(row) {
   row.select.setAttribute('aria-label', en ? 'Output format for ' + row.file.name : row.file.name + ' 的目标格式');
   for (const option of row.select.options) {
-      option.text = option.value ? (en && option.value==='hinote' ? 'Huawei Notes (beta)' : en && option.value==='freenotes' ? 'FreeNotes' : en && option.value==='marginpkg' ? 'MarginNote (experimental)' : en && option.value==='starnote' ? 'StarNote (experimental)' : en && option.value==='note' ? 'Notability' : formats[option.value])
+      option.text = option.value ? (en && option.value==='onenote' ? 'OneNote (experimental)' : en && option.value==='hinote' ? 'Huawei Notes (beta)' : en && option.value==='freenotes' ? 'FreeNotes' : en && option.value==='marginpkg' ? 'MarginNote (experimental)' : en && option.value==='starnote' ? 'StarNote (experimental)' : en && option.value==='note' ? 'Notability' : formats[option.value])
       : row.kind ? (en ? 'Skip' : '无需转换') : (en ? 'Unavailable' : '无可用目标');
   }
   row.remove.textContent = en ? 'Remove' : '移除';
@@ -115,7 +117,7 @@ function chooseDestination(target) {
     button.setAttribute('aria-pressed', String(button.dataset.format === target));
   }
   for (const row of queue) {
-    if (row.kind) setRowTarget(row, defaultTarget(row.kind, target));
+    if (row.kind) setRowTarget(row, defaultTarget(row.kind, target,targetOptions));
   }
   showStatus('');
   updateActions();
@@ -124,10 +126,21 @@ function chooseDestination(target) {
 // A mixed queue uses each source's default until the user chooses a batch override.
 let hiNoteOverride;
 editableHiNote.addEventListener('change',()=>{hiNoteOverride=editableHiNote.checked;});
+oneNoteTemplate.addEventListener('change',()=>{
+  for (const row of queue.filter(row=>row.target==='onenote')) {
+    release(row);
+    updateRow(row,formats[row.kind]+' · 待转换');
+  }
+  updateActions();
+});
 function updateActions() {
   $('queue').hidden = queue.length === 0;
   $('starnote-export-hint').hidden = !queue.some(row => row.target === 'starnote');
-  $('convert').disabled = batchBusy || !queue.some(row => row.target && !row.result);
+  const needsOneNoteTemplate=queue.some(row=>row.target==='onenote' && !row.result);
+  $('onenote-option').hidden=!queue.some(row=>row.target==='onenote');
+  oneNoteTemplate.disabled=batchBusy;
+  $('convert').disabled = batchBusy || (needsOneNoteTemplate && !oneNoteTemplate.files.length) ||
+    !queue.some(row => row.target && !row.result);
   $('cancel').hidden = !batchBusy;
   $('download-all').hidden = completed().length < 2;
   $('download-all').disabled = batchBusy;
@@ -195,7 +208,7 @@ async function append(files) {
       try {kind=await identifyNoteArchive(file);}
       catch (error) {kind=null; recognitionError=error.message;}
     }
-    const candidates=kind?targets(kind):[];
+    const candidates=kind?targets(kind,targetOptions):[];
     const node = element('li', '', 'file-row');
     const details = element('div', '', 'file-meta');
     const name = element('strong', file.name);
@@ -210,7 +223,7 @@ async function append(files) {
     remove.type = 'button';
     const reportLink = element('a', '报告', 'download');
     const download = element('a', '下载', 'download');
-    select.value = defaultTarget(kind, selectedTarget);
+    select.value = defaultTarget(kind, selectedTarget,targetOptions);
     const row = {file, kind, select, remove, download, reportLink, status, target:select.value, result:null};
     if (['freenotes','goodnotes','starnote','note','marginpkg'].includes(kind)) {
       const label=element('label','');
@@ -262,7 +275,7 @@ async function append(files) {
   updateActions();
 }
 function workerTask(payload) {
-  const worker = new Worker(new URL('./worker.js?v=9', import.meta.url), {type:'module'});
+  const worker = new Worker(new URL('./worker.js?v=10', import.meta.url), {type:'module'});
   return new Promise((resolve, reject) => {
     const finish = (action, value) => {
       worker.terminate();
@@ -309,10 +322,13 @@ $('convert').addEventListener('click', async () => {
     showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
     updateRow(row, '转换中…');
     try {
-      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.appearanceInput && !row.appearanceInput.hidden ? row.appearancePdf.files[0] : undefined,preserveAllPdfPages:row.preserveAllPdfPages?.checked===true && Boolean(row.appearancePdf.files.length),recoverErasedInk:row.recoverErasedInk?.checked===true,editableHiNote:hiNoteOverride,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      const oneNoteOptions=row.target==='onenote'
+        ? {...targetOptions,oneNoteTemplate:oneNoteTemplate.files[0]} : {};
+      const result = await workerTask({file:row.file, target:row.target, options:{...oneNoteOptions,appearancePdf:row.appearanceInput && !row.appearanceInput.hidden ? row.appearancePdf.files[0] : undefined,preserveAllPdfPages:row.preserveAllPdfPages?.checked===true && Boolean(row.appearancePdf.files.length),recoverErasedInk:row.recoverErasedInk?.checked===true,editableHiNote:hiNoteOverride,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
       if (run !== generation) return;
       const name = outputName(row.file.name, row.target, used);
-      const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});
+      const mime=row.target==='pdf' ? 'application/pdf' : row.target==='onenote' ? 'application/onenote' : 'application/zip';
+      const blob = new Blob([result.bytes], {type:mime});
       row.result = {name, url:URL.createObjectURL(blob), blob};
       attachReport(row,result.report);
       const appCheck = en ? 'Target-app visual and editing checks: not performed' : '目标软件视觉及编辑实测：未进行';
