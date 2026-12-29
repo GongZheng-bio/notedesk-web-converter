@@ -49,7 +49,11 @@ function annotationPaths(d,box,rotation,geometryOnly=false) {
   const c=get(d,'C')?numbers(get(d,'C')):[0];
   check([1,3].includes(c.length)&&c.every(n=>n>=0&&n<=1));
   const color=hex(c.length===1?[c[0],c[0],c[0]]:c);
-  if(type==='/Ink') return inkPaths().map(ink);
+  // A straight Ink annotation without an appearance uses a flat-ended line
+  // in our PDF readback renderer. Preserve that convention through exports.
+  if(type==='/Ink') return inkPaths().map(points=>({
+    ...ink(points),...(points.length===2 ? {pdfButtStroke:true} : {}),
+  }));
   function ink(points) { return stroke(points,points.map(()=>width),color,opacity); }
   if(type==='/Line') {
     const points=path(get(d,'L'));
@@ -79,18 +83,32 @@ function pathKey(points) {
   return forward<reverse?forward:reverse;
 }
 
+function annotationBounds(dict,{width,height},rotation) {
+  try {
+    const values=numbers(get(dict,'Rect'));
+    if (values.length!==4 || !values.every(Number.isFinite)) return null;
+    const [x,y,u,v]=values;
+    const display=([px,py])=>rotation===90 ? [py,px] : rotation===180 ? [width-px,py] :
+      rotation===270 ? [height-py,width-px] : [px,height-py];
+    return paintBounds({points:[display([x,y]),display([u,v])],width:0.25});
+  } catch { return null; }
+}
+
 // Parse annotations separately. A failed content stream must never consume
 // annotations or use byte offset zero as a placeholder for their paint commands.
 function liftAnnotations(pdf,page,capacity,contentInk,coincident) {
   const list=page.node.Annots();
-  if(!list?.size()||list.size()>5000) return [];
+  if(!list?.size()) return {items:[],retainedBounds:[]};
+  if(list.size()>5000) return null;
   const box=page.getMediaBox(),crop=page.getCropBox(),rotation=(page.getRotation().angle%360+360)%360;
   check([0,90,180,270].includes(rotation)&&!get(page.node,'UserUnit')&&!box.x&&!box.y&&!crop.x&&!crop.y&&crop.width===box.width&&crop.height===box.height);
-  const items=[],remaining=[];
+  const planned=[];
   let budget=100000, geometryBudget=200000;
+  let count=0;
   for(const ref of list.asArray()) {
+    const dict=pdf.context.lookup(ref);
+    const bounds=annotationBounds(dict,box,rotation);
     try {
-      const dict=pdf.context.lookup(ref);
       if(contentInk.size && String(get(dict,'Subtype'))==='/Ink') {
         const paths=annotationPaths(dict,box,rotation,true);
         geometryBudget-=paths.reduce((sum,path)=>sum+path.length,0);
@@ -98,19 +116,39 @@ function liftAnnotations(pdf,page,capacity,contentInk,coincident) {
         const matches=paths.map(pathKey).filter(key=>contentInk.has(key));
         if(matches.length) {
           for(const key of matches) coincident.add(key);
-          remaining.push(ref);
+          planned.push({ref,bounds});
           continue;
         }
       }
-      check(budget>0&&items.length<capacity);
+      check(budget>0&&count<capacity);
       const paths=annotationPaths(dict,box,rotation);
       budget-=paths.reduce((sum,p)=>sum+p.points.length,0);
-      check(budget>=0&&items.length+paths.length<=capacity);
-      items.push(...paths);
-    } catch { remaining.push(ref); }
+      check(budget>=0&&count+paths.length<=capacity);
+      count+=paths.length;
+      // A malformed Rect can understate the bounds of the reconstructed ink.
+      // Include the extracted path extents, or keep unknown bounds conservative.
+      const pathBounds=paths.map(paintBounds);
+      const paint=bounds && pathBounds.every(Boolean) ? pathBounds.reduce((combined,current)=>
+        combined.map((value,axis)=>axis<2?Math.min(value,current[axis]):Math.max(value,current[axis])),bounds) : null;
+      planned.push({ref,bounds:paint,paths});
+    } catch { planned.push({ref,bounds}); }
   }
-  if(items.length) page.node.set(name('Annots'),pdf.context.obj(remaining));
-  return items;
+  const retainedBounds=[];
+  let hasOverlap=false, comparisons=100000;
+  for (let i=planned.length-1;i>=0;i--) {
+    const entry=planned[i];
+    comparisons-=retainedBounds.length;
+    if (comparisons<0) return null;
+    const overlaps=entry.paths && retainedBounds.some(bounds=>mayOverlap(entry.bounds,bounds));
+    if (!entry.paths || overlaps) {
+      if (overlaps) hasOverlap=true;
+      delete entry.paths;
+      retainedBounds.push(entry.bounds);
+    }
+  }
+  const items=planned.flatMap(entry=>entry.paths??[]);
+  if(items.length) page.node.set(name('Annots'),pdf.context.obj(planned.filter(entry=>!entry.paths).map(entry=>entry.ref)));
+  return {items,retainedBounds,hasOverlap};
 }
 
 // Subdivide until the control points are within 0.25 pt of the linear cubic.
@@ -332,6 +370,29 @@ async function lift(pdf,page,cache,contentInk) {
     }
     items.push({item,from,to,bounds});
   };
+  const retainCoveredStrokes=cover=>{
+    // A stroke also stays in the PDF when moving it would place it above
+    // another, later stroke that must remain below the covering object.
+    const retainedBounds=[cover];
+    let remainingChecks=100000;
+    for (let i=items.length-1;i>=0;i--) {
+      const {item,bounds}=items[i];
+      remainingChecks-=retainedBounds.length;
+      if (remainingChecks<0 || !item.pdfRoundStroke) {
+        items.length=0;
+        return;
+      }
+      if (retainedBounds.some(other=>mayOverlap(bounds,other))) {
+        retainedBounds.push(bounds);
+        items[i]=null;
+      }
+    }
+    if (retainedBounds.length>1) {
+      let next=0;
+      for (const entry of items) if (entry) items[next++]=entry;
+      items.length=next;
+    }
+  };
   const includePathPoint=coordinate=>{
     const [x,y]=display(coordinate);
     if(!pathBounds) pathBounds=[x,y,x,y];
@@ -350,6 +411,7 @@ async function lift(pdf,page,cache,contentInk) {
     const a=args;args=[];
     if(clipPending && !/^(?:n|[SsFfBb]|[fBb]\*)$/.test(op)) return null;
     const candidatesBefore=items.length;
+    let disjointPaint=false;
     const nums=n=>check(a.length===n && a.every(x=>Number.isFinite(x)&&Math.abs(x)<1e7));
     const [x,y,z,t,u,v]=a;
     switch(op) {
@@ -376,8 +438,11 @@ async function lift(pdf,page,cache,contentInk) {
           check(blend instanceof PDFName);
           g.nonNormalBlend=!['/Normal','/Compatible'].includes(String(blend));
           if(g.nonNormalBlend) {
+            if (!requiresStrokeSuffix()) {
+              // Only bounded, round strokes are eligible across retained paint.
+              if (items.some(({item})=>!item.pdfRoundStroke)) items.length=0;
+            }
             hasNonNormalBlend=true;
-            items.length=0;
           }
         }
         g.alpha=get(state,'CA')?.asNumber()??g.alpha;
@@ -402,8 +467,10 @@ async function lift(pdf,page,cache,contentInk) {
           check(profile instanceof PDFRawStream && [1,3,4].includes(components));
           // DeviceRGB alternates do not describe the ICC transform. Keep
           // profile-managed paints in the PDF with their original resources.
+          // Enter conservative extraction mode once. Later color space selections
+          // only change state. The ensuing paint determines overlap.
+          if (!requiresStrokeSuffix()) items.length=0;
           hasIccColor=true;
-          items.length=0;
           g[channel+'Components']=components;
           g[channel]=null;
           break;
@@ -503,14 +570,15 @@ async function lift(pdf,page,cache,contentInk) {
       }
       case 'S': case 'B': case 'f': case 'F': case 'b': case 's': case 'f*': case 'B*': case 'b*': {
         nums(0);check(path.length);
-        if(!requiresStrokeSuffix() && ['f','F','f*'].includes(op) && items.length) {
+        if(!clipPending && ['f','F','f*'].includes(op) && items.length) {
           const cover=pathBounds?.map((value,index)=>value+(index<2?-0.25:0.25));
           // Native objects are drawn above the PDF, so keep the earlier
           // sequence in place if moving it could expose covered paint.
           if(items.some(({bounds})=>mayOverlap(bounds,cover))) {
             hasFillOverlap=true;
-            items.length=0;
-          }
+            if (requiresStrokeSuffix()) retainCoveredStrokes(cover);
+            else items.length=0;
+          } else disjointPaint=true;
         }
         // The same path can paint and establish a clip. Removing its paint
         // operator would also change when the new clip takes effect.
@@ -534,8 +602,19 @@ async function lift(pdf,page,cache,contentInk) {
           const withinPage=()=>path.every(([x,y])=>x>=radius && x<=box.width-radius &&
             y>=radius && y<=box.height-radius);
           if(!clipPending && g.ink!==null && !g.dashed && (!requiresStrokeSuffix() || rounded && withinPage())) {
-            add(stroke(path,path.map(()=>width),g.ink,g.alpha),at,end);
+            const item=stroke(path,path.map(()=>width),g.ink,g.alpha);
+            if (rounded) item.pdfRoundStroke=true;
+            add(item,at,end);
           }
+        }
+        // A retained round stroke can affect only its control hull expanded
+        // by the pen radius. Unknown caps, joins and clips use the fallback.
+        if (requiresStrokeSuffix() && !clipPending && items.length && items.length===candidatesBefore && simple &&
+            (op==='S' || op==='s') && uniform && width>0 && g.cap===1 &&
+            (path.length===2 || g.join===1) && pathBounds) {
+          const margin=width/2+0.25;
+          retainCoveredStrokes(pathBounds.map((value,i)=>value+(i<2?-margin:margin)));
+          disjointPaint=true;
         }
         path=[];pathBounds=null;simple=true;rectangularPath=false;clipPending=false;break;
       }
@@ -611,10 +690,24 @@ async function lift(pdf,page,cache,contentInk) {
         const obj=resource('XObject',x);
         const subtype=String(get(obj?.dict,'Subtype'));
         if(subtype==='/Form') {
-          // A form may cover earlier ink or blend with it. Keep both in the
-          // original paint order and only lift compatible strokes above it.
+          // A form is clipped to its own BBox. Check it in page space before
+          // moving any earlier paint above it, including transparency groups.
           hasForm=true;
-          items.length=0;
+          const box=get(obj.dict,'BBox');
+          const matrix=get(obj.dict,'Matrix');
+          if (items.length && !get(obj.dict,'OC') && box?.size?.()===4 &&
+              (!matrix || matrix.size?.()===6)) {
+            const [left,bottom,right,top]=numbers(box);
+            const [a,b,c,d,e,f]=matrix ? numbers(matrix) : [1,0,0,1,0,0];
+            if (left<right && bottom<top) {
+              const corners=[[left,bottom],[left,top],[right,bottom],[right,top]]
+                .map(([x,y])=>display(point(a*x+c*y+e,b*x+d*y+f)));
+              const bounds=paintBounds({points:corners,width:0.25});
+              retainCoveredStrokes(bounds);
+              disjointPaint=true;
+            }
+          }
+          if (!disjointPaint) items.length=0;
           break;
         }
         if(!requiresStrokeSuffix()&&!g.b&&!g.c&&g.sx>0&&g.sy>0&&g.fillAlpha===1&&subtype==='/Image' && inside(point(0,1)) && g.x+g.sx<=box.width && g.y>=0) {
@@ -629,15 +722,16 @@ async function lift(pdf,page,cache,contentInk) {
             add({kind:'image',rect:[...point(0,1),...point(1,0)],bytes:data},start,end);
           }
         }
-        if(subtype==='/Image' && items.length && items.length===candidatesBefore && !requiresStrokeSuffix()) {
+        if(subtype==='/Image' && items.length && items.length===candidatesBefore && !get(obj.dict,'OC')) {
           // A retained image can hide earlier paint even when it cannot be
           // decoded as a native image. Its transformed unit square bounds it.
           const points=[[0,0],[1,0],[1,1],[0,1]].map(([x,y])=>display(point(x,y)));
           const bounds=paintBounds({points,width:0.25});
           if(items.some(item=>mayOverlap(item.bounds,bounds))) {
             hasImageOverlap=true;
-            items.length=0;
-          }
+            if (requiresStrokeSuffix()) retainCoveredStrokes(bounds);
+            else items.length=0;
+          } else disjointPaint=true;
         }
         break;
       }
@@ -649,8 +743,8 @@ async function lift(pdf,page,cache,contentInk) {
       tm=null;
     }
     // Native ink sits above the PDF. On pages with clipping, ICC or blending, lift only a suffix
-    // of strokes with no subsequent drawing left in the background.
-    if(requiresStrokeSuffix() && items.length===candidatesBefore &&
+    // of strokes unless later retained paint is proven disjoint.
+    if(requiresStrokeSuffix() && !disjointPaint && items.length===candidatesBefore &&
         /^(?:[SsFfBb]|[fBb]\*|T[Jj]|Do)$/.test(op)) items.length=0;
   }
   check(!stack.length && !args.length && !markedDepth && textStart===null);
@@ -659,10 +753,23 @@ async function lift(pdf,page,cache,contentInk) {
     strokeSuffixOnly:requiresStrokeSuffix(),hasIccColor,hasNonNormalBlend,hasMarkedContent,hasPattern,hasFillOverlap,hasImageOverlap};
 }
 
-function applyContentLift(pdf,page,cache,plan,coincident) {
+function applyContentLift(pdf,page,cache,plan,coincident,retainedBounds) {
   if(!plan || (plan.strokeSuffixOnly && coincident.size)) return [];
   const {bytes,resources,shows,fontOps,annotationCount,items:planned}=plan;
-  const items=coincident.size?planned.filter(({item})=>item.kind!=='stroke'||!coincident.has(pathKey(item.points))):planned;
+  let comparisons=100000;
+  const items=[];
+  const covers=[...retainedBounds];
+  for (let i=planned.length-1;i>=0;i--) {
+    const entry=planned[i];
+    comparisons-=covers.length;
+    if (comparisons<0) return [];
+    if ((entry.item.kind==='stroke' && coincident.size && coincident.has(pathKey(entry.item.points))) ||
+        covers.some(bounds=>mayOverlap(entry.bounds,bounds))) {
+      covers.push(entry.bounds);
+    } else items.push(entry);
+  }
+  items.reverse();
+  if (items.length<planned.length && retainedBounds.length) plan.hasAnnotationOverlap=true;
   if(!items.length) return [];
   // Replace stroke paint with end-path, leaving the rest of the graphics state intact.
   for(const {from,to,item} of items) {
@@ -705,11 +812,12 @@ export async function liftPdfObjects(model,pdf,{preservePdfText=false,trimFonts=
     if(plan?.hasFillOverlap) model.pdfContentFallbacks.push({page:i+1,reason:'ink-under-fill-preserved-in-background'});
     if(plan?.hasImageOverlap) model.pdfContentFallbacks.push({page:i+1,reason:'objects-under-image-preserved-in-background'});
     if(plan?.hasNonNormalBlend) model.pdfContentFallbacks.push({page:i+1,reason:'blend-mode-preserved-in-background'});
-    let annotations=[];
+    let annotations=null;
     try {
       annotations=liftAnnotations(pdf,pdfPage,20000-(plan?.items.length??0),contentInk,coincident);
     } catch { /* Leave an unreadable annotation array intact. */ }
-    page.annotations=annotations?[...applyContentLift(pdf,pdfPage,cache,plan,coincident),...annotations]:[];
+    page.annotations=annotations?[...applyContentLift(pdf,pdfPage,cache,plan,coincident,annotations.retainedBounds),...annotations.items]:[];
+    if (plan?.hasAnnotationOverlap || annotations?.hasOverlap) model.pdfContentFallbacks.push({page:i+1,reason:'objects-under-annotation-preserved-in-background'});
     if(!annotations) coincident.clear();
     if(coincident.size) model.pdfInkFallbacks.push({page:i+1,type:'Ink',paths:coincident.size,
       reason:'笔迹同时存在于 PDF 页面和墨迹批注，均保留在底图'});

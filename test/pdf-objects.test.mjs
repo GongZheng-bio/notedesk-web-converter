@@ -470,17 +470,19 @@ test('PDF Form XObjects keep earlier ink underneath and allow later ink to lift'
     Type:'XObject',Subtype:'Form',BBox:[0,0,90,90],Matrix:[1,0,0,1,50,125],Resources:{},
   }));
   page.node.set(PDFName.of('Resources'),ctx.obj({XObject:{Cover:form}}));
+  const disjoint='220 180 m 260 180 l';
   const underlay='40 180 m 90 180 l';
   const overlay='40 130 m 90 130 l';
   page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
-    '1 J 3 w '+underlay+' S /Cover Do 0 0 1 RG '+overlay+' S')));
+    '1 J 3 w '+underlay+' S /Cover Do 1 0 0 RG '+disjoint+' S /Cover Do 0 0 1 RG '+overlay+' S')));
   const result=await convert(new File([await pdf.save()],'form-layering.pdf'),'note',{editablePdf:true});
   assert.equal(result.report.readbackVerification.status,'passed');
   const {pages:[restored]}=await importNotability(await unzip(result.bytes),'form layering');
-  assert.deepEqual(restored.annotations.map(item=>item.color),['#0000ff']);
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#ff0000','#0000ff']);
   const paper=streamText(restored.paper);
   assert.ok(paper.includes(underlay+' S /Cover Do'));
   assert.ok(paper.includes(overlay+' n'));
+  assert.ok(paper.includes(disjoint+' n'));
 });
 
 test('PDF rebuild uses Multiply for FreeNotes markers after width compensation',async()=>{
@@ -507,15 +509,17 @@ test('PDF Multiply strokes preserve their underlay while independent later ink i
   const pdf=await PDFDocument.create(),page=pdf.addPage([400,300]),ctx=pdf.context;
   page.node.set(PDFName.of('Resources'),ctx.obj({ExtGState:{Multiply:{BM:'Multiply'}}}));
   const overlay='q /Multiply gs 1 0 0 RG 60 150 m 60 210 l S Q';
+  const independent='1 0 1 RG 220 180 m 270 180 l S';
   const underlay='0 1 0 RG 40 180 m 90 180 l S';
   page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
-    '1 J 3 w '+underlay+' '+overlay+' 0 0 1 RG 40 130 m 90 130 l S')));
+    '1 J 3 w '+independent+' '+underlay+' '+overlay+' 0 0 1 RG 40 130 m 90 130 l S')));
   const result=await convert(new File([await pdf.save()],'multiply.pdf'),'note',{editablePdf:true});
   assert.equal(result.report.readbackVerification.status,'passed');
   assert.deepEqual(result.report.pdfContentFallbacks,[{page:1,reason:'blend-mode-preserved-in-background'}]);
   const {pages:[restored]}=await importNotability(await unzip(result.bytes),'Multiply');
-  assert.deepEqual(restored.annotations.map(item=>item.color),['#0000ff']);
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#ff00ff','#0000ff']);
   const paper=streamText(restored.paper);
+  assert.ok(paper.includes('220 180 m 270 180 l n'));
   assert.ok(paper.includes(underlay+' '+overlay));
   assert.ok(paper.includes('40 130 m 90 130 l n'));
 });
@@ -525,14 +529,16 @@ test('ICC paints stay in the PDF while later device-color ink can be lifted',asy
   const profile=ctx.register(ctx.flateStream(new Uint8Array(128),{N:3,Alternate:'DeviceRGB'}));
   page.node.set(PDFName.of('Resources'),ctx.obj({ColorSpace:{Profile:['ICCBased',profile]}}));
   const managed='q /Perceptual ri /Profile CS 0.7 0.2 0.1 SC 40 180 m 90 180 l S Q';
+  const laterFill='/Profile cs 0.2 0.3 0.4 sc 300 20 10 10 re f';
   page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
-    '1 J 3 w '+managed+' /RelativeColorimetric ri 0 0.5 1 RG 40 130 m 90 130 l S')));
+    '1 J 3 w '+managed+' /RelativeColorimetric ri 0 0.5 1 RG 40 130 m 90 130 l S '+laterFill)));
   const result=await convert(new File([await pdf.save()],'icc-ink.pdf'),'note',{editablePdf:true});
   assert.equal(result.report.readbackVerification.status,'passed');
   assert.deepEqual(result.report.pdfContentFallbacks,[{page:1,reason:'icc-color-preserved-in-background'}]);
   const {pages:[restored]}=await importNotability(await unzip(result.bytes),'ICC ink');
   assert.deepEqual(restored.annotations.map(item=>item.color),['#0080ff']);
   assert.ok(streamText(restored.paper).includes(managed));
+  assert.ok(streamText(restored.paper).includes(laterFill));
   assert.match(streamText(restored.paper),/RelativeColorimetric ri 0 0.5 1 RG 40 130 m 90 130 l n/);
 });
 
@@ -666,6 +672,37 @@ test('coincident ink remains in the PDF while independent annotations remain edi
   }
 });
 
+test('retained appearance annotations keep overlapping PDF ink and earlier ink annotations underneath',async()=>{
+  const pdf=await PDFDocument.create(),ctx=pdf.context,page=pdf.addPage([200,200]);
+  const covered='20 80 m 80 80 l', independent='120 80 m 170 80 l';
+  page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
+    '1 J 3 w 1 0 0 RG '+covered+' S 0 0 1 RG '+independent+' S')));
+  for (const [x,color] of [[20,[1,0,1]],[120,[0,1,0]]]) {
+    page.node.addAnnot(ctx.register(ctx.obj({Type:'Annot',Subtype:'Ink',Rect:[x-3,87,x+53,93],
+      InkList:[[x,90,x+50,90]],C:color,BS:{W:3},F:4})));
+  }
+  const appearance=ctx.register(ctx.flateStream('1 g 0 0 25 25 re f',{
+    Type:'XObject',Subtype:'Form',BBox:[0,0,25,25],Resources:{},
+  }));
+  page.node.addAnnot(ctx.register(ctx.obj({Type:'Annot',Subtype:'Square',Rect:[35,75,60,100],AP:{N:appearance},F:4})));
+  const source=new File([await pdf.save()],'annotation-cover.pdf');
+  for (const [target,read] of [['note',importNotability],['freenotes',importFreeNotes]]) {
+    const result=await convert(source,target,{editablePdf:true});
+    const {pages:[restored]}=await read(await unzip(result.bytes),'annotation cover');
+    assert.equal(result.report.readbackVerification.status,'passed');
+    assert.deepEqual(restored.annotations.map(item=>item.color),['#0000ff','#00ff00']);
+    assert.equal(restored.annotations[1].pdfButtStroke,true);
+    assert.match(streamText(restored.paper),/20 80 m 80 80 l S/);
+    assert.match(streamText(restored.paper),/120 80 m 170 80 l n/);
+    const retained=restored.paper.pdf.getPage(restored.paper.index).node.Annots();
+    assert.equal(retained.size(),2);
+    assert.deepEqual(retained.asArray().map((_,i)=>String(retained.lookup(i).get(PDFName.of('Subtype')))),['/Ink','/Square']);
+    assert.deepEqual(result.report.pdfContentFallbacks,[{page:1,reason:'objects-under-annotation-preserved-in-background'}]);
+    const back=await convert(new File([result.bytes],'annotation-cover.'+target),'pdf');
+    assert.match(streamText({pdf:await readPdf(back.bytes),index:0}),/0 J\s+1 j\s+120(?:\.\d+)? 90(?:\.\d+)? m/);
+  }
+});
+
 test('PDF keeps dashed strokes on paper while lifting independent solid ink',async()=>{
   const pdf=await PDFDocument.create();
   const page=pdf.addPage([200,200]);
@@ -684,6 +721,34 @@ test('PDF keeps dashed strokes on paper while lifting independent solid ink',asy
   const paper=streamText(restored.paper);
   assert.ok(paper.includes(dashed));
   assert.match(paper,/30 70 m 120 70 l n/);
+});
+
+test('later round dashed and wide strokes preserve only their overlapping underlay on tagged PDF pages',async()=>{
+  const pdf=await PDFDocument.create();
+  const covered='1 0 0 RG 30 90 m 80 90 l';
+  const independent='0 0 1 RG 135 160 m 165 160 l';
+  const covers=['[4 4] 0 d 12 w 40 95 m 70 95 l S', '110 w 40 48 m 70 48 l S'];
+  // The first case crosses the earlier stroke with its painted width even
+  // though the centerlines are disjoint.
+  for (const cover of covers) {
+    const page=pdf.addPage([200,200]);
+    page.node.addContentStream(pdf.context.register(pdf.context.flateStream(
+      '/Span BMC EMC 1 J 1 j 3 w '+covered+' S '+independent+' S q 0 G '+cover+' Q')));
+  }
+  const source=new File([await pdf.save()],'retained-strokes.pdf');
+  for (const [target,read] of [['note',importNotability],['freenotes',importFreeNotes]]) {
+    const output=await convert(source,target,{editablePdf:true});
+    assert.equal(output.report.readbackVerification.status,'passed');
+    const {pages}=await read(await unzip(output.bytes),'Retained strokes');
+    assert.equal(pages.length,2);
+    for (const [index,page] of pages.entries()) {
+      assert.deepEqual(page.annotations.map(item=>item.color),['#0000ff']);
+      const paper=streamText(page.paper);
+      assert.ok(paper.includes(covered+' S'));
+      assert.ok(paper.includes(independent+' n'));
+      assert.ok(paper.includes(covers[index]));
+    }
+  }
 });
 
 test('full-page rectangle clipping permits ink extraction while local and compound clips preserve it',async()=>{
@@ -714,6 +779,45 @@ test('ink after a painted clipping path is lifted without changing the clip or i
   assert.deepEqual(restored.annotations.map(item=>item.color),['#0000ff']);
   assert.ok(streamText(restored.paper).includes(clipped));
   assert.ok(streamText(restored.paper).includes(later+' n'));
+});
+
+test('rounded PDF strokes retain their paint operation through Notability readback',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([200,200]);
+  page.node.set(PDFName.of('Contents'),pdf.context.register(pdf.context.flateStream(
+    'q 1 J 1 j 3 w 30 50 m 90 60 l 120 50 l S Q')));
+  const out=await convert(new File([await pdf.save()],'round.pdf'),'note',{editablePdf:true});
+  const {pages:[parsed]}=await importNotability(await unzip(out.bytes),'round');
+  assert.equal(parsed.annotations[0].pdfRoundStroke,true);
+  assert.equal(parsed.annotations[0].originalPdfInkWidths,undefined);
+  const result=await convert(new File([out.bytes],'round.note'),'pdf');
+  const reopened=await readPdf(result.bytes);
+  const operators=streamText({pdf:reopened,index:0}).split(/\s+/);
+  assert.ok(operators.includes('J'));
+  assert.ok(operators.includes('j'));
+  assert.equal(operators.filter(op=>op==='S').length,1);
+  assert.equal(result.report.restoredPdfInkWidths,undefined);
+});
+
+test('FreeNotes preserves rounded PDF paint through a native archive and rejects a stale record',async()=>{
+  const pdf=await PDFDocument.create(),page=pdf.addPage([200,200]);
+  page.node.set(PDFName.of('Contents'),pdf.context.register(pdf.context.flateStream(
+    'q 1 J 1 j 3 w 30 50 m 90 60 l 120 50 l S Q')));
+  const out=await convert(new File([await pdf.save()],'round.pdf'),'freenotes',{editablePdf:true});
+  assert.equal(out.report.readbackVerification.status,'passed');
+  const files=await unzip(out.bytes);
+  const {pages:[parsed]}=await importFreeNotes(files,'round');
+  assert.equal(parsed.annotations.length,1);
+  assert.equal(parsed.annotations[0].pdfRoundStroke,true);
+  const note=await convert(new File([out.bytes],'round.freenotes'),'note');
+  const result=await convert(new File([note.bytes],'round.note'),'pdf');
+  assert.match(streamText({pdf:await readPdf(result.bytes),index:0}),/\nS\n/);
+  const indexPath=[...files.keys()].find(path=>path.endsWith('/pdf-ink-widths.v1.json'));
+  const index=JSON.parse(new TextDecoder().decode(files.get(indexPath)));
+  Object.values(index)[0].record=-1;
+  files.set(indexPath,new TextEncoder().encode(JSON.stringify(index)));
+  const {pages:[stale]}=await importFreeNotes(files,'round');
+  assert.equal(stale.annotations.length,1);
+  assert.equal(stale.annotations[0].pdfRoundStroke,undefined);
 });
 
 test('a rounded stroke can lift from inside nested rectangular clips',async()=>{
@@ -751,7 +855,7 @@ test('ink painted after a restored local clip can be lifted without changing cli
   assert.match(paper,/30 90 m 120 90 l n/);
 });
 
-test('a retained grayscale PDF image keeps overlapping ink below it',async()=>{
+for (const prefix of ['', '/Span BMC EMC ']) test('a retained grayscale PDF image keeps overlapping ink below it'+(prefix?' on tagged pages':''),async()=>{
   const pdf=await PDFDocument.create(),ctx=pdf.context;
   const image=ctx.register(ctx.flateStream(Uint8Array.of(255),{
     Type:'XObject',Subtype:'Image',Width:1,Height:1,ColorSpace:'DeviceGray',BitsPerComponent:8,
@@ -760,13 +864,17 @@ test('a retained grayscale PDF image keeps overlapping ink below it',async()=>{
     const page=pdf.addPage([200,200]);
     page.node.set(PDFName.of('Resources'),ctx.obj({XObject:{Cover:image}}));
     page.node.set(PDFName.of('Contents'),ctx.register(ctx.flateStream(
-      '1 J 3 w 0 0 1 RG 30 90 m 120 90 l S q 30 0 0 20 '+x+
+      prefix+'1 J 3 w 0 0 1 RG 30 90 m 120 90 l S q 30 0 0 20 '+x+
       ' 80 cm /Cover Do Q 1 0 0 RG 30 110 m 120 110 l S')));
   }
   const result=await convert(new File([await pdf.save()],'image-cover.pdf'),'note',{editablePdf:true});
   const {pages:[overlap,disjoint]}=await importNotability(await unzip(result.bytes),'image cover');
   assert.equal(result.report.readbackVerification.status,'passed');
-  assert.deepEqual(result.report.pdfContentFallbacks,[{page:1,reason:'objects-under-image-preserved-in-background'}]);
+  assert.deepEqual(result.report.pdfContentFallbacks,[
+    ...(prefix ? [{page:1,reason:'marked-content-preserved-in-background'}] : []),
+    {page:1,reason:'objects-under-image-preserved-in-background'},
+    ...(prefix ? [{page:2,reason:'marked-content-preserved-in-background'}] : []),
+  ]);
   assert.deepEqual(overlap.annotations.map(item=>item.color),['#ff0000']);
   assert.deepEqual(disjoint.annotations.map(item=>item.color),['#0000ff','#ff0000']);
   assert.ok(streamText(overlap.paper).includes('30 90 m 120 90 l S'));
@@ -807,17 +915,24 @@ test('a curved compound PDF fill keeps covered ink below it',async()=>{
 
 test('a later PDF fill keeps covered ink in the background of a clipped page',async()=>{
   const pdf=await PDFDocument.create();
-  const page=pdf.addPage([200,200]);
   const covered='0 0 1 RG 30 90 m 120 90 l S';
+  const separate='0 1 0 RG 140 140 m 170 140 l S';
+  const beneath='1 0 1 RG 100 90 m 140 90 l S';
   const cover='1 g 50 80 30 20 re f';
-  page.node.addContentStream(pdf.context.register(pdf.context.flateStream(
-    'q 0 0 90 200 re W n 0 G 30 70 m 120 70 l S Q 1 J 3 w '+covered+' '+cover+' 1 0 0 RG 30 110 m 120 110 l S')));
+  for (const fill of [cover,'1 g 150 80 30 20 re f']) {
+    const page=pdf.addPage([200,200]);
+    page.node.addContentStream(pdf.context.register(pdf.context.flateStream(
+      'q 0 0 90 200 re W n 0 G 30 70 m 120 70 l S Q 1 J 3 w '+separate+' '+beneath+' '+covered+' '+fill+' 1 0 0 RG 30 110 m 120 110 l S')));
+  }
   const result=await convert(new File([await pdf.save()],'covered-ink.pdf'),'note',{editablePdf:true});
-  const {pages:[restored]}=await importNotability(await unzip(result.bytes),'covered ink');
+  const {pages:[restored,disjoint]}=await importNotability(await unzip(result.bytes),'covered ink');
   assert.equal(result.report.readbackVerification.status,'passed');
-  assert.deepEqual(restored.annotations.map(item=>item.color),['#ff0000']);
+  assert.deepEqual(restored.annotations.map(item=>item.color),['#00ff00','#ff0000']);
+  assert.deepEqual(disjoint.annotations.map(item=>item.color),['#00ff00','#ff00ff','#0000ff','#ff0000']);
   const paper=streamText(restored.paper);
-  assert.ok(paper.includes(covered+' '+cover));
+  assert.ok(paper.includes(beneath+' '+covered+' '+cover));
+  assert.match(paper,/140 140 m 170 140 l n/);
+  assert.ok(streamText(disjoint.paper).includes('30 90 m 120 90 l n 1 g 150 80 30 20 re f'));
   assert.match(paper,/30 110 m 120 110 l n/);
 });
 

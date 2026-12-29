@@ -2,7 +2,7 @@ import {crc32} from './archive.js';
 import {jpeg2000Size} from './image-size.js';
 import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
 import {canvasTextFont,drawRichText} from './text-render.js';
-import {drawEllipsePath,clip,endPath,rectangle,closePath,fillAndStroke,setFillingColor,setStrokingColor,setLineWidth,setGraphicsState,PDFContentStream} from './vendor/pdf-lib.mjs';
+import {drawEllipsePath,moveTo,lineTo,stroke as strokePath,setLineCap,setLineJoin,LineJoinStyle,clip,endPath,rectangle,closePath,fillAndStroke,setFillingColor,setStrokingColor,setLineWidth,setGraphicsState,PDFContentStream} from './vendor/pdf-lib.mjs';
 import {PDFDocument, PDFPage, PDFObjectCopier, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFNumber, PDFNull, PDFOperator, PDFRawStream, PDFRef, rgb, LineCapStyle, degrees, StandardFonts, decodePDFRawStream, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject} from './vendor/pdf-lib.mjs';
 
 // The page's resources and the catalog must reference the same layer objects.
@@ -1506,7 +1506,7 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
           if (ink.kind !== 'stroke') throw Error('此页面含有尚未支持的覆盖对象');
           const color = rgbHex(ink.color);
           const scale = Math.min(display[0] / page.size[0], display[1] / page.size[1]);
-          const diameter = i => (ink.freeNotesPdfWidths?.[i] ?? ink.width * (ink.widthFactors?.[i] ?? 1)) * scale;
+          const diameter = i => (ink.originalPdfInkWidths?.[i] ?? ink.width * (ink.widthFactors?.[i] ?? 1)) * scale;
           const multiply=ink.blend || multiplyFreeNotesMarker || (model.sourceFormat==='starnote' && ink.behindContent);
           const translucent = ink.opacity !== 1 || multiply;
           const overlay = translucent ? await PDFDocument.create() : null;
@@ -1519,6 +1519,14 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
           const paintInk=(page,factor)=>{
             if (runs) {
               for(const run of runs) page.pushOperators(inkPath(run,local,i=>ink.width*run[i][2]*scale*factor/2,color));
+            } else if ((ink.pdfRoundStroke || ink.pdfButtStroke) && ink.line==='solid' && ink.points.length>1 && ink.points.length<=4096 &&
+                ink.points.some(([x,y])=>x!==ink.points[0][0] || y!==ink.points[0][1]) &&
+                ink.points.every((_,i)=>Math.abs(diameter(i)-diameter(0))<1e-9) && diameter(0)>0) {
+              const [first,...rest]=ink.points.map(local);
+              page.pushOperators(pushGraphicsState(),setStrokingColor(color),setLineWidth(diameter(0)*factor),
+                setLineCap(ink.pdfButtStroke ? LineCapStyle.Butt : LineCapStyle.Round),
+                setLineJoin(LineJoinStyle.Round),moveTo(first.x,first.y),
+                ...rest.map(({x,y})=>lineTo(x,y)),strokePath(),popGraphicsState());
             } else page.pushOperators(inkPath(ink.points,local,i=>diameter(i)*factor/2,color));
           };
           if (ink.airbrush) {

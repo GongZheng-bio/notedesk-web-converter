@@ -1801,11 +1801,11 @@ async function runConversion(file,target,options,state) {
   if (omittedRecordings) warnings.push(omittedRecordings+' 段录音未随笔记导出');
   if (pendingAttachments.length) warnings.push(pendingAttachments.length+' 项附件未随笔记导出');
   const widthChanges=output.widthChanges??[];
-  const restoredPdfInkWidths=source==='freenotes' && target==='pdf' ?
+  const restoredPdfInkWidths=target==='pdf' ?
     model.pageOrder.flatMap((sourcePage,index)=>model.pages[sourcePage-1].annotations.flatMap((ink,object)=>
-      ink.freeNotesPdfWidths ? [{page:index+1,sourcePage,object:object+1,sourceObjectId:ink.sourceId,
+      ink.originalPdfInkWidths ? [{page:index+1,sourcePage,object:object+1,sourceObjectId:ink.sourceId,
         before:ink.points.map((_,sample)=>ink.width*(ink.widthFactors?.[sample]??1)),
-        after:ink.freeNotesPdfWidths}] : [])) : [];
+        after:ink.originalPdfInkWidths}] : [])) : [];
   state.widthChanges=widthChanges;
   state.adjustedStrokeObjects=new Set(widthChanges.map(({page,object})=>page+'/'+object)).size;
   state.brushChanges=output.brushChanges??[];
@@ -1998,21 +1998,22 @@ async function runConversion(file,target,options,state) {
       .filter(font=>typeof font==='string' && font))].sort();
     const legacyGlyph=Boolean(item?.glyphBounds);
     const usedDefaultFont=trace.textFonts?.usedDefault===true;
-    if(!fonts.length && !legacyGlyph && !usedDefaultFont) return [];
     const appearancePage=appearanceByPage.get(output.appearancePages ? trace.page : sourcePage);
     const outputKind=trace.method==='pdf-background'?'pdf-background':trace.targetObjects.length?'native':'unresolved';
     const objectIssues=(appearancePage?.objects??[]).filter(issue=>
       issue.sourceObjectId!=null && issue.sourceObjectId===trace.sourceObjectId);
-    const wholePageFallback=outputKind==='pdf-background' && Boolean(appearancePage) && !objectIssues.length && !legacyGlyph;
+    const pdfAppearance=outputKind==='pdf-background'
+      ? appearancePage ? 'companion-pdf' : 'converter-rendered' : null;
+    const wholePageFallback=pdfAppearance==='companion-pdf' && !objectIssues.length && !legacyGlyph;
     const details=[...new Set(objectIssues.map(issue=>issue.detail).filter(Boolean))];
     if (wholePageFallback) details.push('companion-page');
     const reason=outputKind==='pdf-background' && legacyGlyph ? 'FreeNotes legacy glyph appearance uses companion PDF' :
       outputKind==='pdf-background' && objectIssues.length ? [...new Set(objectIssues.map(issue=>issue.reason))].join('；') :
         wholePageFallback ? '整页使用配套 PDF，文字随页面保留' :
-          outputKind==='pdf-background' ? trace.reason??'source appearance is preserved in the PDF background' :
+          outputKind==='pdf-background' ? trace.reason??'文字由转换器重新绘制并合入 PDF 底图，原字体与排版未验证' :
             outputKind==='native' ? null : trace.reason??'text object has no verified output record';
     return [{page:trace.page,sourcePage,modelObject,sourceObjectId:trace.sourceObjectId??null,
-      representation:legacyGlyph?'legacy-glyph':'text',fonts,output:outputKind,reason,
+      representation:legacyGlyph?'legacy-glyph':'text',fonts,output:outputKind,reason,pdfAppearance,
       ...(details.length ? {detail:details.join('、')} : {}),
       encodedFonts:trace.textFonts?.encoded??[],...(usedDefaultFont ? {usedDefaultFont} : {})}];
   });
@@ -2021,6 +2022,8 @@ async function runConversion(file,target,options,state) {
     sourceTextObjects:textFontRecords.length,
     nativeTextObjects:textFontRecords.filter(item=>item.output==='native').length,
     pdfBackgroundTextObjects:textFontRecords.filter(item=>item.output==='pdf-background').length,
+    companionPdfTextObjects:textFontRecords.filter(item=>item.pdfAppearance==='companion-pdf').length,
+    renderedPdfTextObjects:textFontRecords.filter(item=>item.pdfAppearance==='converter-rendered').length,
     encodedFontNames:[...new Set(textFontRecords.flatMap(item=>item.encodedFonts))].sort(),
     sourceFontNames:[...new Set(textFontRecords.flatMap(item=>item.fonts))].sort(),
     fallbackReasons:Object.entries(textFontRecords.reduce((counts,item)=>{
@@ -2199,6 +2202,8 @@ async function runConversion(file,target,options,state) {
     report.fontVerification.pdfBackgroundTextObjects+' 个；底图原因 '+(report.fontVerification.fallbackReasons.length
       ? report.fontVerification.fallbackReasons.map(item=>item.reason+' '+item.objects+' 个').join('、') : '无')+
     '。客户端字体替换数量未知，尚未实际验证');
+  if (report.fontVerification?.renderedPdfTextObjects) details.push(report.fontVerification.renderedPdfTextObjects+
+    ' 个文本对象由转换器重新绘制到 PDF 底图，字体和排版可能与源文件不同');
   if (report.fontVerification?.defaultFontObjects) details.push(report.fontVerification.defaultFontObjects+
     ' 个 Notability 文本框至少有一个文字区间使用默认字体，源文件未指定该字体');
   if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的线宽被调整，调整前后宽度见报告');

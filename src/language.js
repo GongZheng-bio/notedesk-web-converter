@@ -101,6 +101,8 @@ function detail(value) {
   if (fontAudit) return 'Notability text font audit. Source fonts '+fontAudit[1]+'; native text objects '+fontAudit[2]+
     ', PDF background text objects '+fontAudit[3]+'; fallback reasons '+(fontAudit[4]||'none')+
     '. Client font substitutions are unknown. App rendering has not been verified.';
+  const renderedText=value.match(/^([0-9]+) 个文本对象由转换器重新绘制到 PDF 底图，字体和排版可能与源文件不同$/);
+  if (renderedText) return renderedText[1]+' text objects were redrawn into the PDF background. Fonts and layout may differ from the source.';
   const defaultFont=value.match(/^([0-9]+) 个 Notability 文本框至少有一个文字区间使用默认字体，源文件未指定该字体$/);
   if (defaultFont) return defaultFont[1]+' Notability text boxes use a default font for at least one range with no source font specified.';
   const textPadding=value.match(/^([0-9]+) 个 Notability 文本框按导出计划增加了容器内边距，实际换行尚未验证$/);
@@ -150,6 +152,8 @@ function detail(value) {
   }
   const comparison = value.match(/^与源笔迹逐点对照 ([0-9]+) 条、([0-9]+) 个采样点，最大坐标偏差 ([<0-9.]+) pt，最大(?:编码)?线宽差 ([<0-9.]+) pt（含线宽补偿）$/);
   if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum encoded width difference ' + comparison[4] + ' pt, including width adjustments.';
+  const restoredWidths = value.match(/^PDF 已按原始逐点线宽重建 ([0-9]+) 条笔迹，详见报告$/);
+  if (restoredWidths) return 'Rebuilt '+restoredWidths[1]+' PDF strokes using their original per-point widths. See the report.';
   const encodedWidths = value.match(/^按导出计划核对 ([0-9]+) 个采样点的编码线宽，最大偏差 ([<0-9.]+) pt$/);
   if (encodedWidths) return 'Checked encoded widths at '+encodedWidths[1]+' sample points against the export plan. Maximum difference '+encodedWidths[2]+' pt.';
   const outlines=value.match(/^按导出计划核对 ([0-9]+) 条转换笔迹的 ([0-9]+) 个采样点，其中 ([0-9]+) 条核对了颜色和透明度$/);

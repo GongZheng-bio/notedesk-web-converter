@@ -3094,7 +3094,7 @@ test('FreeNotes PDF reconstruction restores original widths only for matching ar
   const {pages:[page]}=await importFreeNotes(files,'Thin ink');
   assert.equal(page.annotations.length,1);
   assert.ok(page.annotations[0].width>4);
-  assert.deepEqual(page.annotations[0].freeNotesPdfWidths,[.5,0,.9]);
+  assert.deepEqual(page.annotations[0].originalPdfInkWidths,[.5,0,.9]);
   const restored=await convert(new File([output.bytes],'Thin ink.freenotes'),'pdf');
   const [widths]=restored.report.restoredPdfInkWidths;
   assert.equal(widths.page,1);
@@ -3110,10 +3110,109 @@ test('FreeNotes PDF reconstruction restores original widths only for matching ar
   Object.values(index)[0].record=-1;
   files.set(indexPath,new TextEncoder().encode(JSON.stringify(index)));
   const {pages:[stale]}=await importFreeNotes(files,'Thin ink');
-  assert.equal(stale.annotations[0].freeNotesPdfWidths,undefined);
+  assert.equal(stale.annotations[0].originalPdfInkWidths,undefined);
   assert.equal(stale.annotations[0].width,page.annotations[0].width);
   const staleResult=await convert(new File([zipStore([...files])],'Thin ink.freenotes'),'pdf');
   assert.equal(staleResult.report.restoredPdfInkWidths,undefined);
+});
+
+test('Notability restores original PDF ink widths only while native curve data matches', async () => {
+  const pen=stroke([[20,30],[40,32],[60,30]],[.15,0,.21],'#123456',1);
+  const source=await exportGoodNotes(documentModel('Notability thin ink',[sheet([300,200],null,[pen])]));
+  const {bytes}=await convert(new File([source.bytes],'Notability thin ink.goodnotes'),'note');
+  const files=await unzip(bytes);
+  const {pages:[page]}=await importNotability(files,'Notability thin ink');
+  const [actual]=page.annotations;
+  assert.ok(actual.width>.21);
+  assert.equal(actual.originalPdfInkWidths[1],0);
+  assert.ok(Math.abs(actual.originalPdfInkWidths[0]-.15)<1e-7);
+  const result=await convert(new File([bytes],'Notability thin ink.note'),'pdf');
+  const [restored]=result.report.restoredPdfInkWidths;
+  assert.deepEqual(restored.after,actual.originalPdfInkWidths);
+  assert.equal(restored.sourceObjectId,actual.sourceId);
+  assert.ok(restored.before[0]>restored.after[0]);
+  const expected={...page,annotations:[{...pen,points:actual.points,width:restored.after[2],
+    widthFactors:restored.after.map(width=>width/restored.after[2])}]};
+  const expectedPdf=await readPdf(await makePdf(documentModel('Notability thin ink',[expected])));
+  assert.ok(await samePdfPage({pdf:expectedPdf,index:0},await readPdf(result.bytes),0));
+  const sessionPath=[...files.keys()].find(path=>path.endsWith('/Session.plist'));
+  const archive=readPlist(files.get(sessionPath));
+  const hash=archive.$objects.find(object=>object?.curveUUIDs?.length===16);
+  new DataView(hash.curveswidth.buffer,hash.curveswidth.byteOffset,hash.curveswidth.byteLength).setFloat32(0,1,true);
+  files.set(sessionPath,writePlist(archive));
+  const edited=await convert(new File([zipStore([...files])],'Notability thin ink.note'),'pdf');
+  assert.equal(edited.report.restoredPdfInkWidths,undefined);
+});
+
+test('Original thin-ink widths survive both FreeNotes and Notability conversion orders', async () => {
+  const pens=[
+    stroke([[20,30],[60,35],[100,30]],[.15,0,.21],'#123456',1),
+    stroke([[20,70],[60,75],[100,70]],[3,4,3],'#963541',1),
+  ];
+  const {bytes}=await exportGoodNotes(documentModel('Thin ink across formats',[sheet([300,200],null,pens)]));
+  for (const chain of [['freenotes','note'],['note','freenotes'],['note','note'],['freenotes','freenotes']]) {
+    let file=new File([bytes],'Thin ink across formats.goodnotes');
+    for (const target of chain) {
+      const out=await convert(file,target,{roundTrip:file.name.endsWith('.'+target)});
+      assert.equal(out.report.readbackVerification.status,'passed',chain.join(' → '));
+      file=new File([out.bytes],'Thin ink across formats.'+target);
+    }
+    const read=chain.at(-1)==='note' ? importNotability : importFreeNotes;
+    const {pages:[page]}=await read(await unzip(file),'Thin ink across formats');
+    assert.equal(page.annotations.length,pens.length);
+    for (const [i,ink] of page.annotations.entries()) {
+      assert.equal(ink.color,pens[i].color);
+      assert.equal(ink.points.length,pens[i].points.length);
+      ink.points.forEach((point,j)=>assert.ok(point.every((v,k)=>Math.abs(v-pens[i].points[j][k])<1e-4)));
+    }
+    const pdf=await convert(file,'pdf');
+    const [restored]=pdf.report.restoredPdfInkWidths;
+    assert.equal(pdf.report.restoredPdfInkWidths.length,1);
+    assert.equal(restored.sourceObjectId,page.annotations[0].sourceId);
+    assert.equal(restored.after[1],0);
+    assert.ok(Math.abs(restored.after[0]-.15)<1e-7);
+    assert.ok(Math.abs(restored.after[2]-.21)<1e-7);
+    assert.equal((await readPdf(pdf.bytes)).getPageCount(),1);
+  }
+});
+
+test('FreeNotes restores original widths on extra samples inserted along thin strokes', async () => {
+  const {widthFactors,...pen}=stroke([[20,30],[120,40],[220,30]],[.15,.15,.15],'#123456',1);
+  const model={...documentModel('Resampled thin ink',[sheet([300,200],null,[pen])]),sourceFormat:'goodnotes'};
+  const {bytes}=await exportFreeNotes(model);
+  const {pages:[page]}=await importFreeNotes(await unzip(bytes),model.name);
+  const [actual]=page.annotations;
+  assert.ok(actual.points.length>pen.points.length);
+  assert.ok(actual.width>.8);
+  assert.deepEqual(actual.originalPdfInkWidths,actual.points.map(()=>.15));
+  const pdf=await convert(new File([bytes],'Resampled thin ink.freenotes'),'pdf');
+  assert.deepEqual(pdf.report.restoredPdfInkWidths[0].after,actual.originalPdfInkWidths);
+});
+
+test('FreeNotes preserves original widths when the index exceeds five megabytes', async () => {
+  const count=20000;
+  const points=Array.from({length:count},(_,i)=>[20+i/100,30+i%2]);
+  const widths=points.map((_,i)=>.512345678901234+i/1000000);
+  const pen=stroke(points,widths,'#123456',1);
+  const pages=Array.from({length:14},()=>sheet([1560,900],null,[pen]));
+  const model={...documentModel('Large width index',pages),sourceFormat:'marginpkg'};
+  const {bytes}=await exportFreeNotes(model);
+  const files=await unzip(bytes);
+  const chunks=[...files].filter(([path])=>path.includes('/pdf-ink-widths.v1'));
+  assert.equal(chunks.length,2);
+  assert.ok(chunks.reduce((sum,[,chunk])=>sum+chunk.length,0)>5_000_000);
+  assert.ok(chunks.every(([,chunk])=>chunk.length<=5_000_000));
+  const restored=await importFreeNotes(files,model.name);
+  assert.equal(restored.pages.length,pages.length);
+  for (const page of restored.pages) {
+    assert.equal(page.annotations.length,1);
+    const [ink]=page.annotations;
+    assert.equal(ink.points.length,count);
+    assert.ok(Math.abs(ink.points.at(-1)[0]-points.at(-1)[0])<1e-8);
+    assert.ok(ink.width>4);
+    assert.equal(ink.originalPdfInkWidths.length,count);
+    for (let i=0;i<count;i++) assert.ok(Math.abs(ink.originalPdfInkWidths[i]-widths[i])<1e-12);
+  }
 });
 
 test('Notability to FreeNotes reports the display floor for wholly thin standard ink', async () => {
@@ -4511,6 +4610,8 @@ test('FreeNotes unknown fonts require a companion PDF for Notability',async()=>{
       {reason:editableText ? 'companion-page' : 'text-layout',objects:1,fonts:['HelveticaNeue']},
     ]);
     assert.equal(result.report.appearancePages[0].objects[0].detail,'font-unverified');
+    assert.equal(result.report.fontVerification.companionPdfTextObjects,2);
+    assert.equal(result.report.fontVerification.renderedPdfTextObjects,0);
     const [page]=(await importNotability(await unzip(result.bytes),'Unknown font')).pages;
     assert.ok(page.paper?.pdf);
     assert.equal(page.annotations.length,0);
@@ -4683,6 +4784,9 @@ test('Notability web export opts into text separately from recording experiments
     const result=await convert(new File([original.bytes],'Test.freenotes'),'note',{editableText});
     const doc=await importNotability(await unzip(result.bytes),'Test');
     assert.equal(doc.pages[0].annotations.length,+editableText);
+    assert.equal(result.report.fontVerification.renderedPdfTextObjects,+!editableText);
+    assert.equal(result.report.fontVerification.companionPdfTextObjects,0);
+    if (!editableText) assert.match(result.note,/1 个文本对象由转换器重新绘制到 PDF 底图/);
     if(editableText) assert.equal(doc.pages[0].annotations[0].text,text.text);
   }
 });

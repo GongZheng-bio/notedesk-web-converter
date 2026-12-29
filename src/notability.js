@@ -1,8 +1,9 @@
+import {readPdfInkWidths,writePdfInkWidths} from './pdf-ink-widths.js';
 import {readEmbeddedFiles,writeEmbeddedFiles} from './embedded-files.js';
 import {starPrimitive} from './starnote-geometry.js';
 import {imageSize} from './image-size.js';
 import {frame, keyedValues} from './objects.js';
-import {concat, zipCompact} from './archive.js';
+import {concat, crc32, zipCompact} from './archive.js';
 import {PlistObjectTable, readPlist, writePlist, PlistReal, UID} from './plist.js';
 import {objectFailure,recordInkChange,displayPaths,documentModel,sheet,stroke,hexColor,paintBounds,paintBoundsIndex} from './model.js';
 import {readNotabilitySession} from './note-kind.js';
@@ -165,6 +166,7 @@ export async function importNotability(files, name) {
   const keys = [...files.keys()].filter(path => !path.startsWith('__MACOSX/') && /(^|\/)session\.plist$/i.test(path));
   if(keys.length!==1) throw Error('Notability 会话文件缺失或重复');
   const key=keys[0], root=key.slice(0,-'session.plist'.length);
+  const pdfInkWidths=readPdfInkWidths(files,root);
   const markerIds=readMarkerIndex(files.get(root+markerIndexPath));
   const archive=readNotabilitySession(files.get(key)), objects=archive.$objects;
   const objectAt=objects instanceof PlistObjectTable ? objects.get : i=>objects[i];
@@ -592,6 +594,22 @@ export async function importNotability(files, name) {
         if (!known) item.notabilityUnknownDashStyle=true;
         else if (dash.pattern!==0) item.notabilityDashPattern=dash.pattern;
       }
+      const saved=pdfInkWidths.get(item.sourceId);
+      if (saved && depth===0 && a===1 && b===0 && c===0 && d===1 && tx===0 && ty===0 &&
+          styles[i]===3 && item.line==='solid' && !item.notabilityUnknownDashStyle && item.reviewPattern===undefined &&
+          saved.scale===scale && pressure*4<=weights.byteLength &&
+          samples.length===pressure-firstPressure) {
+        const record=crc32(bytes('curvespoints').subarray(firstPoint*8,at*8));
+        const widthRecord=crc32(bytes('curveswidth').subarray(i*4,i*4+4),record);
+        if (crc32(bytes('curvesfractionalwidths').subarray(firstPressure*4,pressure*4),widthRecord)===saved.record) {
+          if (Array.isArray(saved.widths) && saved.widths.length===samples.length &&
+              saved.widths.every(value=>Number.isFinite(value) && value>=0 && value<100000) && saved.widths.some(value=>value>0)) {
+            item.originalPdfInkWidths=saved.widths;
+          }
+          if (saved.roundStroke===true) item.pdfRoundStroke=true;
+          if (saved.buttStroke===true) item.pdfButtStroke=true;
+        }
+      }
       // Width is already in target units. Only restore PDF compositing provenance.
       if (item.notabilityBlendedCurve && item.reviewPattern===undefined &&
           !item.notabilityUnknownDashStyle && markerIds.has(item.targetObjectId)) {
@@ -847,6 +865,8 @@ export async function exportNotability(model, {editableText = false, includeReco
   const pictures=[], objects=[], widthChanges=[], brushChanges=[], objectEncoding=[], curveIds=[];
   const pathPlans=new Map();
   const markerIds=[];
+  const pdfInkWidthEntries=[];
+  const pdfInkWidths=writePdfInkWidths((path,bytes)=>pdfInkWidthEntries.push([path,bytes]));
   let nativeText=0;
   let nativeStrokes=0;
   let flattenedForOrder=0;
@@ -998,6 +1018,7 @@ export async function exportNotability(model, {editableText = false, includeReco
             : documentY;
           return [x/scale-width/38.4,safeY];
         };
+        const pointStart=points.length, pressureStart=pressures.length;
         if (reuseCurve) {
           for (const control of nativeCurve.controls) points.push(...locate(control));
           lengths.push(nativeCurve.controls.length);
@@ -1016,6 +1037,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         const adjust=d=>notabilityDiameter(d,liftPath);
         const peak=adjust(diameter);
         const rendererCompensation=!ink.tapePattern && !review && paths.length===1 && path.width!==ink.width;
+        let originalWidths=ink.originalPdfInkWidths;
         if (liftPath || rendererCompensation) {
           const before=widthChanges.length;
           recordInkChange(widthChanges,pageIndex+1,objectIndex+1,rendererCompensation ? ink : path,{
@@ -1023,6 +1045,7 @@ export async function exportNotability(model, {editableText = false, includeReco
           });
           if (widthChanges.length>before) {
             const change=widthChanges.at(-1);
+            if (liftPath) originalWidths ??= change.before;
             change.sourcePage=n;
             if (liftPath) {
               change.visibilityAdjustedSamples=path.points.flatMap((_,index)=>{
@@ -1052,6 +1075,19 @@ export async function exportNotability(model, {editableText = false, includeReco
           pressures.push(fraction);
           if (samples) samples.set([x,y,peak*fraction*scale],i*3);
         });
+        const widthsDiffer=originalWidths?.length===path.points.length && originalWidths.some((value,i)=>{
+          const encoded=peak*pressures[pressureStart+i]*scale;
+          return Math.abs(value-encoded)>1e-8*Math.max(1,value,encoded);
+        });
+        if ((widthsDiffer || ink.pdfRoundStroke || ink.pdfButtStroke) && path.points===ink.points && !reuseCurve &&
+            curveStyle===3 && path.line==='solid' && !nativeDash && !ink.tapePattern) {
+          const record=crc32(words(points.slice(pointStart),true));
+          const widthRecord=crc32(words([widths.at(-1)],true),record);
+          const checksum=crc32(words(pressures.slice(pressureStart),true),widthRecord);
+          pdfInkWidths.add(trace.targetObjects.at(-1).targetObjectId,{scale,record:checksum,
+            ...(widthsDiffer ? {widths:originalWidths} : {}),...(ink.pdfRoundStroke ? {roundStroke:true} : {}),
+            ...(ink.pdfButtStroke ? {buttStroke:true} : {})});
+        }
         if (samples) pathPlans.set(trace.targetObjects.at(-1).targetObjectId,{samples,color,opacity:alpha/255});
       }
       const change=notabilityBrushChange(ink,trace,model.sourceFormat);
@@ -1230,6 +1266,8 @@ export async function exportNotability(model, {editableText = false, includeReco
   if(markerIds.length && markerIds.length<=125_000) {
     files.push([root+markerIndexPath,new TextEncoder().encode(JSON.stringify(markerIds))]);
   }
+  pdfInkWidths.flush();
+  for (const [path,bytes] of pdfInkWidthEntries) files.push([root+path,bytes]);
   for(const {ink,path} of pictures) files.push([root+path,ink.bytes]);
   files.push([root+'Recordings/',empty]);
   files.push([root+'Recordings/library.plist',new TextEncoder().encode(await recordingLibrary(recordings))]);
