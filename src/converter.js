@@ -1277,6 +1277,37 @@ async function runConversion(file,target,options,state) {
       fidelityGrade,conversionMethod,archiveReadback,visualComparison:'not-compared',
       targetAppVerification:'not-tested',editing:{select:'not-tested',move:'not-tested',erase:'not-tested',continueEditing:'not-tested'}};
   })??null;
+  const textFontRecords=(documentedObjectEncoding??[]).flatMap(trace=>{
+    if(trace.modelKind!=='text') return [];
+    const item=traceModel.pages[(trace.sourcePage??model.pageOrder[trace.page-1])-1]
+      ?.annotations[(trace.modelObject??trace.object)-1];
+    const fonts=[...new Set([item?.fontKey,...(item?.runs??[]).map(run=>run.fontKey)]
+      .filter(font=>typeof font==='string' && font))].sort();
+    const legacyGlyph=Boolean(item?.glyphBounds);
+    if(!fonts.length && !legacyGlyph) return [];
+    const output=trace.method==='pdf-background'?'pdf-background':trace.targetObjects.length?'native':'unresolved';
+    const pageAppearanceIssues=(appearancePages??[]).filter(page=>page.page===trace.page).flatMap(page=>page.objects);
+    const objectIssues=pageAppearanceIssues.filter(issue=>issue.sourceObjectId===trace.sourceObjectId);
+    const fallbackIssues=objectIssues.length?objectIssues:pageAppearanceIssues;
+    const reason=output==='pdf-background' && legacyGlyph ? 'FreeNotes legacy glyph appearance uses companion PDF' :
+      output==='pdf-background' && fallbackIssues.length ? [...new Set(fallbackIssues.map(issue=>issue.reason))].join('；') :
+        output==='pdf-background' ? trace.reason??'source appearance is preserved in the PDF background' :
+          output==='native' ? null : trace.reason??'text object has no verified output record';
+    return [{page:trace.page,sourcePage:trace.sourcePage??model.pageOrder[trace.page-1],
+      modelObject:trace.modelObject??trace.object,sourceObjectId:trace.sourceObjectId??null,
+      representation:legacyGlyph?'legacy-glyph':'text',fonts,output,reason,encodedFonts:trace.textFonts?.encoded??[]}];
+  });
+  const fontVerification=target==='note' && textFontRecords.length ? {
+    status:'client-not-tested',
+    sourceTextObjects:textFontRecords.length,
+    nativeTextObjects:textFontRecords.filter(item=>item.output==='native').length,
+    pdfBackgroundTextObjects:textFontRecords.filter(item=>item.output==='pdf-background').length,
+    encodedFontNames:[...new Set(textFontRecords.flatMap(item=>item.encodedFonts))].sort(),
+    sourceFontNames:[...new Set(textFontRecords.flatMap(item=>item.fonts))].sort(),
+    objects:textFontRecords,
+    clientSubstitutedObjects:null,
+    reason:'字体替换数量未知，Notability 客户端显示和编辑尚未实际验证',
+  } : null;
   const report={version:1,status:'exported',...state,
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
     ...(output.nativeCards===undefined?{}:{nativeCards:output.nativeCards}),
@@ -1303,6 +1334,7 @@ async function runConversion(file,target,options,state) {
     quantizedStrokeObjects:new Set(widthQuantization.map(({page,object})=>page+'/'+object)).size,
     brushChanges,brushMappingObjects:output.brushChanges?new Set(brushChanges.map(({page,object})=>page+'/'+object)).size:null,
     fontSubstitutions:output.fontSubstitutions??null,omittedRecordings,
+    ...(fontVerification?{fontVerification}:{}),
     ...(rasterizedSvgObjects ? {rasterizedSvgObjects} : {}),
     recordingCounts:{parsed:parsedRecordings,exported:exportedRecordings,omittedAtImport:omittedSourceRecordings.length},
     attachmentCounts:{parsed:parsedAttachments,media:parsedMediaAttachments,exportedMedia:exportedMediaAttachments,
@@ -1390,6 +1422,9 @@ async function runConversion(file,target,options,state) {
   if (report.approximateObjects) details.push(report.approximateObjects+' 个对象采用近似转换');
   if (report.brushMappingObjects) details.push(report.brushMappingObjects+' 个对象的笔刷发生映射，详见报告');
   if (report.fontSubstitutions) details.push(report.fontSubstitutions+' 个对象的字体发生替换，详见报告');
+  if (report.fontVerification) details.push('Notability 文本字体审计：源字体 '+report.fontVerification.sourceFontNames.join('、')+
+    '；原生文本 '+report.fontVerification.nativeTextObjects+' 个，PDF 底图保留 '+
+    report.fontVerification.pdfBackgroundTextObjects+' 个。客户端字体替换数量未知，尚未实际验证');
   if (report.adjustedStrokeObjects) details.push(report.adjustedStrokeObjects+' 个笔迹对象的线宽被调整，调整前后宽度见报告');
   if (report.minimumWidthStrokeObjects) {
     let count=0, before=Infinity, beforeMax=-Infinity, after=Infinity, afterMax=-Infinity;

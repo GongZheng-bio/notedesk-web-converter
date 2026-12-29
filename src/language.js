@@ -47,7 +47,11 @@ const phrases = new Map(Object.entries({
   '原字体需在目标设备可用，否则自由笔记可能替换字体':'FreeNotes may substitute fonts missing on the destination device.',
   'MarginNote 写出为实验性单文档包，首次打开可能需要在 MarginNote 中重新链接源 PDF':'MarginNote export creates an experimental single-document package. You may need to relink the source PDF on first open.',
   '未识别对象未全面统计。视觉效果及选择、擦除和编辑能力未完成实际软件验证':'Unrecognized objects were not fully counted. Appearance, selection, erasing and editing have not been verified in the target app.',
-  '原字体需在目标设备可用，否则 Goodnotes 可能替换字体':'Goodnotes may substitute fonts missing on the destination device.'
+  '原字体需在目标设备可用，否则 Goodnotes 可能替换字体':'Goodnotes may substitute fonts missing on the destination device.',
+  'Notability 文本字体审计：源字体 ':'Notability text font audit. Source fonts ',
+  '；原生文本 ':'; native text objects ',
+  ' 个，PDF 底图保留 ':' and PDF background text objects ',
+  ' 个。客户端字体替换数量未知，尚未实际验证':'. Client font substitutions are unknown. App rendering has not been verified.'
 }));
 const counts = new Map(Object.entries({
   '个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中':'text objects also saved as MarginNote cards. Page text remains in the PDF background.',

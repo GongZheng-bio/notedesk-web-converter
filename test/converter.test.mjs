@@ -1770,6 +1770,10 @@ test('FreeNotes to Notability uses the companion PDF for legacy glyphs and retai
   assert.equal(result.report.readbackVerification.status,'passed');
   assert.equal(result.report.nativeObjects.stroke,1);
   assert.equal(result.report.pdfLayerObjects,2);
+  const glyphReport=result.report.fontVerification;
+  assert.equal(glyphReport.pdfBackgroundTextObjects,1);
+  assert.ok(glyphReport.objects.some(item=>item.page===1 && item.representation==='legacy-glyph' &&
+    item.output==='pdf-background' && /legacy glyph appearance/.test(item.reason)));
   assert.equal(result.report.unidentifiedObjects,0);
   assert.deepEqual(result.report.sourceAppearanceIssues,{unrecognizedRecords:0,unsupportedAppearances:1,
     unreadableRecords:0,unknownCountPages:[]});
@@ -3267,6 +3271,46 @@ test('Notability text blocks preserve UTF-16 spans and rotated inset on a second
   assert.ok(Math.abs(box.rotation-37)<1e-6);
   assert.deepEqual(box.runs.map(r=>[r.start,r.end]),[[0,1],[1,3],[3,4]]);
   assert.deepEqual(box.runs[1],{...text.runs[0],fontKey:'Georgia'});
+});
+
+test('FreeNotes to Notability preserves distinct rich-text font runs on export and readback',async()=>{
+  const text={kind:'text',text:'English 中文 emoji 🌙',fontKey:'Georgia',fontSize:18,color:'#123456',
+    rect:[20,30,260,90],runs:[
+      {start:8,end:10,fontKey:'PingFangSC-Regular',fontSize:17,color:'#654321'},
+      {start:11,end:18,fontKey:'Arial',fontSize:16,bold:true},
+    ]};
+  const source=await exportFreeNotes(documentModel('Font runs',[sheet([300,200],null,[text])]));
+  const converted=await convert(new File([source.bytes],'Font runs.freenotes'),'note',{editableText:true});
+  const reopened=await importNotability(await unzip(converted.bytes),'Font runs');
+  const [actual]=reopened.pages[0].annotations;
+  assert.equal(actual.text,text.text);
+  assert.equal(actual.fontKey,'Georgia');
+  assert.deepEqual(actual.runs.map(run=>[run.start,run.end,run.fontKey]),[
+    [0,8,'Georgia'],[8,10,'PingFangSC-Regular'],[10,11,'Georgia'],[11,18,'Arial'],
+  ]);
+  assert.equal(actual.text.length,19);
+  assert.equal(actual.runs.at(-1).end<actual.text.length,true);
+  assert.deepEqual(converted.report.objectEncoding[0].textFonts.encoded.sort(),
+    ['Arial','Georgia','PingFangSC-Regular'].sort());
+  assert.equal(converted.report.objectEncoding[0].textFonts.clientRendering,'not-tested');
+  const [fontRecord]=converted.report.fontVerification.objects;
+  assert.equal(converted.report.fontVerification.status,'client-not-tested');
+  assert.equal(converted.report.fontVerification.sourceTextObjects,1);
+  assert.equal(converted.report.fontVerification.nativeTextObjects,1);
+  assert.equal(converted.report.fontVerification.pdfBackgroundTextObjects,0);
+  assert.deepEqual(converted.report.fontVerification.encodedFontNames,['Arial','Georgia','PingFangSC-Regular']);
+  assert.deepEqual(converted.report.fontVerification.sourceFontNames,['Arial','Georgia','PingFangSC-Regular']);
+  assert.equal(fontRecord.page,1);
+  assert.equal(fontRecord.representation,'text');
+  assert.equal(fontRecord.output,'native');
+  assert.equal(fontRecord.reason,null);
+  assert.deepEqual(fontRecord.fonts,['Arial','Georgia','PingFangSC-Regular']);
+  assert.deepEqual(fontRecord.encodedFonts,['Arial','Georgia','PingFangSC-Regular']);
+  assert.equal(converted.report.fontVerification.clientSubstitutedObjects,null);
+  assert.match(converted.report.fontVerification.reason,/字体替换数量未知/);
+  assert.match(converted.note,/Notability 文本字体审计：源字体 Arial、Georgia、PingFangSC-Regular/);
+  assert.match(converted.note,/原生文本 1 个，PDF 底图保留 0 个/);
+  assert.match(converted.note,/客户端字体替换数量未知，尚未实际验证/);
 });
 
 test('cross-format conversion reports unknown Notability rich-text attributes',async()=>{
