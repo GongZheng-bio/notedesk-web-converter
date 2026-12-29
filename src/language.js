@@ -105,8 +105,8 @@ function detail(value) {
   const textPadding=value.match(/^([0-9]+) 个 Notability 文本框按导出计划增加了容器内边距，实际换行尚未验证$/);
   if (textPadding) return textPadding[1]+' Notability text boxes include the planned container padding. App line wrapping has yet to be verified.';
   const flattenedPressure=value.match(/^([0-9]+) 个笔迹对象因最小线宽限制丢失了粗细变化$/);
-  const equalizedWidths=value.match(/^([0-9]+) 组不同粗细的笔迹被调为同一最小线宽，详见报告$/);
-  if (equalizedWidths) return equalizedWidths[1]+' groups of strokes with different widths were set to the same minimum width. See report';
+  const equalizedWidths=value.match(/^([0-9]+) 组笔迹原本的最大线宽不同，调整后最大线宽相同，详见报告$/);
+  if (equalizedWidths) return equalizedWidths[1]+' groups of strokes had different peak widths before adjustment and share a peak width after adjustment. See the report.';
   if (flattenedPressure) return 'The minimum width removed width variation from '+flattenedPressure[1]+' stroke(s).';
   if (value === '1 个文本对象写入 MarginNote 可编辑卡片，已从 PDF 底图中排除')
     return '1 text object saved as an editable MarginNote card and removed from the PDF background.';
@@ -130,6 +130,10 @@ function detail(value) {
   if (value==='请对照原笔记核实配套 PDF 的页序及批注。输出回读无法确认两者一致') {
     return 'Check the companion PDF page order and annotations against the original notebook. Reading back the output cannot confirm that they match.';
   }
+  const companionOrder=value.match(/^配套 PDF 的 (\d+) \/ (\d+) 个替换页已匹配源页。请对照原笔记核实批注外观(?:。待核对页序：第 ([\d、]+) 页)?$/);
+  if (companionOrder) return 'Matched '+companionOrder[1]+' of '+companionOrder[2]+
+    ' replacement pages to the source. Check annotation appearance against the original notebook.'+
+    (companionOrder[3] ? ' Page order still needs checking on pages '+companionOrder[3].replaceAll('、',', ')+'.' : '');
   const pdfRecords=value.match(/^回读核对 (\d+) 页的输出 PDF 页序与内容流引用$/);
   if (pdfRecords) return 'Checked page order and content stream references for '+pdfRecords[1]+' pages in the output PDF.';
   const pdfPaperGeometry=value.match(/^回读核对 (\d+) 页的 PDF 底图裁切框和旋转$/);

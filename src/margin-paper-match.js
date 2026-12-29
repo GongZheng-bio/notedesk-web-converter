@@ -46,7 +46,44 @@ async function readPageTexts(bytes) {
   });
 }
 
-export async function matchMarginPaperText(originalPapers, referenceBytes, pages) {
+export function createCompanionTextMatcher(bytes) {
+  let reference;
+  const readReference=()=>reference??=readPageTexts(bytes);
+  return {
+    matchPaper:originalPapers=>matchPaperText(originalPapers,readReference),
+    matchObjects:sourcePages=>matchCompanionTextObjects(sourcePages,readReference),
+  };
+}
+
+// Match independent text objects that occur on exactly one source page.
+async function matchCompanionTextObjects(sourcePages, readReference) {
+  const owners=new Map();
+  for (const [index,items] of sourcePages.entries()) {
+    const keys=new Set(items.filter(item=>item.kind==='text').map(item=>normalizeText(item.text??'')));
+    for (const key of keys) {
+      if (key.length>=8) owners.set(key,owners.has(key) ? null : index+1);
+    }
+  }
+  if (![...owners.values()].some(Boolean)) return [];
+  const reference=await readReference();
+  return reference.map(({runs})=>{
+    const votes=new Map();
+    for (const key of new Set(runs.map(run=>run.value))) {
+      const page=owners.get(key);
+      if (page) votes.set(page,(votes.get(page)??0)+1);
+    }
+    const ranked=[...votes].sort((a,b)=>b[1]-a[1]);
+    const [page,objects]=ranked[0]??[];
+    if (objects>=3 && objects>=3*(ranked[1]?.[1]??0)) return {page,objects};
+    return null;
+  });
+}
+
+export function matchMarginPaperText(originalPapers, referenceBytes, pages) {
+  return matchPaperText(originalPapers,()=>readPageTexts(referenceBytes),pages);
+}
+
+async function matchPaperText(originalPapers, readReference, pages) {
   const documents=new Map();
   const sources=[];
   const owners=new Map();
@@ -59,7 +96,7 @@ export async function matchMarginPaperText(originalPapers, referenceBytes, pages
     sources.push({page,value,keys,runs,width,height});
   }
   const signatures=sources.map(source=>({...source,keys:[...source.keys].filter(key=>owners.get(key)===source.page)}));
-  const reference=await readPageTexts(referenceBytes);
+  const reference=await readReference();
   const matches=reference.map(({value})=>{
     const candidates=signatures.filter(source=>source.keys.length>=37 &&
       source.keys.every(key=>value.includes(key)) && value.includes(source.value));
@@ -101,6 +138,93 @@ export async function matchMarginPaperText(originalPapers, referenceBytes, pages
     return {page,confirmedRows:confirmedRows.size,confirmedBands:confirmedBands.size,
       ...(extraHeight>1 ? {extraHeight,misalignedRows:misalignedRows.size,rowsShiftedByExtraHeight:shiftedRows.size} : {})};
   });
+}
+
+// Compare visible image interiors at their original positions. Require both
+// color variation and a unique source page so repeated logos cannot identify it.
+export async function matchCompanionVisualPages(sourcePages,bytes,indices) {
+  if (typeof OffscreenCanvas==='undefined') return new Map();
+  const edge=12;
+  const context=new OffscreenCanvas(edge,edge).getContext('2d',{willReadFrequently:true});
+  const imageAnchors=[];
+  for (const [index,{size,annotations}] of sourcePages.entries()) {
+    if (typeof createImageBitmap!=='function') break;
+    const images=annotations.filter(item=>item.kind==='image' && !item.rotation &&
+      (item.opacity??1)===1 && item.bytes?.length && item.rect?.every(Number.isFinite))
+      .filter(({rect:[x,y,r,b]})=>x>=0 && y>=0 && r<=size[0] && b<=size[1] && r-x>=24 && b-y>=24)
+      .slice(0,8);
+    for (const {bytes:asset,rect} of images) {
+      let bitmap;
+      try {
+        bitmap=await createImageBitmap(new Blob([asset]));
+        context.clearRect(0,0,edge,edge);
+        context.drawImage(bitmap,0,0,edge,edge);
+        const {data}=context.getImageData(0,0,edge,edge);
+        if (data.some((value,i)=>i%4===3 && value!==255)) continue;
+        const varied=data.filter((value,i)=>i%4!==3 && Math.abs(value-data[i%4])>35).length;
+        if (varied>=edge*edge) imageAnchors.push({page:index+1,size,rect,data});
+      } catch {
+        // Unsupported image encodings do not supply page identity evidence.
+      } finally { bitmap?.close?.(); }
+    }
+  }
+  const inkAnchors=sourcePages.map(({size,annotations})=>{
+    const candidates=annotations.filter(item=>item.kind==='stroke' && item.line==='solid' &&
+      !item.brush && !item.blend && item.opacity>=.99 && item.width>=.5 &&
+      item.points.length>=2 && item.points.length<=600 &&
+      Math.hypot(item.points[0][0]-item.points.at(-1)[0],item.points[0][1]-item.points.at(-1)[1])>=15);
+    const stride=Math.max(1,Math.ceil(candidates.length/20));
+    return {size,ink:candidates.filter((_,index)=>index%stride===0).map(item=>({color:item.color,
+      marginNoteBlankSource:{points:item.points.map(([x,y])=>[x,-y]),width:item.width,sourcePageTop:0,rebuiltPageTop:0},
+    }))};
+  });
+  const hasInk=inkAnchors.some(({ink})=>ink.length>=3);
+  if (!hasInk && !imageAnchors.length) return new Map();
+  const scale=hasInk ? inkRenderScale : 1;
+  return withPdf(bytes,async pdf=>{
+    const matches=new Map();
+    for (const index of indices) {
+      const page=await pdf.getPage(index+1);
+      const viewport=page.getViewport({scale});
+      const width=Math.ceil(viewport.width),height=Math.ceil(viewport.height);
+      if (width*height>4_000_000*scale*scale) continue;
+      const canvas=new OffscreenCanvas(width,height),renderer=canvas.getContext('2d');
+      try {
+        await page.render({canvas:renderer.canvas,canvasContext:renderer,viewport}).promise;
+        const pages=new Set();
+        for (const {page:source,size,rect:[x,y,r,b],data} of imageAnchors) {
+          if (Math.abs(size[0]-viewport.width/scale)>.5 || Math.abs(size[1]-viewport.height/scale)>.5) continue;
+          context.drawImage(renderer.canvas,x*scale,y*scale,(r-x)*scale,(b-y)*scale,0,0,edge,edge);
+          const actual=context.getImageData(0,0,edge,edge).data;
+          let difference=0;
+          for (let i=0;i<data.length;i++) if (i%4!==3) difference+=Math.abs(actual[i]-data[i]);
+          if (difference/(edge*edge*3)<=8) pages.add(source);
+        }
+        if (pages.size===1) {
+          matches.set(index,{page:pages.values().next().value,method:'unique-rendered-image'});
+          continue;
+        }
+        if (!hasInk) continue;
+        const {data}=renderer.getImageData(0,0,width,height);
+        const candidates=inkAnchors.flatMap(({size,ink},sourceIndex)=>{
+          if (ink.length<3 || Math.abs(size[0]-viewport.width/inkRenderScale)>.5 ||
+              Math.abs(size[1]-viewport.height/inkRenderScale)>.5) return [];
+          const hits=ink.filter(item=>matchesBlankStroke(item,1,data,width,height)).length;
+          return [{page:sourceIndex+1,hits,total:ink.length}];
+        });
+        const strong=candidates.filter(({hits,total})=>hits>=3 && hits>=total*.75);
+        if (strong.length===1 && candidates.every(candidate=>candidate===strong[0] || candidate.hits<=1)) {
+          matches.set(index,{...strong[0],method:'unique-rendered-ink-paths'});
+        }
+      } catch {
+        // An unreadable page does not invalidate evidence from other pages.
+      } finally {
+        canvas.width=canvas.height=0;
+        page.cleanup();
+      }
+    }
+    return matches;
+  },true);
 }
 
 // Inspect the composited page so clipped or overpainted ink cannot pass.

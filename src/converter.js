@@ -1715,7 +1715,7 @@ async function runConversion(file,target,options,state) {
   const {changes:widthChangesWithOutput,counts:widthChangeOutput}=classifyWidthChangeOutput(widthChanges,objectEncoding);
   const minimumWidthGroups=new Map();
   for (const change of widthChangesWithOutput) {
-    if (change.output!=='native' || !change.minimumAppliedPoints || !change.targetObjectId) continue;
+    if (change.output!=='native' || change.sourceKind!=='stroke' || !change.minimumAppliedPoints || !change.targetObjectId) continue;
     const sourcePeak=change.before.reduce((peak,width)=>Math.max(peak,width),0);
     if (!(sourcePeak>0 && sourcePeak<change.minimum-1e-8) ||
         change.after.some(width=>width>0 && Math.abs(width-change.minimum)>1e-8)) continue;
@@ -1822,28 +1822,32 @@ async function runConversion(file,target,options,state) {
       unclassified:fragments.filter(item=>item.output==='unclassified').length,
     }};
   }
-  const textFontRecords=(documentedObjectEncoding??[]).flatMap(trace=>{
+  const appearanceByPage=new Map((appearancePages??[]).map(page=>[page.page,page]));
+  const textFontRecords=(target==='note' ? documentedObjectEncoding??[] : []).flatMap(trace=>{
     if(trace.modelKind!=='text') return [];
-    const item=traceModel.pages[(trace.sourcePage??model.pageOrder[trace.page-1])-1]
-      ?.annotations[(trace.modelObject??trace.object)-1];
+    const sourcePage=trace.sourcePage??model.pageOrder[trace.page-1];
+    const modelObject=trace.modelObject??trace.object;
+    const item=traceModel.pages[sourcePage-1]?.annotations[modelObject-1];
     const fonts=[...new Set([item?.fontKey,...(item?.runs??[]).map(run=>run.fontKey)]
       .filter(font=>typeof font==='string' && font))].sort();
     const legacyGlyph=Boolean(item?.glyphBounds);
     const usedDefaultFont=trace.textFonts?.usedDefault===true;
     if(!fonts.length && !legacyGlyph && !usedDefaultFont) return [];
     const output=trace.method==='pdf-background'?'pdf-background':trace.targetObjects.length?'native':'unresolved';
-    const pageAppearanceIssues=(appearancePages??[]).filter(page=>page.page===trace.page).flatMap(page=>page.objects);
-    const objectIssues=pageAppearanceIssues.filter(issue=>issue.sourceObjectId===trace.sourceObjectId);
-    const fallbackIssues=objectIssues.length?objectIssues:pageAppearanceIssues;
+    const appearancePage=appearanceByPage.get(output.appearancePages ? trace.page : sourcePage);
+    const objectIssues=(appearancePage?.objects??[]).filter(issue=>
+      issue.sourceObjectId!=null && issue.sourceObjectId===trace.sourceObjectId);
+    const wholePageFallback=output==='pdf-background' && Boolean(appearancePage) && !objectIssues.length && !legacyGlyph;
+    const details=[...new Set(objectIssues.map(issue=>issue.detail).filter(Boolean))];
+    if (wholePageFallback) details.push('companion-page');
     const reason=output==='pdf-background' && legacyGlyph ? 'FreeNotes legacy glyph appearance uses companion PDF' :
-      output==='pdf-background' && fallbackIssues.length ? [...new Set(fallbackIssues.map(issue=>issue.reason))].join('；') :
-        output==='pdf-background' ? trace.reason??'source appearance is preserved in the PDF background' :
-          output==='native' ? null : trace.reason??'text object has no verified output record';
-    return [{page:trace.page,sourcePage:trace.sourcePage??model.pageOrder[trace.page-1],
-      modelObject:trace.modelObject??trace.object,sourceObjectId:trace.sourceObjectId??null,
+      output==='pdf-background' && objectIssues.length ? [...new Set(objectIssues.map(issue=>issue.reason))].join('；') :
+        wholePageFallback ? '整页使用配套 PDF，文字随页面保留' :
+          output==='pdf-background' ? trace.reason??'source appearance is preserved in the PDF background' :
+            output==='native' ? null : trace.reason??'text object has no verified output record';
+    return [{page:trace.page,sourcePage,modelObject,sourceObjectId:trace.sourceObjectId??null,
       representation:legacyGlyph?'legacy-glyph':'text',fonts,output,reason,
-      ...(fallbackIssues.length && fallbackIssues.some(issue=>issue.detail)
-        ? {detail:[...new Set(fallbackIssues.map(issue=>issue.detail).filter(Boolean))].join('、')} : {}),
+      ...(details.length ? {detail:details.join('、')} : {}),
       encodedFonts:trace.textFonts?.encoded??[],...(usedDefaultFont ? {usedDefaultFont} : {})}];
   });
   const fontVerification=target==='note' && textFontRecords.length ? {
@@ -1859,7 +1863,8 @@ async function runConversion(file,target,options,state) {
         /页面边界|page-origin/.test(item.reason??'') || /page-origin/.test(item.detail??'') ? 'page-origin' :
         /字符高亮|character-highlight/.test(item.reason??'') || /character-highlight/.test(item.detail??'') ? 'character-highlight' :
         /字体未验证|font-unverified/.test(item.reason??'') || /font-unverified/.test(item.detail??'') ? 'font-unverified' :
-        'other-pdf-fallback';
+        item.detail==='companion-page' ? 'companion-page' :
+        ['text-layout','text-line-height'].includes(item.detail) ? item.detail : 'other-pdf-fallback';
       const entry=counts[reason]??={objects:0,fonts:new Set()};
       entry.objects++;
       for (const font of item.fonts) entry.fonts.add(font);
@@ -1873,7 +1878,10 @@ async function runConversion(file,target,options,state) {
   const minimumWidthChanges=widthChanges.filter(change=>change.minimumAppliedPoints>0);
   const minimumWidthStrokeChanges=minimumWidthChanges.filter(change=>change.sourceKind==='stroke');
   const minimumWidthShapeChanges=minimumWidthChanges.filter(change=>change.sourceKind==='shape');
-  const hasPageOrderEvidence=page=>['unique-background-match','unique-text-and-baseline-match'].includes(page.backgroundOrderCheck);
+  const hasPageOrderEvidence=page=>['unique-background-match','unique-text-and-baseline-match','unique-note-text-objects','unique-rendered-ink-paths','unique-rendered-image'].includes(page.backgroundOrderCheck);
+  const pageOrderEvidence=(appearancePages??[]).filter(hasPageOrderEvidence)
+    .map(({page,backgroundOrderCheck})=>({page,method:backgroundOrderCheck}));
+  const uncheckedPageOrder=(appearancePages??[]).filter(page=>!hasPageOrderEvidence(page)).map(({page})=>page);
   const verifiedMarginInkPages=(appearancePages??[]).filter(page=>page.verifiedBlankInk>0);
   const report={version:1,status:'exported',...state,
     modelObjects:{...modelObjects,total},nativeObjects:{...native,total:nativeTotal},
@@ -1882,13 +1890,15 @@ async function runConversion(file,target,options,state) {
     objectEncoding:documentedObjectEncoding,encodedObjects,pdfBackgroundObjects:flattened,partlyFlattenedObjects,
     ...(objectEncodingSummary ? {objectEncodingSummary} : {}),
     ...(appearancePages ? {appearancePages,companionPdfVerification:{
-      sourcePageOrder:'not-confirmed',sourceObjectAppearance:'not-compared',
+      sourcePageOrder:pageOrderEvidence.length
+        ? (uncheckedPageOrder.length ? 'partially-matched' : 'all-replacement-pages-matched') : 'not-confirmed',
+      sourceObjectAppearance:'not-compared',
       replacementPages:appearancePages.map(({page})=>page),
-      ...(source==='marginpkg' ? {
-        pageOrderEvidence:appearancePages.filter(hasPageOrderEvidence).map(({page,backgroundOrderCheck})=>({page,method:backgroundOrderCheck})),
-        uncheckedPageOrder:appearancePages.filter(page=>!hasPageOrderEvidence(page)).map(({page})=>page),
-        verifiedBlankInkPages:verifiedMarginInkPages.map(({page,verifiedBlankInk})=>({page,objects:verifiedBlankInk})),
+      ...(source==='marginpkg' || source==='freenotes' ? {
+        pageOrderEvidence,uncheckedPageOrder,
       } : {}),
+      ...(source==='marginpkg' ? {verifiedBlankInkPages:verifiedMarginInkPages.map(
+        ({page,verifiedBlankInk})=>({page,objects:verifiedBlankInk}))} : {}),
     }} : {}),
     ...(output.pdfLinkTargetPagesAdded?.length ? {pdfLinkTargetPagesAdded:output.pdfLinkTargetPagesAdded} : {}),
     ...(model.pdfInkFallbacks?.length ? {pdfInkFallbacks:model.pdfInkFallbacks} : {}),
@@ -1953,9 +1963,11 @@ async function runConversion(file,target,options,state) {
   if (report.pdfByteVerification) details.push(source==='pdf'
     ? '导出 PDF 与输入 PDF 字节一致' : '导出 PDF 与配套 PDF 字节一致');
   if (report.companionPdfVerification) {
-    const uncertain=appearancePages.filter(page=>!hasPageOrderEvidence(page)).map(page=>page.page);
-    details.unshift('请对照原笔记核实配套 PDF 的页序及批注。输出回读无法确认两者一致'+
-      (uncertain.length ? '。第 '+uncertain.join('、')+' 页无法通过底图区分或确认页序' : ''));
+    const matched=pageOrderEvidence.length;
+    if (matched) details.unshift('配套 PDF 的 '+matched+' / '+appearancePages.length+' 个替换页已匹配源页。请对照原笔记核实批注外观'+
+      (uncheckedPageOrder.length ? '。待核对页序：第 '+uncheckedPageOrder.join('、')+' 页' : ''));
+    else details.unshift('请对照原笔记核实配套 PDF 的页序及批注。输出回读无法确认两者一致'+
+      (uncheckedPageOrder.length ? '。第 '+uncheckedPageOrder.join('、')+' 页无法通过底图区分或确认页序' : ''));
   }
   if (readback.pdfPageRecordVerifiedPages) details.push('回读核对 '+readback.pdfPageRecordVerifiedPages.length+' 页的输出 PDF 页序与内容流引用');
   if (readback.pdfPageGeometryVerifiedPages) details.push('回读核对 '+readback.pdfPageGeometryVerifiedPages.length+' 页的 PDF 底图裁切框和旋转');
@@ -2041,7 +2053,7 @@ async function runConversion(file,target,options,state) {
   if (report.pressureVariationFlattenedStrokeObjects) details.push(report.pressureVariationFlattenedStrokeObjects+
     ' 个笔迹对象因最小线宽限制丢失了粗细变化');
   if (equalizedMinimumWidths.length) details.push(equalizedMinimumWidths.length+
-    ' 组不同粗细的笔迹被调为同一最小线宽，详见报告');
+    ' 组笔迹原本的最大线宽不同，调整后最大线宽相同，详见报告');
   if (report.visibilityAdjustedStrokeObjects) details.push(report.visibilityAdjustedStrokeObjects+
     ' 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告');
   if (report.rendererCompensatedStrokeObjects) details.push(report.rendererCompensatedStrokeObjects+' 个笔迹对象使用渲染补偿线宽，详见报告');

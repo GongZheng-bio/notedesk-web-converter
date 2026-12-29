@@ -39,6 +39,14 @@ function writeTextStyles(objects, item, scale) {
   function fontName(style) {
     let font = style.fontKey ?? 'PingFangSC-Regular';
     if (font === 'Helvetica Neue') font = 'HelveticaNeue';
+    if (/^Arial(?:-(?:BoldItalic|Bold|Italic))?(?:MT)?$/.test(font) && (style.bold!=null || style.italic!=null)) {
+      const bold=style.bold??font.includes('Bold');
+      const italic=style.italic??font.includes('Italic');
+      const suffix=(bold?'Bold':'')+(italic?'Italic':'');
+      if (suffix) return 'Arial-'+suffix+'MT';
+      if (font.includes('-')) return 'ArialMT';
+    }
+
     // FreeNotes reads the PostScript face from NSFont. Goodnotes can
     // store the family and weight separately, even in a rich text run.
     if (font === 'Futura') return style.bold ? 'Futura-Bold' : style.italic ? 'Futura-MediumItalic' : 'Futura-Medium';
@@ -1432,7 +1440,8 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             'FreeNotes 字形外观不能从字体名称和边界可靠重建' : detail==='font-unverified' ?
             'FreeNotes 字体未验证，无法确认 Notability 或浏览器能按原字体绘制' : detail==='text-page-origin' ?
             '原生文本框的定位点超出本页，使用配套 PDF 保留文字位置及排版' : detail==='text-background' ?
-            'Notability 原生文本框无法保留此背景，使用配套 PDF 保留文字外观' : '使用配套 PDF 保留源字体及文字排版'});
+            'Notability 原生文本框无法保留此背景，使用配套 PDF 保留文字外观' : detail==='text-line-height' ?
+            'Notability 原生文本框无法保留此多行文本的行高，请使用配套 PDF 保留原排版' : '使用配套 PDF 保留源字体及文字排版'});
       }
     }
     if (appearancePdf && imageNeedsSourceAppearance) {
@@ -1537,14 +1546,98 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       const replacements=new Map(appearancePages.map(entry=>[entry.page-1,entry]));
       const checkPaperOrder=createCompanionPaperOrderCheck(appearancePdf,pages.length,index=>
         originalAppearancePapers.get(index)??pages[index]);
+      const unresolvedOrder=[];
       for (const index of pages.keys()) {
         try {
           // Retained pages can still receive links from the supplied PDF.
           const result=await checkPaperOrder(index);
           const entry=replacements.get(index);
           if (entry) entry.backgroundOrderCheck=result;
+          if (result!=='unique-background-match') unresolvedOrder.push(index);
         } catch (error) {
           throw objectFailure(index+1,'FreeNotes 手写 PDF',error.message);
+        }
+      }
+      const originalPapers=new Map(pages.flatMap((page,index)=>{
+        const paper=(originalAppearancePapers.get(index)??page).paper;
+        return paper?.originalBytes ? [[index+1,paper]] : [];
+      }));
+      let textMatcher;
+      if (appearanceBytes && unresolvedOrder.length) {
+        try {
+          const {createCompanionTextMatcher}=await import('./margin-paper-match.js');
+          textMatcher=createCompanionTextMatcher(appearanceBytes);
+        } catch {
+          // Text extraction is optional evidence for page identity.
+        }
+      }
+      if (textMatcher && originalPapers.size) {
+        let matches;
+        try {
+          matches=await textMatcher.matchPaper(originalPapers);
+        } catch {
+          // Without extractable text the structural check remains the available evidence.
+        }
+        for (const index of unresolvedOrder) {
+          const match=matches?.[index];
+          if (!match) continue;
+          if (match.page!==index+1) {
+            const error=objectFailure(index+1,'FreeNotes 手写 PDF',
+              '提供的 PDF 对应页正文与原笔记第 '+match.page+' 页相同，请核对页序');
+            Object.assign(error.objectIssue,{matchedSourcePage:match.page,pageIdentityMethod:'unique-normalized-pdf-text'});
+            throw error;
+          }
+          const entry=replacements.get(index);
+          if (entry && match.confirmedRows>=2) entry.backgroundOrderCheck='unique-text-and-baseline-match';
+        }
+      }
+      if (textMatcher) {
+        let matches;
+        try {
+          const sourcePages=pages.map((page,index)=>appearanceSourceAnnotations.get(index+1)??page.annotations);
+          matches=await textMatcher.matchObjects(sourcePages);
+        } catch {
+          // Some companion exports rasterize the text or omit its character mapping.
+        }
+        for (const index of unresolvedOrder) {
+          const match=matches?.[index];
+          if (!match) continue;
+          if (match.page!==index+1) {
+            const error=objectFailure(index+1,'FreeNotes 手写 PDF',
+              '提供的 PDF 对应页包含原笔记第 '+match.page+' 页的文字，请核对页序');
+            Object.assign(error.objectIssue,{matchedSourcePage:match.page,
+              pageIdentityMethod:'unique-note-text-objects',matchedTextObjects:match.objects});
+            throw error;
+          }
+          const entry=replacements.get(index);
+          if (entry && entry.backgroundOrderCheck!=='unique-text-and-baseline-match') {
+            entry.backgroundOrderCheck='unique-note-text-objects';
+            entry.matchedTextObjects=match.objects;
+          }
+        }
+      }
+      const visualPages=unresolvedOrder.filter(index=>replacements.has(index) &&
+        !['unique-text-and-baseline-match','unique-note-text-objects'].includes(replacements.get(index).backgroundOrderCheck));
+      if (appearanceBytes && visualPages.length && visualPages.length*pages.length<=1200) {
+        let matches;
+        try {
+          const {matchCompanionVisualPages}=await import('./margin-paper-match.js');
+          const sourcePages=pages.map((page,index)=>({size:page.size,
+            annotations:appearanceSourceAnnotations.get(index+1)??page.annotations}));
+          matches=await matchCompanionVisualPages(sourcePages,appearanceBytes,visualPages);
+        } catch {
+          // A rendering failure leaves page identity unresolved.
+        }
+        for (const [index,match] of matches??[]) {
+          const inkEvidence=match.hits===undefined ? {} : {matchedInkObjects:match.hits};
+          if (match.page!==index+1) {
+            const object=match.hits===undefined ? '图片' : '笔迹';
+            const error=objectFailure(index+1,'FreeNotes 手写 PDF',
+              '提供的 PDF 对应页包含原笔记第 '+match.page+' 页的'+object+'，请核对页序');
+            Object.assign(error.objectIssue,{matchedSourcePage:match.page,pageIdentityMethod:match.method,...inkEvidence});
+            throw error;
+          }
+          Object.assign(replacements.get(index),{backgroundOrderCheck:match.method,...inkEvidence});
         }
       }
     }
@@ -1622,7 +1715,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     const unresolvedPages=appearancePages.filter(page=>page.objects.some(issue=>!isMask(issue) && !issue.alreadyCounted));
     const glyphPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 文本' && issue.alreadyCounted && !issue.detail));
     const layoutPages=appearancePages.filter(page=>page.objects.some(issue=>
-      ['text-layout','text-background','text-page-origin','font-unverified'].includes(issue.detail)));
+      ['text-layout','text-background','text-line-height','text-page-origin','font-unverified'].includes(issue.detail)));
     const highlightPages=appearancePages.filter(page=>page.objects.some(issue=>issue.detail==='character-highlight'));
     const markerPages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 荧光笔'));
     const tapePages=appearancePages.filter(page=>page.objects.some(issue=>issue.type==='FreeNotes 印花胶带'));

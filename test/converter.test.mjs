@@ -2344,6 +2344,7 @@ test('FreeNotes whole-notebook PDF preserves populated and blank pages without n
   assert.deepEqual(direct.report.pdfByteVerification,{reference:'companion-pdf',status:'identical'});
   assert.deepEqual(direct.report.companionPdfVerification,{
     sourcePageOrder:'not-confirmed',sourceObjectAppearance:'not-compared',replacementPages:[1,2],
+    pageOrderEvidence:[],uncheckedPageOrder:[1,2],
   });
   assert.match(direct.note,/请对照原笔记核实配套 PDF 的页序及批注/);
   assert.deepEqual(direct.report.appearancePages.map(page=>page.backgroundOrderCheck),
@@ -2467,6 +2468,131 @@ test('FreeNotes rejects an adjacent original PDF page substituted for a text pag
   const {report}=await convert(source,'note',{appearancePdf:await companion([1,2,3])});
   assert.equal(report.readbackVerification.status,'passed');
   assert.deepEqual(report.appearancePages.map(({page})=>page),[1]);
+});
+
+test('FreeNotes checks page identity after companion PDF streams are rebuilt',async()=>{
+  const size=[321,456];
+  const paragraphs=[
+    ['Mangrove roots shelter young fish near the coast','Tides carry sediment toward the sheltered estuary'],
+    ['Ancient glaciers carved deep valleys beneath granite cliffs','Meltwater collects in the lakes below the mountain'],
+  ];
+  const makePaper=async(order,annotated=false)=>{
+    const doc=await PDFDocument.create();
+    for (const index of order) {
+      const page=doc.addPage(size);
+      paragraphs[index].forEach((line,row)=>page.drawText(line,{x:15,y:390-row*30,size:10}));
+      if (annotated) page.drawText('Extra handwriting appearance',{x:15,y:220,size:12});
+    }
+    return doc;
+  };
+  const paper=await makePaper([0,1]);
+  const captions=paragraphs.map((_,index)=>sheet(size,{pdf:paper,index},[
+    {kind:'text',text:'Handwriting appearance',fontKey:'CustomFace',fontSize:16,rect:[15,220,220,250]},
+  ]));
+  const source=await exportFreeNotes(documentModel('Companion identity',captions));
+  const file=new File([source.bytes],'Companion identity.freenotes');
+  for (const order of [[1,0],[1,1]]) {
+    const pdf=await makePaper(order,true);
+    await assert.rejects(convert(file,'note',{appearancePdf:new Blob([await pdf.save()])}),error=>
+      error.objectIssue?.page===1 && error.objectIssue?.matchedSourcePage===2 &&
+      error.objectIssue?.pageIdentityMethod==='unique-normalized-pdf-text');
+  }
+  const pdf=await makePaper([0,1],true);
+  const result=await convert(file,'note',{appearancePdf:new Blob([await pdf.save()])});
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.deepEqual(result.report.appearancePages.map(page=>page.backgroundOrderCheck),
+    ['unique-text-and-baseline-match','unique-text-and-baseline-match']);
+  assert.deepEqual(result.report.companionPdfVerification.uncheckedPageOrder,[]);
+  assert.equal(result.report.companionPdfVerification.sourcePageOrder,'all-replacement-pages-matched');
+  assert.deepEqual(result.report.companionPdfVerification.pageOrderEvidence.map(entry=>entry.page),[1,2]);
+});
+
+test('FreeNotes detects swapped companion pages using unique note text without a PDF background',async()=>{
+  const size=[321,456];
+  const labels=[['Northern lighthouse','Quiet sandy harbor','Weathered wooden dock'],
+    ['Mountain observatory','Frozen alpine basin','Steep granite ridge']];
+  const source=await exportFreeNotes(documentModel('Text identity',labels.map(lines=>sheet(size,null,
+    lines.map((text,row)=>({kind:'text',text,fontKey:'CustomFace',fontSize:16,
+      rect:[15,40+35*row,250,66+35*row]}))))));
+  const file=new File([source.bytes],'Text identity.freenotes');
+  const companion=async order=>{
+    const doc=await PDFDocument.create();
+    for(const index of order) {
+      const page=doc.addPage(size);
+      labels[index].forEach((text,row)=>page.drawText(text,{x:15,y:400-35*row,size:16}));
+    }
+    return new Blob([await doc.save()]);
+  };
+  const good=await convert(file,'note',{appearancePdf:await companion([0,1])});
+  assert.equal(good.report.readbackVerification.status,'passed');
+  assert.deepEqual(good.report.appearancePages.map(page=>page.matchedTextObjects),[3,3]);
+  assert.deepEqual(good.report.companionPdfVerification.pageOrderEvidence.map(entry=>entry.method),
+    ['unique-note-text-objects','unique-note-text-objects']);
+  for(const order of [[1,0],[1,1]]) {
+    const appearancePdf=await companion(order);
+    await assert.rejects(convert(file,'note',{appearancePdf}),error=>error.objectIssue?.page===1 &&
+      error.objectIssue?.matchedSourcePage===2 && error.objectIssue?.pageIdentityMethod==='unique-note-text-objects');
+  }
+});
+
+test('FreeNotes checks ink on swapped companion pages while accepting repeated blank pages',async t=>{
+  if (typeof OffscreenCanvas==='undefined') return t.skip('Canvas unavailable');
+  const size=[321,456];
+  const pages=[35,175].map(x=>sheet(size,null,[40,85,130].map(y=>
+    stroke([[x,y],[x+38,y+11]],[2,2],'#123456',1))));
+  pages.push(sheet(size),sheet(size));
+  const model=documentModel('Ink identity',pages);
+  const source=await exportFreeNotes(model);
+  const file=new File([source.bytes],'Ink identity.freenotes');
+  const run=async order=>convert(file,'note',{
+    preserveAllPdfPages:true,appearancePdf:new Blob([await makePdf(model,order)]),
+  });
+  const {report,note}=await run([1,2,3,4]);
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.deepEqual(report.companionPdfVerification.pageOrderEvidence,[1,2].map(page=>
+    ({page,method:'unique-rendered-ink-paths'})));
+  assert.deepEqual(report.companionPdfVerification.uncheckedPageOrder,[3,4]);
+  assert.equal(report.companionPdfVerification.sourcePageOrder,'partially-matched');
+  assert.match(note,/2 \/ 4 个替换页已匹配源页.*待核对页序：第 3、4 页/);
+  const {english}=await import('../src/language.js');
+  assert.match(english('4 页 · '+note),/Matched 2 of 4 replacement pages.*pages 3, 4/);
+  for (const order of [[2,1,3,4],[2,2,3,4]]) {
+    await assert.rejects(run(order),error=>error.objectIssue?.page===1 &&
+      error.objectIssue?.matchedSourcePage===2 && error.objectIssue?.matchedInkObjects===3);
+  }
+});
+
+test('FreeNotes detects a displaced image-only companion page',async t=>{
+  if (typeof createImageBitmap!=='function' || typeof OffscreenCanvas==='undefined') return t.skip('Image decoding unavailable');
+  const size=[321,456];
+  const pages=[];
+  for (const colors of [['#b02518','#12a655'],['#215ba6','#f3b444']]) {
+    const canvas=new OffscreenCanvas(120,80);
+    const context=canvas.getContext('2d');
+    context.fillStyle=colors[0];
+    context.fillRect(0,0,120,80);
+    context.fillStyle=colors[1];
+    context.fillRect(0,0,60,80);
+    const bytes=new Uint8Array(await (await canvas.convertToBlob({type:'image/png'})).arrayBuffer());
+    pages.push(sheet(size,null,[{kind:'image',bytes,rect:[40,55,160,135]}]));
+  }
+  const model=documentModel('Image page identity',pages);
+  const source=await exportFreeNotes(model);
+  const file=new File([source.bytes],'Image page identity.freenotes');
+  const run=async order=>convert(file,'note',{
+    preserveAllPdfPages:true,appearancePdf:new Blob([await makePdf(model,order)]),
+  });
+  const {bytes,report}=await run([1,2]);
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.deepEqual(report.companionPdfVerification.pageOrderEvidence,[1,2].map(page=>
+    ({page,method:'unique-rendered-image'})));
+  const restored=await importNotability(await unzip(bytes),'Image page identity');
+  assert.equal(restored.pages.length,2);
+  assert.ok(restored.pages.every(page=>page.paper && !page.annotations.length));
+  for (const order of [[2,1],[2,2]]) {
+    await assert.rejects(run(order),error=>error.objectIssue?.page===1 &&
+      error.objectIssue?.matchedSourcePage===2 && error.objectIssue?.pageIdentityMethod==='unique-rendered-image');
+  }
 });
 
 test('FreeNotes to Notability uses the source PDF for a later page header image',async()=>{
@@ -2826,6 +2952,27 @@ test('Notability to FreeNotes reports the display floor for wholly thin standard
   });
 });
 
+test('Notability to FreeNotes measures thin pressure samples without counting zero-width tips', async () => {
+  const samples=[[0,.4,0],[0,.4,.6,0],[0,.4,3,0],[0,2.1,3,0]];
+  const strokes=samples.map((widths,row)=>stroke(
+    widths.map((_,index)=>[20+20*index,50+60*row+index]),widths,'#1647a0',1));
+  const source=await exportNotability(documentModel('Pressure audit',[sheet([791,755],null,strokes)]));
+  const result=await convert(new File([source.bytes],'Pressure audit.note'),'freenotes');
+  const [{annotations}]=(await importFreeNotes(await unzip(result.bytes),'Pressure audit')).pages;
+  const round=values=>values.map(value=>+value.toFixed(5));
+  assert.deepEqual(annotations.map(item=>round(item.widthFactors.map(factor=>item.width*factor))),
+    [[0,2,0],[0,2,2,0],samples[2],samples[3]]);
+  const changes=result.report.widthChanges;
+  assert.deepEqual(changes.map(change=>round(change.before)),samples.slice(0,2));
+  assert.deepEqual(changes.map(change=>change.after),[[0,2,0],[0,2,2,0]]);
+  assert.deepEqual(changes.map(change=>change.minimumAppliedPoints),[1,2]);
+  assert.deepEqual(changes.map(change=>Boolean(change.pressureVariationFlattenedByMinimum)),[false,true]);
+  assert.deepEqual(changes.map(change=>change.targetObjectId),annotations.slice(0,2).map(item=>item.targetObjectId));
+  assert.equal(result.report.readbackVerification.strokeComparison.comparedEncodedWidthPoints,15);
+  assert.ok(result.report.readbackVerification.strokeComparison.maxPositionDeltaPt<.0001);
+  assert.match(result.note,/2 个笔迹对象的 3 个极细采样点由 0\.400–0\.600 pt 调至 2\.000 pt/);
+});
+
 test('Notability to FreeNotes reports when distinct native ink widths collapse to the same floor', async () => {
   const strokes=[.4,.7,2.05].map((width,index)=>stroke(
     [[12,24+40*index],[28,29+40*index],[41,27+40*index]], [width,width,width], '#1647a0',1));
@@ -2839,9 +2986,9 @@ test('Notability to FreeNotes reports when distinct native ink widths collapse t
   assert.equal(group.outputWidth,2);
   assert.deepEqual(group.strokes.map(item=>[item.object,+item.sourcePeak.toFixed(3),item.targetObjectId]),
     [[1,.4,restored.pages[0].annotations[0].targetObjectId],[2,.7,restored.pages[0].annotations[1].targetObjectId]]);
-  assert.match(result.note,/1 组不同粗细的笔迹被调为同一最小线宽/);
+  assert.match(result.note,/1 组笔迹原本的最大线宽不同，调整后最大线宽相同/);
   const {english}=await import('../src/language.js');
-  assert.match(english(result.pages+' 页 · '+result.note),/set to the same minimum width/);
+  assert.match(english(result.pages+' 页 · '+result.note),/share a peak width after adjustment/);
 });
 
 test('Notability to FreeNotes retains opaque straight lines and polygon outlines as native geometry', async () => {
@@ -4032,12 +4179,13 @@ test('FreeNotes to Notability preserves distinct rich-text font runs on export a
   assert.equal(actual.text,text.text);
   assert.equal(actual.fontKey,'Georgia');
   assert.deepEqual(actual.runs.map(run=>[run.start,run.end,run.fontKey]),[
-    [0,8,'Georgia'],[8,10,'PingFangSC-Regular'],[10,11,'Georgia'],[11,18,'Arial'],
+    [0,8,'Georgia'],[8,10,'PingFangSC-Regular'],[10,11,'Georgia'],[11,18,'Arial-BoldMT'],
   ]);
+  assert.equal(actual.runs.at(-1).bold,true);
   assert.equal(actual.text.length,19);
   assert.equal(actual.runs.at(-1).end<actual.text.length,true);
   assert.deepEqual(converted.report.objectEncoding[0].textFonts.encoded.sort(),
-    ['Arial','Georgia','PingFangSC-Regular'].sort());
+    ['Arial-BoldMT','Georgia','PingFangSC-Regular'].sort());
   assert.equal(converted.report.objectEncoding[0].textFonts.clientRendering,'not-tested');
   const [fontRecord]=converted.report.fontVerification.objects;
   assert.equal(converted.report.fontVerification.status,'client-not-tested');
@@ -4045,17 +4193,17 @@ test('FreeNotes to Notability preserves distinct rich-text font runs on export a
   assert.equal(converted.report.fontVerification.nativeTextObjects,1);
   assert.equal(converted.report.fontVerification.pdfBackgroundTextObjects,0);
   assert.deepEqual(converted.report.fontVerification.fallbackReasons,[]);
-  assert.deepEqual(converted.report.fontVerification.encodedFontNames,['Arial','Georgia','PingFangSC-Regular']);
-  assert.deepEqual(converted.report.fontVerification.sourceFontNames,['Arial','Georgia','PingFangSC-Regular']);
+  assert.deepEqual(converted.report.fontVerification.encodedFontNames,['Arial-BoldMT','Georgia','PingFangSC-Regular']);
+  assert.deepEqual(converted.report.fontVerification.sourceFontNames,['Arial-BoldMT','Georgia','PingFangSC-Regular']);
   assert.equal(fontRecord.page,1);
   assert.equal(fontRecord.representation,'text');
   assert.equal(fontRecord.output,'native');
   assert.equal(fontRecord.reason,null);
-  assert.deepEqual(fontRecord.fonts,['Arial','Georgia','PingFangSC-Regular']);
-  assert.deepEqual(fontRecord.encodedFonts,['Arial','Georgia','PingFangSC-Regular']);
+  assert.deepEqual(fontRecord.fonts,['Arial-BoldMT','Georgia','PingFangSC-Regular']);
+  assert.deepEqual(fontRecord.encodedFonts,['Arial-BoldMT','Georgia','PingFangSC-Regular']);
   assert.equal(converted.report.fontVerification.clientSubstitutedObjects,null);
   assert.match(converted.report.fontVerification.reason,/字体替换数量未知/);
-  assert.match(converted.note,/Notability 文本字体审计：源字体 Arial、Georgia、PingFangSC-Regular/);
+  assert.match(converted.note,/Notability 文本字体审计：源字体 Arial-BoldMT、Georgia、PingFangSC-Regular/);
   assert.match(converted.note,/原生文本 1 个，PDF 底图保留 0 个/);
   assert.match(converted.note,/底图原因/);
   const {english}=await import('../src/language.js');
@@ -4066,7 +4214,8 @@ test('FreeNotes to Notability preserves distinct rich-text font runs on export a
 test('FreeNotes unknown fonts require a companion PDF for Notability',async()=>{
   const size=[300,200];
   const text={kind:'text',text:'自定义字体',fontKey:'CustomFace',fontSize:18,color:'#123456',rect:[20,30,180,65]};
-  const source=await exportFreeNotes(documentModel('Unknown font',[sheet(size,null,[text])]));
+  const systemText={...text,text:'System text',fontKey:'Helvetica Neue',rect:[20,90,180,125]};
+  const source=await exportFreeNotes(documentModel('Unknown font',[sheet(size,null,[text,systemText])]));
   const input=new File([source.bytes],'Unknown font.freenotes');
   const pdf=await PDFDocument.create();
   pdf.addPage(size).drawText('appearance',{x:20,y:145,size:18});
@@ -4080,12 +4229,57 @@ test('FreeNotes unknown fonts require a companion PDF for Notability',async()=>{
     });
     const result=await convert(input,'note',{editableText,appearancePdf});
     assert.equal(result.report.readbackVerification.status,'passed');
-    assert.deepEqual(result.report.fontVerification.fallbackReasons,[{reason:'font-unverified',objects:1,fonts:['CustomFace']}]);
+    assert.deepEqual(result.report.fontVerification.fallbackReasons,[
+      {reason:'font-unverified',objects:1,fonts:['CustomFace']},
+      {reason:editableText ? 'companion-page' : 'text-layout',objects:1,fonts:['HelveticaNeue']},
+    ]);
     assert.equal(result.report.appearancePages[0].objects[0].detail,'font-unverified');
     const [page]=(await importNotability(await unzip(result.bytes),'Unknown font')).pages;
     assert.ok(page.paper?.pdf);
     assert.equal(page.annotations.length,0);
   }
+});
+
+test('FreeNotes preserves custom multiline spacing in a companion PDF for Notability',async()=>{
+  const size=[612,792];
+  const text={kind:'text',text:'First line\nSecond line',fontKey:'HelveticaNeue',fontSize:22,
+    lineHeight:45,align:'right',rect:[55,60,525,170]};
+  const source=await exportFreeNotes(documentModel('Custom spacing',[
+    sheet(size,null,[text]),sheet(size,null,[{...text,text:'Editable label',lineHeight:undefined,rotation:17}]),
+  ]));
+  const file=new File([source.bytes],'Custom spacing.freenotes');
+  await assert.rejects(convert(file,'note',{editableText:true}),error=>
+    error.objectIssue?.page===1 && error.objectIssue?.detail==='text-line-height');
+  const pdf=await PDFDocument.create();
+  const first=pdf.addPage(size);
+  first.drawText('First line',{x:400,y:710,size:22});
+  first.drawText('Second line',{x:375,y:665,size:22});
+  pdf.addPage(size);
+  const appearancePdf=new Blob([await pdf.save()]);
+  const {bytes,report}=await convert(file,'note',{editableText:true,appearancePdf});
+  const restored=await importNotability(await unzip(bytes),'Custom spacing');
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.deepEqual(report.appearancePages.map(page=>page.page),[1]);
+  assert.equal(report.appearancePages[0].objects[0].detail,'text-line-height');
+  assert.equal(report.fontVerification.fallbackReasons[0].reason,'text-line-height');
+  assert.ok(await samePdfPage({pdf:await readPdf(new Uint8Array(await appearancePdf.arrayBuffer())),index:0},
+    restored.pages[0].paper.pdf,restored.pages[0].paper.index));
+  assert.equal(restored.pages[0].annotations.length,0);
+  assert.equal(restored.pages[1].annotations[0].text,'Editable label');
+  assert.equal(restored.pages[1].annotations[0].rotation,17);
+});
+
+test('Arial bold and italic survive FreeNotes archive and Notability export',async()=>{
+  const text={kind:'text',text:'plain slant bold both',fontKey:'Arial',fontSize:18,rect:[30,50,280,100],
+    runs:[{start:6,end:11,italic:true},{start:12,end:16,bold:true},{start:17,end:21,bold:true,italic:true}]};
+  const source=await exportFreeNotes(documentModel('Arial styles',[sheet([300,200],null,[text])]));
+  const out=await convert(new File([source.bytes],'Arial styles.freenotes'),'note',{editableText:true});
+  const reopened=await importNotability(await unzip(out.bytes),'Arial styles');
+  const [box]=reopened.pages[0].annotations;
+  assert.equal(box.text,text.text);
+  assert.deepEqual(box.runs.filter(run=>run.bold||run.italic).map(run=>[run.fontKey,run.bold,run.italic]),[
+    ['Arial-ItalicMT',false,true],['Arial-BoldMT',true,false],['Arial-BoldItalicMT',true,true],
+  ]);
 });
 
 test('FreeNotes Helvetica Neue remains eligible for Notability native text',async()=>{

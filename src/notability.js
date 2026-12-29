@@ -814,6 +814,7 @@ export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,all
   if (sourceFormat==='freenotes' && !hasNotabilitySafeFont(item)) return 'font-unverified';
   if (!editableText) return;
   if (item.backgroundColor) return 'text-background';
+  if (sourceFormat==='freenotes' && item.lineHeight>0 && item.text?.includes('\n')) return 'text-line-height';
   if (!allowHighlight && (item.highlightColor || item.runs?.some(run=>run.highlightColor))) return 'character-highlight';
   // The native box origin is offset by a rotated five-unit inset.
   const angle=(item.rotation??0)*Math.PI/180;
