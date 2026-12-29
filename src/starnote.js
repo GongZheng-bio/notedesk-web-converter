@@ -16,6 +16,57 @@ const json=(row,k)=>JSON.parse(row.text(k)||'{}');
 const alpha=color=>(color>>>24)/255;
 const rows=bytes=>new Wire(bytes).all(1).map(b=>new Wire(b));
 
+// Read the supported version 3 font spans without interpreting arbitrary HTML.
+function readTextSpans(html,item,textScale) {
+  const unsupported=()=>Error('StarNote 富文本样式无法可靠解析，请提供包含此页外观的配套 PDF');
+  const wrapper=html.match(/^<version data-client="(?:iOS|HarmonyOS)" data-version="[23]"><\/version><div align="(left|center|right)">([\s\S]*)<\/div>$/);
+  if (!wrapper) throw unsupported();
+  const entities={'&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"','&nbsp;':' '};
+  const unescape=value=>value.replace(/&(?:amp|lt|gt|quot|nbsp);/g,entity=>entities[entity]);
+  const spans=/<font face="([^"]+)" data-size="([\d.e+-]+)px" style="([^"]+)">((?:[^<]|<br\s*\/?>)*)<\/font>/gy;
+  const runs=[];
+  let offset=0, content='';
+  while (spans.lastIndex<wrapper[2].length) {
+    const match=spans.exec(wrapper[2]);
+    if (!match) throw unsupported();
+    const [,face,size,css,value]=match;
+    const style=css.match(/^font-size:([\d.e+-]+)px;(?:font-family:[^;]+;)?color:#([\da-f]{8});(font-weight:bold;)?(font-style:italic;)?(?:text-decoration:(underline line-through|underline|line-through);)?$/i);
+    const fontSize=Number(size)*textScale;
+    if (!style || Number(size)!==Number(style[1]) ||
+        !Number.isFinite(fontSize) || fontSize<=0) throw unsupported();
+    const tint=parseInt(style[2],16);
+    const text=unescape(value.replace(/<br\s*\/?>/g,'\n'));
+    const end=offset+[...text].length;
+    const decoration=style[5]?.toLowerCase().split(' ')??[];
+    const properties={fontKey:unescape(face),fontSize,color:hexColor(tint&0xffffff),opacity:alpha(tint),
+      bold:!!style[3],italic:!!style[4],
+      underline:decoration.includes('underline'),strikethrough:decoration.includes('line-through')};
+    const differences=Object.fromEntries(Object.entries(properties).filter(([key,value])=>{
+      const base=item[key]??false;
+      return key==='fontSize' ? Math.abs(base-value)>1e-7 : base!==value;
+    }));
+    if (end>offset && Object.keys(differences).length) runs.push({start:offset,end,...differences});
+    offset=end;
+    content+=text;
+  }
+  // Native iOS archives can narrow fullwidth periods in the plain-text copy.
+  // Keep the original rich-text glyph and its span offsets for layout.
+  if (content!==item.text && content.replace(/．/g,'.')!==item.text) {
+    throw Error('StarNote 富文本与纯文本内容不一致，请提供包含此页外观的配套 PDF');
+  }
+  if (content!==item.text) item.starFixedText=true;
+  item.text=content;
+  item.align=wrapper[1];
+  if (!runs.length) return;
+  if (runs.every(run=>run.strikethrough===true) && runs[0].start===0 && runs.at(-1).end===offset &&
+      runs.every((run,index)=>index===0 || runs[index-1].end===run.start)) {
+    item.strikethrough=true;
+    for (const run of runs) delete run.strikethrough;
+  }
+  const overrides=runs.filter(run=>Object.keys(run).length>2);
+  if (overrides.length) item.runs=overrides;
+}
+
 // Version 1 point files end with a big-endian directory offset. Entries
 // are UUID + offset + size. Only read ranges referenced by live records.
 function pointIndex(bytes) {
@@ -166,7 +217,8 @@ async function addObject(row,page,files,root,points,warnings) {
   }
   if (type===40) {
     const start=target.length;
-    const collection=JSON.parse(json(row,20).featureCollection);
+    const data=json(row,20);
+    const collection=JSON.parse(data.featureCollection);
     const props=json(row,24).repo??{};
     drawFeatures(collection,transform,(line,style,options={})=>{
       if (Number.isInteger(options.fillColor)) {
@@ -187,6 +239,17 @@ async function addObject(row,page,files,root,points,warnings) {
     if(collection.features.length===1 && target.length===start+1 &&
         !collection.features[0].properties?.lineStyle?.dashLineIntervals?.length) {
       target[start].starGeometry=collection.universalShapeType;
+      const feature=collection.features[0];
+      const snappedMarker=collection.version===2 && collection.universalShapeType==='line' &&
+          feature.geometry?.type==='LineString' && feature.geometry.coordinates?.length===2 &&
+          props.KEY_NEW_SUB_SHAPE_TYPE===15 && props.KEY_SHAPE_VERSION===2;
+      const roundedRectangle=collection.version===4 && collection.universalShapeType==='round_rectangle' &&
+          feature.geometry?.type==='MultiPoint';
+      if ((snappedMarker || roundedRectangle) && !row.text(13) && !row.data(14).length &&
+          ['audioMarkList','audioDataSetList','audioInfoList','textContent'].every(key=>!data[key]?.length)) {
+        target[start].starNativeGeometry={color,diameter:row.num(5,1),
+          fields:[7,8,9,11,17,20,24].flatMap(key=>row.data(key).length ? [[key,row.data(key)]] : [])};
+      }
     }
     warnings.add('部分几何图形按笔迹路径重建，曲线、箭头和虚线可能有差异');
   } else if ([2,5,15,39,46,47,49].includes(type)) {
@@ -247,7 +310,8 @@ async function addObject(row,page,files,root,points,warnings) {
     if (type===33 && (link?.key!=='NOTE' || typeof link.docBean?.title!=='string')) throw Error('无法识别笔记链接');
     const tagData=tag ? json(row,10) : null;
     let text=link ? link.docBean.title : tag ? tagData.tagList.map(t=>'# '+t.content).join(' ') : row.text(10).replace(/\n$/,'');
-    const encodedSpaces=type===16 && /&(?:nbsp|#160|#x0*a0);/i.test(text);
+    const html=type===16 ? row.text(22) : '';
+    const encodedSpaces=type===16 && !html && /&(?:nbsp|#160|#x0*a0);/i.test(text);
     if (encodedSpaces) text=text.replace(/&(?:nbsp|#160|#x0*a0);/gi,' ');
     if (!text) return '空文本框未保留';
     if (tag) {
@@ -272,12 +336,24 @@ async function addObject(row,page,files,root,points,warnings) {
       fontSize=Math.min(fontSize??Infinity,v-y,(u-x)/Array.from(text).length);
       warnings.add(link?'笔记链接转为标题文字，未保留跳转':'手写识别文字转为普通文字，字体和间距可能有差异');
     }
-    target.push({kind:'text',text,rect:rect.map(v=>v*scale),fontSize:fontSize*scale,
+    const item={kind:'text',text,rect:rect.map(v=>v*scale),fontSize:fontSize*scale,
       fontKey:face || (tag || type===48 || link?'PingFangSC-Regular':style.fontFace),
       color:tag?'#bd9c28':hexColor(inkColor),opacity:tag?1:alpha(inkColor),
       bold:!!style.textBold,italic:!!style.textItalic,underline:!!style.textUnderline,align:tag?'center':'left',
       ...(scaled || encodedSpaces ? {starFixedText:true} : {}),
-      ...(tag?{starTag:{data:tagData,style,matrix:[a,b,c,d,e,f],color}}:{})});
+      ...(tag?{starTag:{data:tagData,style,matrix:[a,b,c,d,e,f],color}}:{})};
+    if (html) {
+      try { readTextSpans(html,item,scale*(scaled?zoom:1)); }
+      catch (error) {
+        // Older native exports use platform-specific HTML. Keep the previous
+        // plain-text import available and flag the unverified formatting.
+        if (!/^<version data-client="(?:iOS|android|HarmonyOS)" data-version="[23]"><\/version>/.test(html) ||
+            /^<version data-client="iOS" data-version="3"><\/version><div align="left"><font face="[^"]+" data-size="[^"]+" style="font-size:[^;]+;font-family:([^;]+);/.test(html) &&
+            error.message.includes('内容不一致')) throw error;
+        warnings.add('StarNote 原生文本的部分富文本样式尚未映射，已按基础文本属性读取');
+      }
+    }
+    target.push(item);
   } else if (type===298997141) {
     const grouped=json(row,24).repo?.KEY_SHAPE_GROUP_TYPE==='2';
     target.push({kind:'image',rect:rect.map(q=>q*scale),bytes:await backplate(grouped?0xffffffff:color)});

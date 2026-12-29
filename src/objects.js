@@ -30,6 +30,9 @@ export function freeText(raw, scale) {
     const fontKey = value(font.NSName ?? font.UIFontName) ?? 'PingFangSC-Regular';
     const fontSize = (value(font.NSSize ?? font.UIFontPointSize) ?? 16) / scale;
     const style = {fontKey, fontSize, color:hexColor(color), opacity:value(ink.UIAlpha) ?? 1};
+    const bg=props.NSBackgroundColor;
+    if(bg && value(bg.UIAlpha)===1 && bg.UIRed!=null)
+      style.highlightColor=hexColor(['UIRed','UIGreen','UIBlue'].reduce((n,k)=>n*256+Math.round(value(bg[k])*255),0));
     const height=value(props.NSParagraphStyle?.NSMinLineHeight ?? props.NSParagraphStyle?.NSMinimumLineHeight);
     if(height>0) style.lineHeight=height/scale;
     if (/bold/i.test(fontKey)) style.bold = true;
@@ -71,6 +74,7 @@ export function freeText(raw, scale) {
     base ??= entry;
     if (entry !== base && JSON.stringify(entry.style) !== JSON.stringify(base.style)) {
       runs.push({start:offsets.get(position), end:offsets.get(end), ...entry.style,
+        ...(base.style.highlightColor && !entry.style.highlightColor ? {highlightColor:null}:{}),
         bold:entry.style.bold ?? false, italic:entry.style.italic ?? false, underline:entry.style.underline ?? false,
         strikethrough:entry.style.strikethrough ?? false});
     }
@@ -102,7 +106,7 @@ export function readRtf(raw) {
     bytes.length = 0;
   }
   const stack = [], spans = [];
-  const defaults = {font:0,fontSize:16,colorIndex:0,bold:false,italic:false,underline:false,strikethrough:false,align:'left'};
+  const defaults = {font:0,fontSize:16,colorIndex:0,highlightIndex:0,bold:false,italic:false,underline:false,strikethrough:false,align:'left'};
   let state = {destination:'',uc:1,fontName:'',fontId:null,...defaults};
   let fallback = 0, defaultFont = 0, red = 0, green = 0, blue = 0;
   function append(value) {
@@ -150,6 +154,7 @@ export function readRtf(raw) {
       else if (word === 'sl' && n<0) state={...state,lineHeight:-n/20};
       else if (word === 'fs' && n>0) state={...state,fontSize:n/2};
       else if (word === 'cf') state={...state,colorIndex:n};
+      else if (word === 'highlight') state={...state,highlightIndex:n};
       else if (Object.hasOwn(rtfFlags,word)) state={...state,[rtfFlags[word]]:Boolean(n)};
       else if (word === 'ulnone') state={...state,underline:false};
       else if (Object.hasOwn(rtfAlign,word)) state={...state,align:rtfAlign[word]};
@@ -175,7 +180,9 @@ export function readRtf(raw) {
     const content = chars.join('');
     if (!content) continue;
     const face = fonts.get(state.font);
+    const highlightColor=state.highlightIndex>0 ? colors[state.highlightIndex] : undefined;
     const style = {fontSize:state.fontSize,color:colors[state.colorIndex] ?? '#000000',
+      ...(highlightColor ? {highlightColor} : {}),
       // NoteDesk uses Helvetica as its default placeholder. Cocoa RTF
       // also uses it explicitly for Latin prefixes alongside CJK runs.
       ...(face && (face!=='Helvetica' || cocoa || fonts.size>1) ? {fontKey:face} : {}),
@@ -184,6 +191,7 @@ export function readRtf(raw) {
     base ??= style;
     const end = offset+Array.from(content).length;
     if (JSON.stringify(style)!==JSON.stringify(base)) runs.push({start:offset,end,...style,fontKey:face||'Helvetica',
+      ...(base.highlightColor && !highlightColor ? {highlightColor:null} : {}),
       bold:state.bold,italic:state.italic,underline:state.underline,strikethrough:state.strikethrough});
     text += content; offset=end;
   }
@@ -205,8 +213,11 @@ export function writeRtf(item) {
     const color = style.color||'#000000';
     if (!fonts.has(face)) fonts.set(face,fonts.size);
     if (!colors.has(color)) colors.set(color,colors.size+1);
+    const highlight=style.highlightColor;
+    if (highlight && !colors.has(highlight)) colors.set(highlight,colors.size+1);
     const size = Math.round(Math.max(2,Math.min(20000,style.fontSize*2)));
-    return '\\f'+fonts.get(face)+'\\fs'+size+'\\cf'+colors.get(color)+
+    const highlighting=highlight || item.highlightColor ? '\\highlight'+(colors.get(highlight)??0) : '';
+    return '\\f'+fonts.get(face)+'\\fs'+size+'\\cf'+colors.get(color)+highlighting+
       '\\b'+Number(Boolean(style.bold))+'\\i'+Number(Boolean(style.italic))+'\\ul'+Number(Boolean(style.underline))+
       '\\strike'+Number(Boolean(style.strikethrough))+' ';
   }
@@ -226,5 +237,7 @@ export function writeRtf(item) {
     return '\\red'+r+'\\green'+g+'\\blue'+b+';';
   }).join('');
   const align = Object.keys(rtfAlign).find(key=>rtfAlign[key]===item.align)??'ql';
-  return '{\\rtf1\\ansi\\uc1{\\fonttbl'+fontTable+'}{\\colortbl;'+colorTable+'}\\'+align+base+chunks.join('')+'}';
+  const lineHeight=Number.isFinite(item.lineHeight) ? Math.round(item.lineHeight*20) : 0;
+  const spacing=lineHeight>0 ? '\\sl-'+lineHeight+'\\slmult0' : '';
+  return '{\\rtf1\\ansi\\uc1{\\fonttbl'+fontTable+'}{\\colortbl;'+colorTable+'}\\'+align+spacing+base+chunks.join('')+'}';
 }

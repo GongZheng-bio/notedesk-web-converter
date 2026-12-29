@@ -2,8 +2,8 @@ import {concat,jsonBytes,zipCompact,zipStore} from './archive.js';
 import {field,uuid} from './wire.js';
 import {styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sheet} from './model.js';
 import {hasCompletePictureData,imageSize} from './image-size.js';
-import {foldPdfAnnotationAppearances,isBlankPdfContent,makePdf,pageSize,pdfLinkTargetPages,readPdf,samePdfPage} from './pdf.js';
-import {PDFName} from './vendor/pdf-lib.mjs';
+import {hasCharacterHighlight} from './text-render.js';
+import {foldPdfAnnotationAppearances,isBlankPdfContent,makePdf,pageSize,pdfLinkTargetPages,readPdf,sameNotebookPaper} from './pdf.js';
 
 const units=254/72;
 const json=(key,value)=>field(key,jsonBytes(value));
@@ -47,6 +47,7 @@ function tagRecord(item,id,page,key,time) {
 
 function canEncodeText(item) {
   const {text,rect,fontKey,fontSize}=item;
+  if (hasCharacterHighlight(item)) return false;
   const opacity=item.opacity??1, inkColor=item.color??'#000000';
   return Boolean(text && rect?.length===4 && rect.every(v=>Number.isFinite(v) && Math.abs(v*units)<1e7) &&
     rect[0]<rect[2] && rect[1]<rect[3] && Number.isFinite(fontSize) && fontSize>0 &&
@@ -155,7 +156,13 @@ function geometryRecord(collection,width,color,box,id,page,time,repo={}) {
     json(21,[]),json(24,{repo}),field(27,0xffffffffffffffffn));
 }
 
-function shapeRecord(item,id,page,time) {
+function shapeRecord(item,id,page,time,sourceFormat,key) {
+  if (sourceFormat==='starnote' && item.starNativeGeometry) {
+    const {color,diameter,fields}=item.starNativeGeometry;
+    return message(1,field(1,id),field(2,time),field(3,time),field(4,color>>>0),field(5,diameter,5),
+      field(12,40),field(16,key),field(18,page),json(19,[]),json(21,[]),
+      ...fields.map(([number,bytes])=>field(number,bytes)),field(27,0xffffffffffffffffn));
+  }
   if (item.kind!=='shape' || item.shapeType!=='line') return polygonRecord(item,id,page,time);
   const {points,width,color,opacity=1}=item;
   if (points?.length!==2 || !points.every(point=>point.length===2 && point.every(n=>Number.isFinite(n) && Math.abs(n*units)<1e7)) ||
@@ -275,16 +282,17 @@ function inkRow({ink,id,penType},page,key,time) {
       directionEnabled:true,pressureSensitivity:.25,velocitySensitivity:0,alphaFactor:1,smoothLevel:.2}),
     field(12,penType),field(16,key),
     json(17,solidLine),
-    field(18,page),json(19,[]),json(21,[]),field(23,color),json(24,{repo:{KEY_SHAPE_VERSION:2}}),field(27,0xffffffffffffffffn));
+    field(18,page),json(19,[]),json(21,[]),field(23,color),json(24,{repo:{KEY_SHAPE_VERSION:2,
+      ...(penType===15 && ink.behindContent ? {KEY_UNDER_CONTENT:true} : {})}}),field(27,0xffffffffffffffffn));
 }
 
 // A retained PDF contains every source page. Only reuse its bytes when
 // each of those pages is included in the export, including after reordering.
-function reusablePdfResources(model) {
+function reusablePdfResources(pages) {
   const selectedPages=new Map();
   const eligiblePages=new Map();
-  for (const [index,physical] of model.pageOrder.entries()) {
-    const page=model.pages[physical-1], paper=page.paper;
+  for (const [index,page] of pages.entries()) {
+    const paper=page.paper;
     const bytes=paper?.originalBytes;
     if (!paper || !bytes || page.paperTemplate || page.paperBackgroundColor) continue;
     let size;
@@ -311,15 +319,22 @@ function canDrawOnPdf(item) {
     Number.isFinite(item.opacity??1) && (item.opacity??1)>=0 && (item.opacity??1)<=1;
   if (item.kind==='shape') return !item.blend && !item.widthFactors &&
     (!item.line || ['solid','dashed','dotted'].includes(item.line));
-  if (item.kind==='text') return /^[ -~]+$/.test(item.text) && !item.fontKey && !item.runs?.length &&
-    !item.rotation && !item.bold && !item.italic && !item.underline && !item.strikethrough &&
-    !item.backgroundColor && (!item.align || item.align==='left') && item.fontSize>0;
+  if (item.kind==='text') {
+    // The canvas renderer handles fixed line height, but does not draw text
+    // with explicit letter spacing or fit it to measured glyph bounds.
+    if (item.letterSpacing || item.glyphBounds) return false;
+    if (hasCharacterHighlight(item)) return typeof OffscreenCanvas!=='undefined' && item.fontSize>0;
+    return /^[ -~]+$/.test(item.text) && !item.fontKey && !item.runs?.length &&
+      !item.rotation && !item.bold && !item.italic && !item.underline && !item.strikethrough &&
+      !item.backgroundColor && !item.lineHeight && (!item.align || item.align==='left') && item.fontSize>0;
+  }
   return item.kind==='stroke' && (!item.brush || ['standard-ink','fine-pen'].includes(item.brush)) &&
     (!item.line || ['solid','dashed','dotted'].includes(item.line));
 }
 
-function canEncodeInk(item) {
-  return item.kind==='stroke' && (!item.blend || item.highlighter===true) && !item.tapePattern && !item.behindContent &&
+function canEncodeInk(item, sourceFormat) {
+  const nativeUnderlay=sourceFormat==='starnote' && item.sourceType===15 && item.highlighter===true && item.blend===true;
+  return item.kind==='stroke' && (!item.blend || item.highlighter===true) && !item.tapePattern && (!item.behindContent || nativeUnderlay) &&
     !item.texture && !item.closed && !item.shadow && !item.airbrush &&
     (!item.line || ['solid','dashed','dotted'].includes(item.line)) &&
     penTypes.has(item.brush??'standard-ink') && !item.widthFactors?.some(f=>f<.1 || f>1);
@@ -363,7 +378,21 @@ function exportObjectFailure(page, item, index, reason, type=item.kind) {
   return error;
 }
 
-function planPdfObjects(page,pageNumber) {
+function textAppearanceReason(item) {
+  if (item.lineHeight>0) return 'StarNote 暂无法可靠保留此文本的固定行高';
+  if (item.letterSpacing) return 'StarNote 暂无法可靠保留此文本的字距';
+  if (item.glyphBounds) return 'StarNote 暂无法可靠保留此文本的字形边界';
+  return 'StarNote 实验导出暂无法保留此文本的字体、样式或布局';
+}
+
+export function starNoteTextAppearanceIssues(model) {
+  return model.pageOrder.flatMap((physical,index)=>model.pages[physical-1].annotations.flatMap((item,object)=>
+    item.kind==='text' && !canEncodeText(item) && !canDrawOnPdf(item)
+      ? [exportObjectFailure(index+1,item,object,textAppearanceReason(item)).objectIssue]
+      : []));
+}
+
+function planPdfObjects(page,pageNumber,sourceFormat) {
   // Under-content ink sits above the source paper and below the other note objects.
   const underlay=[], foreground=[];
   for (const [i,item] of page.annotations.entries()) {
@@ -372,51 +401,53 @@ function planPdfObjects(page,pageNumber) {
   const paintingOrder=[...underlay,...foreground];
   const requiresPdf=new Set();
   for (const [i,item] of page.annotations.entries()) {
-    if (!canDrawOnPdf(item) || canEncodeInk(item) || (item.kind==='image' && canEncodePicture(item))) continue;
-    if (!shapeRecord(item,'','',0)) {
+    if (!canDrawOnPdf(item) || canEncodeInk(item,sourceFormat) || (item.kind==='image' && canEncodePicture(item))) continue;
+    if (!shapeRecord(item,'','',0,sourceFormat,'')) {
       requiresPdf.add(i);
     }
   }
   // Walk from front to back so an object moved into the PDF also keeps
   // any earlier objects it overlaps below it.
-  const pdfIndices=new Set(), pdfBounds=[];
+  const pdfIndices=new Set(), pdfBounds=[], layerFallbacks=new Map();
   let comparisons=0;
   for (let position=paintingOrder.length-1;position>=0;position--) {
     const i=paintingOrder[position];
     if (!requiresPdf.has(i) && !pdfBounds.length) continue;
     const item=page.annotations[i], bounds=starPaintBounds(item);
-    if (!requiresPdf.has(i) && !pdfBounds.some(later=>
-      ++comparisons>100000 || bounds.some(box=>later.some(other=>mayOverlap(box,other))))) continue;
+    if (!requiresPdf.has(i)) {
+      const later=pdfBounds.find(entry=>
+        ++comparisons>100000 || bounds.some(box=>entry.bounds.some(other=>mayOverlap(box,other))));
+      if (!later) continue;
+      layerFallbacks.set(i,comparisons>100000 ? {comparisonLimitReached:true} : {overlappingModelObject:later.index+1});
+    }
     if (!canDrawOnPdf(item)) {
       throw exportObjectFailure(pageNumber,item,i,'无法在合入 PDF 底图时保留此对象的外观或层级');
     }
     pdfIndices.add(i);
-    pdfBounds.push(bounds);
+    pdfBounds.push({index:i,bounds});
   }
-  return {order:[...pdfIndices].reverse(), indices:pdfIndices, required:requiresPdf};
+  return {order:[...pdfIndices].reverse(), indices:pdfIndices, required:requiresPdf,layerFallbacks};
 }
 
-function isBlankLinkTargetPaper(paper) {
-  if (!paper) return true;
-  const page=paper.pdf.getPage(paper.index), media=page.getMediaBox(), crop=page.getCropBox();
-  if (page.node.Annots()?.size() || page.getRotation().angle!==0 || media.x!==0 || media.y!==0 ||
-      Object.keys(media).some(key=>media[key]!==crop[key])) return false;
-  return isBlankPdfContent(page);
-}
-
-async function goodNotesTapeAppearance(model, appearancePdf) {
+async function goodNotesAppearance(model, appearancePdf) {
+  const textIssues=new Map();
+  for (const issue of starNoteTextAppearanceIssues(model)) {
+    if (!textIssues.has(issue.page)) textIssues.set(issue.page,[]);
+    textIssues.get(issue.page).push(issue);
+  }
   const rows=model.pageOrder.flatMap((physical,index)=>{
     const page=model.pages[physical-1];
     const objects=page.annotations.flatMap((item,i)=>item.brush==='tape'
-      ? [exportObjectFailure(index+1,item,i,'原档未提供可用于转换的胶带外观，无法确认图案及遮盖状态。请添加从 Goodnotes 导出的配套 PDF','Goodnotes 胶带').objectIssue]
+      ? [exportObjectFailure(index+1,item,i,'原档未提供可用于转换的胶带外观，无法确认图案及遮盖状态','Goodnotes 胶带').objectIssue]
       : []);
-    return objects.length ? [{page,index,physical,objects}] : [];
+    objects.push(...(textIssues.get(index+1)??[]));
+    return objects.length ? [{page,index,objects}] : [];
   });
   if (!rows.length) return model;
   const issues=rows.flatMap(row=>row.objects);
   if (!appearancePdf) {
     const {page,type,reason}=issues[0];
-    throw Object.assign(objectFailure(page,type,reason),{objectIssue:issues[0],objectIssues:issues});
+    throw Object.assign(objectFailure(page,type,reason+'。请添加从 Goodnotes 导出的配套 PDF'),{objectIssue:{...issues[0],reason:reason+'。请添加从 Goodnotes 导出的配套 PDF'},objectIssues:issues});
   }
   let currentPage=null;
   try {
@@ -429,10 +460,11 @@ async function goodNotesTapeAppearance(model, appearancePdf) {
         throw Error('页面尺寸或方向与原笔记不一致');
       }
     }
-    const pages=model.pages.slice(), appearancePages=[];
-    for (const {page,index,physical,objects} of rows) {
+    const outputPages=model.pageOrder.map(physical=>model.pages[physical-1]);
+    const appearancePages=[];
+    for (const {page,index,objects} of rows) {
       currentPage=index+1;
-      if (page.paper && await samePdfPage(page.paper,pdf,index)) throw Error('提供的 PDF 对应页与原底图相同');
+      if (await sameNotebookPaper(page,pdf,index,{ignoreLinkAnnotations:true})) throw Error('提供的 PDF 对应页与原底图相同');
       const reference=pdf.getPage(index);
       const blankContent=isBlankPdfContent(reference);
       // The supplied PDF was loaded for this conversion. Keep its page references
@@ -440,35 +472,29 @@ async function goodNotesTapeAppearance(model, appearancePdf) {
       const foldedAnnotationCount=reference.node.Annots()?.size()
         ? foldPdfAnnotationAppearances(reference,undefined,{preserveLinks:true}) : 0;
       if (blankContent && !foldedAnnotationCount) throw Error('提供的 PDF 对应页没有绘制内容');
-      pages[physical-1]={...sheet(page.size,{pdf,index}),links:page.links};
+      outputPages[index]={...sheet(page.size,{pdf,index}),links:page.links,
+        ...(page.paper ? {linkSource:page.paper} : {})};
       appearancePages.push({page:currentPage,objects,foldedAnnotationCount,flattenedObjects:page.annotations.length});
     }
     const changed=new Set(rows.map(row=>row.index));
     const pdfLinkTargetPagesAdded=[];
     for (const index of pdfLinkTargetPages(pdf,changed)) {
       if (changed.has(index)) continue;
-      const physical=model.pageOrder[index], page=pages[physical-1];
+      const page=outputPages[index];
       if (page.paperTemplate || page.paperBackgroundColor || page.edits.length) continue;
       const target=pdf.getPage(index), media=target.getMediaBox(), crop=target.getCropBox();
       if (target.getRotation().angle!==0 || media.x!==0 || media.y!==0 ||
-          media.width!==page.size[0] || media.height!==page.size[1] ||
           Object.keys(media).some(key=>media[key]!==crop[key])) continue;
-      if (page.paper && !isBlankLinkTargetPaper(page.paper)) {
+      if (page.paper) {
         const original=page.paper.pdf.getPage(page.paper.index), box=original.getMediaBox();
         if (original.getRotation().angle!==0 || box.x!==0 || box.y!==0) continue;
-        pages[physical-1]={...page,paper:{...page.paper,linkSource:{pdf,index}}};
-        pdfLinkTargetPagesAdded.push(index+1);
-        continue;
       }
-      // Keep the PDF reference for GoTo destinations. The actual ink still comes
-      // from the notebook, so the PDF's duplicate ink must never be drawn here.
-      target.node.delete(PDFName.of('Contents'));
-      target.node.delete(PDFName.of('Annots'));
-      target.node.set(PDFName.of('Resources'),pdf.context.obj({}));
-      pages[physical-1]={...page,paper:{pdf,index}};
+      // Use the companion page only as the link coordinate space. The export
+      // still draws the notebook's own paper and editable ink on this page.
+      outputPages[index]={...page,linkSource:{pdf,index}};
       pdfLinkTargetPagesAdded.push(index+1);
     }
-    return {...model,pages,appearancePages,pdfLinkTargetPagesAdded};
+    return {...model,outputPages,appearancePages,pdfLinkTargetPagesAdded};
   } catch (error) {
     const failure=objectFailure(currentPage,'Goodnotes 配套 PDF',error.message);
     failure.objectIssues=[...issues,failure.objectIssue];
@@ -477,15 +503,16 @@ async function goodNotesTapeAppearance(model, appearancePdf) {
 }
 
 export async function exportStarNote(model, {appearancePdf}={}) {
-  const suppliedTapeAppearance=model.sourceFormat==='goodnotes'
-    ? await goodNotesTapeAppearance(model,appearancePdf) : model;
-  const tapeAppearancePages=suppliedTapeAppearance===model ? undefined : suppliedTapeAppearance.appearancePages;
-  model=suppliedTapeAppearance;
+  const suppliedAppearance=model.sourceFormat==='goodnotes'
+    ? await goodNotesAppearance(model,appearancePdf) : model;
+  const suppliedAppearancePages=suppliedAppearance===model ? undefined : suppliedAppearance.appearancePages;
+  model=suppliedAppearance;
+  const outputPages=model.outputPages??model.pageOrder.map(physical=>model.pages[physical-1]);
   const doc=identifier(), revision=identifier(), time=Date.now(), pageInfoMap={}, pageNameList=[], files=[];
   files.push([doc+'/'+doc+'.png',coverPng]);
   const objectEncoding=[], widthQuantization=[], widthChanges=[], brushChanges=[], resources=[], omittedPageLinks=[];
   let approximateObjects=0, fontSubstitutions=0;
-  const virtualPages=[], pdfResources=new Map(), reusablePdfs=reusablePdfResources(model);
+  const virtualPages=[], pdfResources=new Map(), reusablePdfs=reusablePdfResources(outputPages);
   let nativeStrokes=0, nativeImages=0, nativeShapes=0, nativeText=0, nativeTags=0, nativeTapes=0;
   let pdfBackgroundPages=0, flattenedObjects=0;
   const pdfBackgrounds=[];
@@ -507,17 +534,22 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       recordingsByPage.get(scope).push({recording,trace});
     }
   }
-  const pdfPlans=model.pageOrder.map((physical,index)=>planPdfObjects(model.pages[physical-1],index+1));
+  const pdfPlans=outputPages.map((page,index)=>planPdfObjects(page,index+1,model.sourceFormat));
   // A link in reused bytes must not land on a stale copy of a rebuilt page.
   const rebuiltPdfs=new Set();
-  for (const [index,physical] of model.pageOrder.entries()) {
-    const page=model.pages[physical-1];
+  for (const [index,page] of outputPages.entries()) {
     if (page.paper && (!reusablePdfs.has(page) || pdfPlans[index].order.length)) rebuiltPdfs.add(page.paper.pdf);
   }
   for (const page of reusablePdfs.keys()) {
     if (rebuiltPdfs.has(page.paper.pdf)) reusablePdfs.delete(page);
   }
-  const linkedPdfs=new Map(model.pages.flatMap(({paper})=>paper?.linkSource ? [[paper.pdf,paper.linkSource.pdf]] : []));
+  const linkedPdfs=new Map(outputPages.flatMap(({paper})=>paper?.linkSource ? [[paper.pdf,paper.linkSource.pdf]] : []));
+  for (const {page} of model.appearancePages??[]) {
+    const replacement=outputPages[page-1];
+    if (replacement?.linkSource && replacement.paper) {
+      linkedPdfs.set(replacement.linkSource.pdf,replacement.paper.pdf);
+    }
+  }
   for (const page of reusablePdfs.keys()) {
     if (linkedPdfs.has(page.paper.pdf)) reusablePdfs.delete(page);
   }
@@ -526,7 +558,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   // the companion PDF so makePdf can remap the destination.
   const companionTargets=new Map();
   for (const {page} of model.appearancePages??[]) {
-    const paper=model.pages[model.pageOrder[page-1]-1]?.paper;
+    const paper=outputPages[page-1]?.paper;
     if (!paper) continue;
     let targets=companionTargets.get(paper.pdf);
     if (!targets) companionTargets.set(paper.pdf,targets=new Set());
@@ -536,8 +568,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     ? page.linkSource.pdf : undefined;
   const groupPdf=page=>linkedCompanion(page)??linkedPdfs.get(page.paper?.pdf)??page.paper?.pdf;
   const groups=new Map(), groupSlots=new Map();
-  for (const [index,physical] of model.pageOrder.entries()) {
-    const page=model.pages[physical-1];
+  for (const [index,page] of outputPages.entries()) {
     const pdf=groupPdf(page);
     if (!rebuiltPdfs.has(pdf)) continue;
     if (!groups.has(pdf)) groups.set(pdf,[]);
@@ -546,8 +577,8 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     group.push({page,index});
   }
   const groupedLinkStats=new Map();
-  for (const [index,physical] of model.pageOrder.entries()) {
-    const page=model.pages[physical-1], pageNumber=index+1;
+  for (const [index,page] of outputPages.entries()) {
+    const pageNumber=index+1;
     if (page.edits?.length) throw objectFailure(pageNumber,'PDF 底图','StarNote 尚无法保留此页面对底图的编辑');
     const background=page.paperBackgroundColor??'#ffffff';
     if (!/^#[0-9a-f]{6}$/i.test(background) || (page.paperBackgroundOpacity??1)!==1) {
@@ -629,11 +660,12 @@ export async function exportStarNote(model, {appearancePdf}={}) {
         method:'native-layer',targetObjects:[]};
       if (pdfIndices.has(i)) {
         trace.method='pdf-layer';
-        trace.reason=requiredPdf.has(i)?'目标缺少能保留此对象外观的原生编码':'随下方 PDF 图层保留原有叠放顺序';
+        trace.reason=requiredPdf.has(i)?'目标缺少能保留此对象外观的原生编码':'随其他 PDF 对象保留原有叠放顺序';
+        Object.assign(trace,pdfPlans[index].layerFallbacks.get(i));
         if (ink.kind==='text') {
-          trace.reason+='，使用默认字体绘制，排版待实测';
+          trace.reason+=hasCharacterHighlight(ink) ? '，字符高亮绘入 PDF，排版待实测' : '，使用默认字体绘制，排版待实测';
           approximateObjects++;
-          fontSubstitutions++;
+          if (!hasCharacterHighlight(ink)) fontSubstitutions++;
         }
         objectEncoding.push(trace);
         flattenedObjects++;
@@ -664,7 +696,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
         const tagId=tagIds.get(i-1);
         const targetObjectId=tagId??identifier();
         const row=tagId ? tagRecord(ink,targetObjectId,id,key,stamp) : textRecord(ink,targetObjectId,id,key,stamp);
-        if (!row) throw exportObjectFailure(pageNumber,ink,i,'StarNote 实验导出暂无法保留此文本的字体、样式或布局');
+        if (!row) throw exportObjectFailure(pageNumber,ink,i,textAppearanceReason(ink));
         rows.push(row);
         trace.targetObjects.push({page:pageNumber,targetObjectId,kind:tagId?'tag':'text'});
         objectEncoding.push(trace);
@@ -683,7 +715,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       }
       if (ink.kind==='shape' || ink.starGeometry) {
         const targetObjectId=identifier();
-        const row=shapeRecord(ink,targetObjectId,id,stamp);
+        const row=shapeRecord(ink,targetObjectId,id,stamp,model.sourceFormat,key);
         if (row) {
           rows.push(row);
           trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'shape'});
@@ -695,7 +727,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       const sourceBrush=ink.brush??'standard-ink';
       const penType=ink.highlighter ? 15 : penTypes.get(sourceBrush);
       const segmented=ink.line==='dashed' || ink.line==='dotted';
-      if (!canEncodeInk(ink)) {
+      if (!canEncodeInk(ink,model.sourceFormat)) {
         throw exportObjectFailure(pageNumber,ink,i,'StarNote 实验导出暂无法保留此对象的外观');
       }
       if (sourceBrush==='fine-pen') {
@@ -764,13 +796,14 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   files.push([doc+'/extra/pb/extra',concat([field(1,1),field(4,doc)])]);
   const bytes=await zipCompact(files);
   const omittedLinks=omittedPageLinks.reduce((sum,{count})=>sum+count,0);
-  const warnings=omittedLinks?[omittedLinks+' 条页面跳转链接未随笔记导出']:[];
+  const warnings=['请在支持本地笔记导入的 StarNote 客户端中导入此文件。macOS StarNote 1.0.0 未提供本地导入入口'];
+  if (omittedLinks) warnings.push(omittedLinks+' 条页面跳转链接未随笔记导出');
   const nativeRecordings=recordingEncoding.filter(trace=>trace.status==='exported').length;
   if (nativeRecordings) warnings.push('录音保留原音频和文档或页面关联，笔迹同步和转写未迁移');
   for (const trace of recordingEncoding.filter(item=>item.status==='omitted')) {
     warnings.push('第 '+trace.object+' 段录音未导出：'+trace.reason);
   }
-  return {bytes,appearancePages:tapeAppearancePages,
+  return {bytes,appearancePages:suppliedAppearancePages,
     pdfLinkTargetPagesAdded:model.pdfLinkTargetPagesAdded,nativeStrokes:nativeStrokes-nativeTapes,nativeImages,nativeShapes,nativeText,nativeTags,nativeTapes,objectEncoding,widthQuantization,
     widthChanges,brushChanges,approximateObjects,fontSubstitutions,flattenedObjects,pdfBackgroundPages,pdfBackgrounds,omittedLinks,omittedPageLinks,
     nativeRecordings,recordingEncoding,warnings};

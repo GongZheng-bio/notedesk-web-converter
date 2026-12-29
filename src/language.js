@@ -36,6 +36,7 @@ const phrases = new Map(Object.entries({
   '页面以 PDF 底图导入':'PDF pages imported as backgrounds',
   '已保留完整 PDF 底图':'The complete PDF is embedded as the background.',
   'StarNote 暂不提取 PDF 对象，已保留完整 PDF 底图':'The complete PDF is embedded as the background. PDF object extraction is unavailable for StarNote.',
+  '请在支持本地笔记导入的 StarNote 客户端中导入此文件。macOS StarNote 1.0.0 未提供本地导入入口':'Import this file in a StarNote client that supports local notebook import. StarNote 1.0.0 for macOS has no local import option.',
   '已提取部分 PDF 对象，其他内容保留在底图。字体、位置和遮挡顺序可能变化':'Some PDF objects were extracted. Other content remains in the background. Fonts, positions and layer order may change.',
   '原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框':'Text boxes may have a white background or clipped text. Turn off native text boxes to preserve the layout.',
   '在 Notability 中长按“新建”，选择“批量导入”并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件':'In Notability, press and hold New, choose Bulk Import and select a folder containing only the converted files. Layer order may change. Keep the originals.',
@@ -48,6 +49,7 @@ const phrases = new Map(Object.entries({
 }));
 const counts = new Map(Object.entries({
   '个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中':'text objects also saved as MarginNote cards. Page text remains in the PDF background.',
+  '个文本对象写入 MarginNote 可编辑卡片，已从 PDF 底图中排除':'text objects saved as editable MarginNote cards and removed from the PDF background.',
   '项附件未随笔记导出':'attachments omitted',
   '页带有导出的 PDF 底图':'pages with exported PDF backgrounds',
   '页复用原始 PDF 字节':'pages reference the original PDF bytes',
@@ -78,15 +80,18 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  if (value === '1 个文本对象写入 MarginNote 可编辑卡片，已从 PDF 底图中排除')
+    return '1 text object saved as an editable MarginNote card and removed from the PDF background.';
   if (value === '1 个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中')
     return '1 text object also saved as a MarginNote card. Page text remains in the PDF background.';
   const model = value.match(/^转换模型对象 (\d+) 个（笔迹 (\d+)、文本 (\d+)、图片 (\d+)、图形 (\d+)）$/);
   if (model) return model[1] + ' model objects (' + model[2] + ' strokes, ' + model[3] + ' text, ' + model[4] + ' images, ' + model[5] + ' shapes)';
-  const objects = value.match(/^原生对象 (?:(\d+) 个|写入 (\d+) 条记录（含拆分）)(?:，合入 PDF 底图 (\d+) 个)?$/);
+  const objects = value.match(/^原生对象 (?:(\d+) 个|写入 (\d+) 条记录（含拆分）)(?:，完整合入 PDF 底图 (\d+) 个)?(?:，另有 (\d+) 个对象部分保留在 PDF 底图)?$/);
   if (objects) {
-    const [, native, records, flattened] = objects;
+    const [, native, records, flattened, partial] = objects;
     const summary = native === undefined ? records + ' native object records (including split objects)' : native + ' native page objects';
-    return flattened === undefined ? summary : summary + ', ' + flattened + ' objects merged into the PDF background';
+    return summary + (flattened ? ', ' + flattened + ' complete objects merged into the PDF background' : '') +
+      (partial ? ', ' + partial + (partial==='1'?' object is':' objects are') + ' also partly retained in the PDF background' : '');
   }
   const unknown = value.match(/^未识别对象 (\d+) 个。视觉效果及选择、擦除和编辑能力未完成实际软件验证$/);
   if (unknown) return unknown[1] + ' unrecognized objects. Appearance, selection, erasing and editing have not been verified in the target app.';
@@ -100,10 +105,15 @@ function detail(value) {
   if (comparison) return 'Compared ' + comparison[1] + ' strokes and ' + comparison[2] + ' sample points with the source. Maximum position difference ' + comparison[3] + ' pt and maximum width difference ' + comparison[4] + ' pt, including width adjustments.';
   const minimum = value.match(/^(\d+) 个笔迹对象的 (\d+) 个极细采样点由 ([\d.]+) pt 调至 ([\d.]+) pt，详见报告$/);
   if (minimum) return minimum[2] + ' very fine sample points across ' + minimum[1] + ' strokes changed from ' + minimum[3] + ' pt to ' + minimum[4] + ' pt.';
-  const starAppearance=value.match(/^第 ([\d、]+) 页改用提供的 StarNote 整页 PDF，页内对象不可单独编辑，尚未逐对象核对外观$/);
-  if (starAppearance) return 'Pages '+starAppearance[1].replaceAll('、',', ')+' use the supplied StarNote PDF. Individual editing is unavailable on those pages and their appearance has yet to be compared.';
+  const visibility = value.match(/^([0-9]+) 个笔迹对象使用渐进细线补偿，采样点及调整前后线宽见报告$/);
+  if (visibility) return 'Applied gradual thin-ink compensation to '+visibility[1]+' strokes. The report lists the affected samples and their widths before and after conversion.';
+  const sourceAppearance=value.match(/^第 ([\d、]+) 页改用提供的 (StarNote|Goodnotes) 整页 PDF，页内对象不可单独编辑，尚未逐对象核对外观$/);
+  if (sourceAppearance) return 'Pages '+sourceAppearance[1].replaceAll('、',', ')+' use the supplied '+sourceAppearance[2]+' PDF. Individual editing is unavailable on those pages and their appearance has yet to be compared.';
   const uncompared = value.match(/^([0-9]+) 条已回读的笔迹未逐点对照$/);
   if (uncompared) return uncompared[1] + ' matched stroke records were left out of the point-by-point comparison.';
+  const erasure = value.match(/^FreeNotes 局部擦除：(\d+) 条源笔迹裁切后保留 (\d+) 个笔迹段，(\d+) 条完全擦除。边缘为几何近似，未完成客户端视觉对照$/);
+  if (erasure) return 'FreeNotes partial erasure: '+erasure[1]+' source strokes yielded '+erasure[2]+
+    ' remaining fragments. Fully erased: '+erasure[3]+'. Cut edges are approximate and await comparison in the apps.';
   const appearance = value.match(/^第 (\d+(?:、\d+)*) 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹$/);
   if (appearance) return 'The supplied PDF replaces the following pages because of partial erasure masks: ' + appearance[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check that the PDF shows the ink as it appeared after erasing.';
   const unresolved = value.match(/^第 (\d+(?:、\d+)*) 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象$/);

@@ -1,16 +1,63 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {deflateSync,inflateSync} from 'node:zlib';
 import {PDFDocument,PDFName,degrees,rgb,decodePDFRawStream} from '../src/vendor/pdf-lib.mjs';
 import {convert} from '../src/converter.js';
 import {isBlankPdfContent,makePdf,readPdf,samePdfPage} from '../src/pdf.js';
 import {documentModel,sheet} from '../src/model.js';
 import {liftPdfObjects} from '../src/pdf-objects.js';
 import {pageSize} from '../src/pdf.js';
-import {unzip,zipStore} from '../src/archive.js';
+import {crc32,unzip,zipStore} from '../src/archive.js';
 import {importHiNote} from '../src/hinote.js';
 import {importGoodNotes} from '../src/goodnotes.js';
 import {importNotability} from '../src/notability.js';
 import {importFreeNotes} from '../src/freenotes.js';
+
+test('PDF backgrounds retain 16-bit PNG samples and the embedded color profile',async()=>{
+  const chunk=(type,bytes)=>{
+    const record=Buffer.alloc(bytes.length+12);
+    record.writeUInt32BE(bytes.length);
+    record.write(type,4);
+    record.set(bytes,8);
+    record.writeUInt32BE(crc32(record.subarray(4,-4)),record.length-4);
+    return record;
+  };
+  const header=Buffer.from([0,0,0,1,0,0,0,1,16,2,0,0,0]);
+  const profile=Buffer.alloc(132);
+  profile.writeUInt32BE(profile.length);
+  profile.write('RGB ',16);
+  profile.write('acsp',36);
+  const row=Buffer.from([0,0x12,0x34,0x45,0x67,0x89,0xab]);
+  const png=(compressed,icc=deflateSync(profile))=>Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',header),
+    chunk('iCCP',Buffer.concat([Buffer.from([82,71,66,0,0]),icc])),
+    chunk('IDAT',compressed.subarray(0,4)),chunk('IDAT',compressed.subarray(4)),chunk('IEND',Buffer.alloc(0))]);
+  const picture={kind:'image',bytes:png(deflateSync(row)),rect:[5,5,40,40]};
+  const model=documentModel('Image',[sheet([60,60],null,[picture])]);
+  const pdf=await readPdf(await makePdf(model));
+  const images=pdf.getPage(0).node.Resources().lookup(PDFName.of('XObject'));
+  const image=images.lookup(images.keys()[0]);
+  assert.equal(image.dict.lookup(PDFName.of('BitsPerComponent')).asNumber(),16);
+  const decode=image.dict.lookup(PDFName.of('DecodeParms'));
+  assert.equal(decode.lookup(PDFName.of('Predictor')).asNumber(),15);
+  assert.deepEqual(inflateSync(image.getContents()),row);
+  const colors=image.dict.lookup(PDFName.of('ColorSpace'));
+  assert.equal(colors.get(0).toString(),'/ICCBased');
+  assert.deepEqual(inflateSync(colors.lookup(1).getContents()),profile);
+  const invalidFilter=Buffer.from(row);
+  invalidFilter[0]=5;
+  for (const compressed of [Buffer.from([1,2,3]),deflateSync(row.subarray(0,6)),deflateSync(invalidFilter)]) {
+    picture.bytes=png(compressed);
+    await assert.rejects(makePdf(model),error=>error.objectIssue?.page===1 &&
+      error.objectIssue?.type==='image' && /16 位 PNG 像素数据无法读取/.test(error.message));
+  }
+  const nonRgb=Buffer.from(profile);
+  nonRgb.write('GRAY',16);
+  for (const icc of [Buffer.from([1,2,3]),deflateSync(profile.subarray(0,131)),deflateSync(nonRgb)]) {
+    picture.bytes=png(deflateSync(row),icc);
+    await assert.rejects(makePdf(model),error=>error.objectIssue?.page===1 &&
+      error.objectIssue?.type==='image' && /16 位 PNG 色彩配置无法读取/.test(error.message));
+  }
+});
 
 test('a re-encoded background is still the same PDF page', async()=>{
   const source=await PDFDocument.create();
@@ -22,6 +69,10 @@ test('a re-encoded background is still the same PDF page', async()=>{
   const commands=decodePDFRawStream(edited.context.lookup(ref)).decode();
   edited.context.assign(ref,edited.context.stream(commands));
   edited.getPage(1).drawText('A different page');
+  const link=edited.context.register(edited.context.obj({
+    Type:'Annot',Subtype:'Link',Rect:[10,20,40,50],Border:[0,0,0],Dest:[edited.getPage(1).ref,'Fit'],
+  }));
+  edited.getPage(0).node.set(PDFName.of('Annots'),edited.context.obj([link]));
   assert.equal(await samePdfPage({pdf:original,index:0},await readPdf(await edited.save()),0),true);
 
   edited.getPage(0).drawLine({start:{x:5,y:5},end:{x:50,y:50}});

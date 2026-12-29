@@ -93,22 +93,22 @@ export function zipParts(entries, {unix=false}={}, compressed=new Map()) {
 export const zipStore = (entries,options) => concat(zipParts(entries,options));
 
 // Limit temporary memory to one active entry. Older WebKit can still store ZIPs.
-export async function zipCompact(entries) {
+export async function zipCompact(entries, options) {
   const total=entries.reduce((sum,[,bytes])=>sum+bytes.length,0);
   if(total>limit) throw Error('ZIP 超过 256 MB，请分批处理');
-  if(typeof CompressionStream==='undefined') return zipStore(entries);
+  if(typeof CompressionStream==='undefined') return zipStore(entries,options);
   const compressed=new Map();
   for(const [name,bytes] of entries) {
     if(bytes.length<256) continue;
     // Deflating large JPEG attachments saves little and copies the photo twice.
     if(bytes.length>=4*1024*1024 && bytes[0]===255 && bytes[1]===216 && bytes[2]===255) continue;
     let codec;
-    try { codec=new CompressionStream('deflate-raw'); } catch { return zipStore(entries); }
+    try { codec=new CompressionStream('deflate-raw'); } catch { return zipStore(entries,options); }
     const stream=new Blob([bytes]).stream().pipeThrough(codec);
     const packed=new Uint8Array(await new Response(stream).arrayBuffer());
     if(packed.length<bytes.length) compressed.set(name,packed);
   }
-  return concat(zipParts(entries,{},compressed));
+  return concat(zipParts(entries,options,compressed));
 }
 
 async function inflate(data, size) {

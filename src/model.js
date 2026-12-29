@@ -24,7 +24,7 @@ export function objectFailure(page, type, reason) {
 // Values are encoded diameters in page points, before target rendering.
 export function recordInkChange(changes, page, object, original, encoded, minimum = 0) {
   const widths = item => item.points.map((_,i) => item.width * (item.widthFactors?.[i] ?? 1));
-  const before = widths(original), after = widths(encoded).map(n => Math.max(minimum,n));
+  const before = widths(original), after = widths(encoded).map(n => n<=1e-12?0:Math.max(minimum,n));
   if (before.length !== after.length || before.some((n,i) => Math.abs(n-after[i]) > 1e-8)) {
     changes.push({page,object,before,after,minimum});
   }

@@ -1,9 +1,20 @@
 // Rich-text ranges use Unicode code points in the shared document model.
-const flags = ['bold','italic','underline','strikethrough','fontKey','fontSize','color','opacity'];
-function font(style,size) {
+const flags = ['bold','italic','underline','strikethrough','fontKey','fontSize','color','opacity','highlightColor'];
+export function hasCharacterHighlight(item) {
+  return item.kind==='text' && Boolean(item.highlightColor || item.runs?.some(run=>run.highlightColor));
+}
+const pingFangWeights = {Ultralight:100,Thin:200,Light:300,Regular:400,Medium:500,Semibold:600};
+export function canvasTextFont(style,size) {
   const face=String(style.fontKey??'').replace(/[^\p{L}\p{N} _-]/gu,'');
-  return (style.italic?'italic ':'')+(style.bold?'bold ':'')+size+'px '+
-    (face?JSON.stringify(face)+', ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
+  // Apple archives use PostScript names, while CSS resolves font families.
+  const pingFang=/^PingFang(SC|TC|HK)-(Ultralight|Thin|Light|Regular|Medium|Semibold)$/.exec(face);
+  const family=pingFang ? 'PingFang '+pingFang[1] : face;
+  // Goodnotes records its bold PingFang text with both the Semibold face
+  // and an RTF bold flag. The named face already supplies that weight.
+  const weight=style.bold && pingFang?.[2]!=='Semibold' ? 'bold ' :
+    pingFang && pingFang[2]!=='Regular' ? pingFangWeights[pingFang[2]]+' ' : '';
+  return (style.italic?'italic ':'')+weight+size+'px '+
+    (family?JSON.stringify(family)+', ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
 }
 
 export function drawRichText(ctx,item,width,height) {
@@ -29,7 +40,7 @@ export function drawRichText(ctx,item,width,height) {
   function layout(ratio) {
     const metrics=styles.map(style=>{
       const size=Math.min(10000,Math.max(1,style.fontSize||baseSize))*ratio;
-      ctx.font=font(style,size);
+      ctx.font=canvasTextFont(style,size);
       const m=ctx.measureText('Mg');
       return {font:ctx.font,size,ascent:m.fontBoundingBoxAscent||size*.82,
         descent:m.fontBoundingBoxDescent||size*.18};
@@ -60,7 +71,11 @@ export function drawRichText(ctx,item,width,height) {
       line.ascent=Math.max(line.ascent,m.ascent);line.descent=Math.max(line.descent,m.descent);
       line.size=Math.max(line.size,m.size);
     }
-    for(const line of lines) line.height=Math.max(line.size*1.18,line.ascent+line.descent);
+    const fixedPitch=Number.isFinite(item.lineHeight) && item.lineHeight>0 ? item.lineHeight*ratio : null;
+    for(const line of lines) {
+      const naturalHeight=Math.max(line.size*1.18,line.ascent+line.descent);
+      line.height=fixedPitch ?? naturalHeight;
+    }
     return {lines,metrics,height:lines.reduce((sum,line)=>sum+line.height,0)};
   }
   let ratio=Math.min(1,height/baseSize), result=layout(ratio);
@@ -74,6 +89,11 @@ export function drawRichText(ctx,item,width,height) {
     const baseline=y+(line.height-line.ascent-line.descent)/2+line.ascent;
     for(const glyph of line.glyphs) {
       const style=styles[glyph.style], m=result.metrics[glyph.style];
+      if (style.highlightColor) {
+        ctx.globalAlpha=1;
+        ctx.fillStyle=style.highlightColor;
+        ctx.fillRect(x,baseline-m.ascent,glyph.advance,m.ascent+m.descent);
+      }
       ctx.font=m.font;ctx.fillStyle=style.color??'#000000';
       // Runs store absolute alpha, just like the base text color.
       ctx.globalAlpha=Math.max(0,Math.min(1,style.opacity??1));

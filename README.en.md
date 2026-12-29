@@ -22,6 +22,8 @@ Each of these seven formats can be used as input or output. StarNote, Huawei Not
 
 ## StarNote (.note)
 
+A four-page native StarNote sample was exported to all six other formats in the browser. The converter reopened each output and recovered four pages. Visual comparison and editing of these exports in the target apps are pending.
+
 Choose **StarNote (experimental)** to download a file ending in `-StarNote.note`. NoteDesk checks the archive structure to distinguish StarNote from Notability when either uses the `.note` extension. PDF backgrounds and basic objects have been checked by reading the exported archive. Import, display and editing in the StarNote client still require verification.
 
 For notebooks with tape, choose StarNote and attach a PDF exported from the same Goodnotes notebook with all pages in order and the intended tape coverage. Only pages that need the tape appearance use the supplied PDF as their background. Objects on those pages cannot be edited individually.

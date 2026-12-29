@@ -48,6 +48,30 @@ test('HiNote keeps translucent images in the PDF background',async()=>{
   assert.ok(reopened.pages[0].paper?.pdf);
 });
 
+test('HiNote checks both rendered rails when preserving image stacking',async()=>{
+  const {stroke,sheet,documentModel}=await import('../src/model.js');
+  const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
+  const rails={...stroke([[10,40],[90,40]],[2,2],'#1647a0',1),parallelSpacing:24};
+  const picture=(rect)=>({kind:'image',bytes,rect});
+  const model=documentModel('Double line with images',[
+    sheet([100,100],null,[rails,picture([30,50,60,54])]),
+    sheet([100,100],null,[rails,picture([30,37,60,43])]),
+  ]);
+  for (const editableHiNote of [false,true]) {
+    const output=await exportHiNote(model,{editableHiNote});
+    assert.deepEqual(output.objectEncoding.map(trace=>trace.method),[
+      'pdf-background','native-layer','native-layer','native-layer',
+    ]);
+    const reopened=await importHiNote(await unzip(output.bytes),model.name);
+    assert.deepEqual(reopened.pages.map(page=>page.annotations.map(item=>item.kind)),[
+      ['image'],['image','stroke','stroke'],
+    ]);
+    const railYs=reopened.pages[1].annotations.slice(1).map(item=>Math.round(item.points[0][1]));
+    assert.deepEqual(railYs,[28,52]);
+    assert.ok(reopened.pages[0].paper?.pdf);
+  }
+});
+
 test('HiNote reports unhandled document and page attachments',async()=>{
   const note=['root.jhinote',gzip({customNoteContent:{pageRatio:.75,attachment:[
     {id:'document-resource',attachType:6,filePath:'/note/metadata.json'},
@@ -353,7 +377,7 @@ test('Huawei writer preserves variable width, native marker, layer order and att
   const marker=stroke([[10,13],[12,38]],[9,9],'#ffee00',.45);
   const text={kind:'text',rect:[30,30,150,110],fontSize:14,text:'A&B',color:'#111111'};
   const model=documentModel('demo',[sheet([300,400],null,[line,text,marker])]);
-  assert.equal((await exportHiNote(model)).nativeStrokes,1);
+  assert.equal((await exportHiNote(model)).nativeStrokes,2);
   const result=await exportHiNote(model,{editableHiNote:true});
   const overlapping={...line,points:[[35,40],[42,60]]};
   const spray={...marker,airbrush:true,points:[[40,50],[60,50]]};
@@ -540,4 +564,18 @@ test('StarNote under-content highlights are separate native markers only in edit
       assert.match(Buffer.from(await saved.pages[0].paper.pdf.save({useObjectStreams:false})).toString('latin1'),/Multiply/);
     }
   }
+});
+
+
+test('Huawei editable export keeps StarNote highlights below overlapping text',async()=>{
+  const {stroke,sheet,documentModel}=await import('../src/model.js');
+  const marker=(y)=>({...stroke([[10,y],[90,y]],[6,6],'#ffaa00',.3),sourceType:15,behindContent:true});
+  const text={kind:'text',rect:[20,15,85,42],fontSize:14,text:'Above ink',color:'#111111'};
+  const model={...documentModel('Overlap',[sheet([120,120],null,[marker(25),marker(75),text])]),sourceFormat:'starnote'};
+  const result=await exportHiNote(model,{editableHiNote:true});
+  assert.deepEqual(result.objectEncoding.map(trace=>trace.method),['pdf-background','native-layer','native-layer']);
+  const {pages}=await importHiNote(await unzip(result.bytes),'Overlap');
+  assert.deepEqual(pages[0].annotations.map(item=>item.kind),['text','stroke']);
+  assert.equal(pages[0].annotations[1].hinotePenCode,5);
+  assert.ok(pages[0].paper.pdf);
 });

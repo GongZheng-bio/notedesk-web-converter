@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import initSqlJs from '../src/vendor/sql-wasm-node.js';
-import {PDFDocument} from '../src/vendor/pdf-lib.mjs';
+import {PDFDocument,PDFName} from '../src/vendor/pdf-lib.mjs';
 import {UID,writePlist} from '../src/plist.js';
 import {insertBlanks,mindPage} from '../src/margin-layout.js';
 import {documentModel,sheet} from '../src/model.js';
 import {importMarginNote,exportMarginNote} from '../src/marginnote.js';
-import {unzip,zipStore} from '../src/archive.js';
+import {concat,unzip,zipStore} from '../src/archive.js';
+import {field} from '../src/wire.js';
 import {convert} from '../src/converter.js';
 import {exportGoodNotes} from '../src/goodnotes.js';
 
@@ -121,6 +122,9 @@ test('picture archives deduplicate mirrored rows and reject missing media',async
     db.run("INSERT INTO ZBOOKNOTE(ZNOTEID,ZTYPE,ZNOTETITLE,ZHIGHLIGHT_PIC,ZBOOKMD5,ZSTARTPAGE) VALUES (?,?,?,?,'doc',1)",
       [id,type,title,archive({'NS.keys':['paint'],'NS.objects':[paint]})]);
   }
+  db.run('ALTER TABLE ZBOOKNOTE ADD COLUMN ZNOTES');
+  db.run('UPDATE ZBOOKNOTE SET ZMEDIA_LIST=?, ZNOTES=? WHERE ZNOTEID=?',
+    [key+'-',archive({'NS.objects':[]}),'a']);
   const pdf=await PDFDocument.create();
   pdf.addPage();
   const files=new Map([['sample.pdf',await pdf.save()],['notes.marginnotes',db.export()]]);
@@ -132,6 +136,151 @@ test('picture archives deduplicate mirrored rows and reject missing media',async
   const result=await importMarginNote(files,'sample',{linkedPdf:true});
   assert.deepEqual(result.pages.map(p=>p.annotations.filter(a=>a.kind==='image').length),[0,1,1]);
   assert.equal(result.pages[2].cards.length,1);
+});
+
+test('MarginNote reads every drawing resource and reports a missing later resource',async()=>{
+  const SQL=await initSqlJs(),db=new SQL.Database();
+  db.run(`CREATE TABLE ZBOOKCONFIG(ZMD5,ZMD5LONG,ZTITLE);
+    INSERT INTO ZBOOKCONFIG VALUES ('doc',NULL,'sample');
+    CREATE TABLE ZMEDIA(ZMD5,ZDATA);
+    CREATE TABLE ZBOOKNOTE(Z_PK INTEGER PRIMARY KEY,ZTYPE,ZTOPICID,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,
+      ZNOTETITLE,ZHIGHLIGHT_TEXT,ZNOTES_TEXT,ZMINDLINKS,ZGROUPNOTEID,ZSTARTPOS,ZHIGHLIGHTS,ZMEDIA_LIST);`);
+  const keys=['a'.repeat(32),'b'.repeat(32)];
+  for(const [i,key] of keys.entries()) {
+    const points=new Uint8Array(24),coords=new DataView(points.buffer);
+    coords.setFloat32(0,10,true);coords.setFloat32(12,30,true);
+    const width=new Uint8Array(4);
+    new DataView(width.buffer).setFloat32(0,i+1,true);
+    const path=concat([field(3,2),field(6,width),field(7,points)]);
+    const bytes=concat([Uint8Array.of(119,114,100,240,1,0),field(4,field(1,field(4,1))),field(5,field(5,path))]);
+    db.run('INSERT INTO ZMEDIA VALUES (?,?)',[key,writePlist({$objects:['$null',bytes],$top:{root:new UID(1)}})]);
+  }
+  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZMEDIA_LIST) VALUES (3,'drawing','doc',1,?)",[keys.join('-')+'-']);
+  const pdf=await PDFDocument.create();pdf.addPage();
+  const files=new Map([['sample.pdf',await pdf.save()],['notes.marginnotes',db.export()]]);
+  const result=await importMarginNote(files,'sample',{linkedPdf:true});
+  assert.deepEqual(result.pages[1].annotations.map(item=>item.width),[2,4]);
+  db.run('DELETE FROM ZMEDIA WHERE ZMD5=?',[keys[1]]);
+  files.set('notes.marginnotes',db.export());
+  db.close();
+  await assert.rejects(importMarginNote(files,'sample',{linkedPdf:true}),error=>
+    error.objectIssue?.page===1 && error.objectIssue.sourceObjectId==='drawing' && /第 2 个/.test(error.message));
+});
+
+test('MarginNote keeps the saved blank excerpt and its original ink together',async()=>{
+  const SQL=await initSqlJs(),db=new SQL.Database();
+  db.run(`CREATE TABLE ZBOOKCONFIG(ZMD5,ZMD5LONG,ZTITLE);
+    INSERT INTO ZBOOKCONFIG VALUES ('doc',NULL,'sample');
+    CREATE TABLE ZMEDIA(ZMD5,ZDATA);
+    CREATE TABLE ZBOOKNOTE(Z_PK INTEGER PRIMARY KEY,ZTYPE,ZTOPICID,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,
+      ZNOTETITLE,ZHIGHLIGHT_TEXT,ZNOTES_TEXT,ZMINDLINKS,ZGROUPNOTEID,ZSTARTPOS,ZHIGHLIGHTS,ZHIGHLIGHT_PIC,ZMEDIA_LIST);`);
+  const archive=(root,...objects)=>writePlist({$objects:['$null',root,...objects],$top:{root:new UID(1)}});
+  const dictionary=fields=>({'NS.keys':Object.keys(fields),'NS.objects':Object.values(fields)});
+  const paint='a'.repeat(32),mask='b'.repeat(32),drawing='c'.repeat(32),blankPage=65537;
+  const png=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==','base64'));
+  for(const key of [paint,mask]) db.run('INSERT INTO ZMEDIA VALUES (?,?)',[key,archive(png)]);
+  const points=new Uint8Array(24),coords=new DataView(points.buffer);
+  coords.setFloat32(0,10,true);coords.setFloat32(4,-10,true);
+  coords.setFloat32(12,30,true);coords.setFloat32(16,-20,true);
+  const width=new Uint8Array(4);new DataView(width.buffer).setFloat32(0,2,true);
+  const path=concat([field(3,2),field(6,width),field(7,points)]);
+  const ink=concat([Uint8Array.of(119,114,100,240,1,0),field(4,field(1,field(4,1))),field(5,field(5,path))]);
+  db.run('INSERT INTO ZMEDIA VALUES (?,?)',[drawing,archive(ink)]);
+  const highlights=archive({'NS.objects':[new UID(2)]},dictionary({blankPageNo:blankPage,blankHeight:50}));
+  const picture=archive(dictionary({paint,mask,selLst:new UID(2)}),{'NS.objects':[new UID(3)]},dictionary({pageNo:blankPage,rotation:0}));
+  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZSTARTPOS,ZHIGHLIGHTS,ZHIGHLIGHT_PIC,ZMEDIA_LIST) VALUES (7,'excerpt','doc',1,'0,200',?,?,?)",[highlights,picture,paint+'-'+mask+'-']);
+  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZMEDIA_LIST) VALUES (3,'drawing','doc',?,?)",[blankPage,drawing+'-']);
+  const pdf=await PDFDocument.create();pdf.addPage([200,300]);
+  const files=new Map([['sample.pdf',await pdf.save()],['notes.marginnotes',db.export()]]);
+  const result=await importMarginNote(files,'sample',{linkedPdf:true});
+  assert.deepEqual(result.pages[0].size,[200,350]);
+  assert.deepEqual(result.pages[0].annotations.find(item=>item.kind==='stroke').points,[[10,110],[30,120]]);
+  assert.deepEqual(result.pages[1].annotations.find(item=>item.kind==='image').bytes,png);
+  const selection='d'.repeat(32);
+  const selectionArchive=archive({'NS.objects':[new UID(2)]},dictionary({coords_hash:selection}));
+  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST) VALUES (7,'selection','doc',1,'Excerpt',?,?)",[selectionArchive,selection+'-']);
+  const source=new File([zipStore([['sample.pdf',files.get('sample.pdf')],['notes.marginnotes',db.export()]])],'sample.marginpkg');
+  const companion=await PDFDocument.create();
+  companion.addPage([200,300]).drawRectangle({x:20,y:30,width:75,height:12});
+  const appearancePdf=new Blob([await companion.save()]);
+  const {report}=await convert(source,'goodnotes',{appearancePdf});
+  assert.equal(report.appearancePages[0].retainedBlankInk,1);
+  assert.equal(report.nativeObjects.stroke,1);
+  assert.equal(report.readbackVerification.status,'passed');
+  db.run('DELETE FROM ZBOOKNOTE WHERE ZNOTEID=?',['drawing']);
+  db.run('DELETE FROM ZBOOKNOTE WHERE ZNOTEID=?',['selection']);
+  files.set('notes.marginnotes',db.export());db.close();
+  await assert.rejects(importMarginNote(files,'sample',{linkedPdf:true}),error=>
+    error.objectIssue?.sourceObjectId==='excerpt' && /缺少与蒙版对应/.test(error.message));
+});
+
+test('MarginNote reports unresolved media-only cards with their source page',async()=>{
+  const SQL=await initSqlJs(),db=new SQL.Database();
+  db.run(`CREATE TABLE ZBOOKCONFIG(ZMD5,ZMD5LONG,ZTITLE);
+    INSERT INTO ZBOOKCONFIG VALUES ('doc',NULL,'sample');
+    CREATE TABLE ZMEDIA(ZMD5,ZDATA);
+    CREATE TABLE ZBOOKNOTE(Z_PK INTEGER PRIMARY KEY,ZTYPE,ZTOPICID,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,
+      ZNOTETITLE,ZHIGHLIGHT_TEXT,ZNOTES_TEXT,ZMINDLINKS,ZGROUPNOTEID,ZSTARTPOS,ZHIGHLIGHTS,ZHIGHLIGHT_PIC,ZMEDIA_LIST,ZNOTES);
+    INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZNOTES) VALUES (7,'rich','doc',2,'unparsed rich note metadata');
+    INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZMEDIA_LIST) VALUES (7,'media','doc',1,'unparsed media');`);
+  const pdf=await PDFDocument.create();
+  pdf.addPage([200,300]);pdf.addPage([200,300]);
+  const files=new Map([['sample.pdf',await pdf.save()], ['notes.marginnotes',db.export()]]);
+  db.close();
+  await assert.rejects(importMarginNote(files,'sample',{linkedPdf:true}),error=>{
+    assert.equal(error.objectIssue?.page,2);
+    assert.equal(error.objectIssue?.type,'MarginNote 卡片');
+    assert.match(error.objectIssue?.reason,/附加笔记结构/);
+    assert.equal(error.pageCount,2);
+    assert.deepEqual(error.objectIssues.map(({page,sourceObjectId})=>[page,sourceObjectId]),[[2,'rich'],[1,'media']]);
+    assert.match(error.objectIssues[1].reason,/媒体附件/);
+    return true;
+  });
+});
+
+test('MarginNote uses a companion PDF for source markings while retaining the card appendices',async()=>{
+  const SQL=await initSqlJs(),db=new SQL.Database();
+  db.run(`CREATE TABLE ZBOOKCONFIG(ZMD5,ZMD5LONG,ZTITLE);
+    INSERT INTO ZBOOKCONFIG VALUES ('doc',NULL,'sample');
+    CREATE TABLE ZBOOKNOTE(Z_PK INTEGER PRIMARY KEY,ZTYPE,ZTOPICID,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,
+      ZNOTETITLE,ZHIGHLIGHT_TEXT,ZNOTES_TEXT,ZMINDLINKS,ZGROUPNOTEID,ZSTARTPOS,ZHIGHLIGHTS,ZMEDIA_LIST);`);
+  const key='a'.repeat(32);
+  const highlights=writePlist({$objects:['$null',{'NS.objects':[new UID(2)]},{'NS.keys':['coords_hash'],'NS.objects':[key]}],$top:{root:new UID(1)}});
+  db.run("INSERT INTO ZBOOKNOTE(ZTYPE,ZNOTEID,ZBOOKMD5,ZSTARTPAGE,ZENDPAGE,ZHIGHLIGHT_TEXT,ZHIGHLIGHTS,ZMEDIA_LIST) VALUES (7,'selection','doc',1,2,'Excerpt',?,?)",[highlights,key+'-']);
+  const original=await PDFDocument.create();
+  original.addPage([200,300]).drawText('Excerpt');original.addPage([300,200]).drawText('Other page');
+  const originalBytes=await original.save();
+  const file=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
+  db.close();
+  await assert.rejects(convert(file,'pdf'),error=>{
+    assert.match(error.message,/原文标记的外观尚未恢复.*完整批注 PDF/);
+    assert.deepEqual(error.report.failureObjects.map(({page,type,sourceObjectId})=>[page,type,sourceObjectId]),
+      [[1,'MarginNote 原文标记','selection'],[2,'MarginNote 原文标记','selection']]);
+    return true;
+  });
+  await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([originalBytes])}),/与原底图相同/);
+  const companion=await PDFDocument.load(originalBytes);
+  const context=companion.context;
+  const link=context.register(context.obj({Type:'Annot',Subtype:'Link',Rect:[10,20,110,32],
+    Border:[0,0,1],Dest:[companion.getPage(1).ref,PDFName.of('Fit')]}));
+  companion.getPage(0).node.set(PDFName.of('Annots'),context.obj([link]));
+  companion.getPage(0).node.Contents().push(context.register(context.flateStream('% rewritten PDF\n')));
+  await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([await companion.save()])}),error=>
+    error.objectIssue?.page===1 && /与原底图相同/.test(error.message));
+  companion.getPage(0).drawRectangle({x:10,y:20,width:100,height:12,opacity:0.25});
+  await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([await companion.save()])}),error=>
+    error.objectIssue?.page===2 && /与原底图相同/.test(error.message));
+  companion.getPage(1).drawRectangle({x:15,y:30,width:75,height:12,opacity:0.25});
+  const appearancePdf=new Blob([await companion.save()]);
+  const destinations=['goodnotes','freenotes','note'];
+  if(typeof OffscreenCanvas!=='undefined') destinations.push('pdf','hinote','starnote');
+  for(const target of destinations) {
+    const {report}=await convert(file,target,{appearancePdf});
+    assert.equal(report.readbackVerification.status,'passed',target);
+    assert.equal(report.pages,3,target);
+    assert.equal(report.marginNoteLayout.appendedPages,1,target);
+    assert.deepEqual(report.appearancePages.map(page=>[page.page,page.objects[0].sourceObjectId]),[[1,'selection'],[2,'selection']],target);
+  }
 });
 
 test('FreeNotes preserves the top left of MarginNote PDF text with extra line height',async()=>{

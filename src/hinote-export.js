@@ -3,9 +3,10 @@ import {nativePaths} from './freenotes.js';
 // native page elements and finally a PENCILENGINE layer in drawing order.
 import {jsonBytes,zipCompact} from './archive.js';
 import {makePdfWithLinkReport} from './pdf.js';
-import {displayPaths,mayOverlap,paintBounds} from './model.js';
+import {styledSpans,displayPaths,mayOverlap,paintBounds} from './model.js';
 import {imageSize} from './image-size.js';
 import {hiNotePenWidths} from './hinote.js';
+import {hasCharacterHighlight} from './text-render.js';
 
 const id=()=>crypto.randomUUID().replaceAll('-','');
 const hash=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),n=>n.toString(16).padStart(2,'0')).join('');
@@ -25,12 +26,12 @@ function penCode(ink,sourceFormat) {
 }
 
 const hasTextAlignment=item=>item.kind==='text' && item.align && item.align!=='left';
-function canWriteText(item) {
+function canWriteText(item,rich=false) {
   // A StarNote recognition box bounds the painted glyph, not a Huawei text frame.
   if ((item.sourceType===48 || item.starFixedText) && typeof OffscreenCanvas!=='undefined') return false;
-  return item.kind==='text' && item.text && item.fontSize>0 && !item.backgroundColor &&
-    !item.runs?.length && !item.bold && !item.italic && !item.underline &&
-    !item.strikethrough && !hasTextAlignment(item) && (item.opacity??1)===1;
+  return item.kind==='text' && item.text && item.fontSize>0 && !item.backgroundColor && !hasCharacterHighlight(item) &&
+    (rich || (!item.runs?.length && !item.bold && !item.italic && !item.underline &&
+    !item.strikethrough)) && !hasTextAlignment(item) && (item.opacity??1)===1;
 }
 
 // Some Huawei renderers stamp the individual samples. Keep adjacent stamps
@@ -101,7 +102,15 @@ function pencil(paths,width,now) {
   return bytes;
 }
 
-// A background cannot cover an editable stroke. Flatten only the prefix
+function layerBounds(item, paths=displayPaths(item)) {
+  if (item.shadow) return [null];
+  return paths.map(path=>{
+    const widthFactor=path.widthFactors?.reduce((max,value)=>Math.max(max,value),1) ?? 1;
+    return paintBounds(widthFactor===1 ? path : {...path,width:path.width*widthFactor});
+  });
+}
+
+// A background cannot cover an editable stroke. Flatten only the objects
 // needed to preserve stacking when a page interleaves pictures and ink.
 function layers(page,editable,star=false) {
   // A native Huawei pen always paints over page elements. Separate the underlay
@@ -110,75 +119,73 @@ function layers(page,editable,star=false) {
   if (under.length) {
     const rest=layers({...page,annotations:page.annotations.filter(a=>a.kind!=='stroke' || !a.behindContent)},editable);
     const native=[], flat=[];
-    for (const source of under) {
-      if (editable && star && source.line==='solid' && !source.airbrush && !source.blend && source.opacity>0 && source.opacity<1) {
+    // Native markers paint above both the PDF and page elements. Retain
+    // their original position below overlapping objects in those layers.
+    const above=editable && star ? rest.background.annotations.concat(rest.elements).flatMap(item=>layerBounds(item)) : [];
+    let comparisons=0;
+    for (const source of under.slice().reverse()) {
+      const bounds=layerBounds(source);
+      if (editable && star && source.line==='solid' && !source.airbrush && !source.blend &&
+          !source.parallelSpacing && source.displayWidth===undefined && !source.sourceHighlighter &&
+          source.opacity>0 && source.opacity<1 && !bounds.some(bound=>above.some(box=>++comparisons>100000 || mayOverlap(bound,box)))) {
         native.push({ink:source,source});
-      } else flat.push(source);
+      } else {
+        flat.push(source);
+        above.push(...bounds);
+      }
     }
-    rest.paths=native.concat(rest.paths);
+    rest.paths=native.reverse().concat(rest.paths);
     rest.strokeCount+=native.length;
-    rest.background.annotations=flat.concat(rest.background.annotations);
+    rest.background.annotations=flat.reverse().concat(rest.background.annotations);
     return rest;
   }
-  if (editable) {
-    const annotations=[],elements=[],paths=[],orderFallback=new Set();
-    const plan=[];
-    for(const e of page.annotations) {
-      let pieces;
-      if(e.kind==='stroke' && e.opacity!==0 && !e.airbrush && !e.blend) {
-        pieces=nativePaths(e)?.flatMap(displayPaths);
-      }
-      const nativeInk=pieces?.length && pieces.every(p=>p.points.length && p.points.length<=100000);
-      const nativeElement=(e.kind==='image' && e.bytes && imageSize(e.bytes) && (e.opacity??1)===1) ||
-         canWriteText(e);
-      plan.push({item:e,pieces,layer:nativeInk?2:nativeElement?1:0});
+  const annotations=[],elements=[],paths=[],orderFallback=new Set();
+  const plan=[];
+  for(const e of page.annotations) {
+    let pieces;
+    if (e.kind==='stroke' && e.opacity!==0 && !e.airbrush &&
+        (!e.blend || (editable && e.highlighter)) && (editable || e.line==='solid')) {
+      pieces=editable ? nativePaths(e)?.flatMap(displayPaths) : displayPaths(e);
     }
-    // Moving an earlier object to the PDF can affect objects below it too.
-    const later=[[],[]];
-    let comparisons=0, flattenedForOrder=0;
-    for (let i=plan.length-1;i>=0;i--) {
-      const entry=plan[i], {item,layer}=entry;
-      const bounds=item.shadow?null:paintBounds(item);
-      if (layer && later.slice(0,layer).some(group=>group.some(box=>
-        ++comparisons>100000 || mayOverlap(bounds,box)))) {
-        entry.layer=0;
-        orderFallback.add(item);
-        flattenedForOrder++;
-      }
-      if (entry.layer<2) later[entry.layer].push(bounds);
-    }
-    let strokeCount=0;
-    for (const {item,layer,pieces} of plan) {
-      if (layer===0) annotations.push(item);
-      else if (layer===1) elements.push(item);
-      else {
-        for (const ink of pieces) paths.push({ink,source:item});
-        strokeCount++;
-      }
-    }
-    return {background:{...page,annotations},elements,paths,strokeCount,flattenedForOrder,orderFallback};
+    const nativeInk=pieces?.length && pieces.every(p=>p.points.length && p.points.length<=100000);
+    const nativeElement=(e.kind==='image' && e.bytes && imageSize(e.bytes) && (e.opacity??1)===1) ||
+       (canWriteText(e,editable && !!e.richText) && (editable || !e.rotation));
+    plan.push({item:e,pieces,layer:nativeInk?2:nativeElement?1:0});
   }
-  const a=page.annotations;
-  let i=a.length;
-  while(i && a[i-1].kind==='stroke' && a[i-1].line==='solid' && a[i-1].opacity!==0 && !a[i-1].airbrush && !a[i-1].blend) i--;
-  const paths=a.slice(i).flatMap(source=>displayPaths(source).map(ink=>({ink,source})));
-  const end=i;
-  while(i) {
-    const e=a[i-1];
-    if(e.kind==='image' && e.bytes && imageSize(e.bytes) && (e.opacity??1)===1) i--;
-    else if(canWriteText(e) && !e.rotation) i--;
-    else break;
+  // Moving an earlier object to the PDF can affect objects below it too.
+  const later=[[],[]];
+  let comparisons=0, flattenedForOrder=0;
+  for (let i=plan.length-1;i>=0;i--) {
+    const entry=plan[i], {item,layer}=entry;
+    const bounds=layerBounds(item,entry.pieces);
+    if (layer && later.slice(0,layer).some(group=>bounds.some(bound=>group.some(box=>
+      ++comparisons>100000 || mayOverlap(bound,box))))) {
+      entry.layer=0;
+      orderFallback.add(item);
+      flattenedForOrder++;
+    }
+    if (entry.layer<2) {
+      for (const bound of entry.layer===0 && layer!==0 ? layerBounds(item) : bounds) later[entry.layer].push(bound);
+    }
   }
-  return {background:{...page,annotations:a.slice(0,i)},elements:a.slice(i,end),paths,strokeCount:a.length-end};
+  let strokeCount=0;
+  for (const {item,layer,pieces} of plan) {
+    if (layer===0) annotations.push(item);
+    else if (layer===1) elements.push(item);
+    else {
+      for (const ink of pieces) paths.push({ink,source:item});
+      strokeCount++;
+    }
+  }
+  return {background:{...page,annotations},elements,paths,strokeCount,flattenedForOrder,orderFallback};
 }
 
 export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
   const pages=model.pageOrder.map(n=>layers(model.pages[n-1],editableHiNote,model.sourceFormat==='starnote'));
-  // A plain PDF in source order can be embedded byte for byte. Use the
-  // rebuilt page list for edited documents or notes with separate paper assets.
-  const originalPdf=model.pageOrder.every((n,i)=>n===i+1) && model.pageOrder.length===model.pages.length &&
-    model.pages.every(page=>!page.annotations.length && !page.edits.length) ? model.originalPdf : null;
-  const {bytes:pdf,omittedLinks,omittedPageLinks,warnings}=await makePdfWithLinkReport({...model,originalPdf,pages:pages.map(p=>p.background),pageOrder:pages.map((_,i)=>i+1)});
+  // The PDF renderer checks order and geometry after native objects are separated.
+  const {bytes:pdf,omittedLinks,omittedPageLinks,warnings}=await makePdfWithLinkReport({
+    ...model,pages:pages.map(p=>p.background),pageOrder:pages.map((_,i)=>i+1),
+  });
   const now=Date.now(), notesId=id(), files=[], customMdContents=[];
   const base={createTime:now,modifiedTime:now,cloudSyncState:1,isDelete:0,playbackProgress:0};
   async function asset(list,folder,name,bytes) {
@@ -189,8 +196,9 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
     return '/data/data/com.huawei.hinote/files/'+folder+'/'+name;
   }
   const fileList=[];
+  const pdfName=id()+'_pdf.pdf';
   const attachment={...base,attachType:3,id:id(),notesId,data1:'{"synDataTpye":"memonote"}',
-    filePath:await asset(fileList,'importfiles',id()+'_pdf.pdf',pdf)};
+    filePath:await asset(fileList,'importfiles',pdfName,pdf)};
   const common={background:'base1',pageColor:-1,pageOrientation:0,cloudSyncState:1,createTime:now,modifiedTime:now};
   const ratio=([w,h])=>w/h;
   const customNoteContent={...common,id:notesId,noteTitle:model.name,extendFields:'hinote_1.0.5',noteType:100,
@@ -209,6 +217,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
         modelKind:item.kind,method:'pdf-background',targetObjects:[],appVerification:'not-tested'};
       if (item.kind==='stroke' && item.behindContent) trace.reason='底层荧光笔绘入底图，避免遮住正文';
       else if (item.kind==='image' && (item.opacity??1)!==1) trace.reason='华为笔记原生图片元素无法保留透明度，已合入 PDF 底图';
+      else if (hasCharacterHighlight(item)) trace.reason='华为笔记原生文本无法保留字符高亮，已合入 PDF 底图';
       else if (item.starFixedText && !canWriteText(item)) trace.reason='按原文字框绘入底图，避免换行溢出';
       else if (item.sourceType===48 && item.kind==='text' && !canWriteText(item)) trace.reason='识别单字按原位置绘入底图，避免文字框裁切';
       else if (item.airbrush) trace.reason='PDF 底图保留喷枪渐变';
@@ -263,9 +272,16 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
           notedeskTextPadding:text?pad/w:undefined})};
       if(text) {
         obj.contentText=e.text;
-        const value=e.text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\n','<br/>');
-        const color=/^#[a-f0-9]{6}$/i.test(e.color)?e.color.slice(1):'000000';
-        obj.html='<note><element type="TEXT"><hw_font size="'+e.fontSize/(.0255*w)+'"><font color="#ff'+color+'">'+value+'</font></hw_font></element></note>';
+        const spans=[];
+        for(const [text,style] of styledSpans(e)) {
+          let value=text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\n','<br/>');
+          const color=/^#[a-f0-9]{6}$/i.test(style.color)?style.color.slice(1):'000000';
+          for(const [key,tag] of Object.entries({bold:'b',italic:'i',underline:'u',strikethrough:'s'})) {
+            if(style[key]) value='<'+tag+'>'+value+'</'+tag+'>';
+          }
+          spans.push('<hw_font size="'+style.fontSize/(.0255*w)+'"><font color="#ff'+color+'">'+value+'</font></hw_font>');
+        }
+        obj.html='<note><element type="TEXT">'+spans.join('')+'</element></note>';
         nativeText++;
       } else {
         obj.filePath=await asset(list,'image',id()+(e.bytes[0]===137?'.png':'.jpg'),e.bytes);
@@ -293,7 +309,12 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=false}={}) {
   const glyphCount=pages.reduce((n,p)=>n+p.background.annotations.filter(a=>a.kind==='text' && a.sourceType===48).length,0);
   const airbrushCount=pages.reduce((count,page)=>count+page.background.annotations.filter(item=>item.airbrush).length,0);
   const orderCount=pages.reduce((count,page)=>count+(page.flattenedForOrder??0),0);
-  return {bytes:await zipCompact(files),nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,
+  const method=pdf===model.originalPdf ? 'original-bytes' : 'rebuilt';
+  const pdfBackgrounds=pages.map(({background},index)=>({
+    page:index+1,resource:'files/'+pdfName,resourcePage:index+1,method,
+    flattenedObjects:background.annotations.length,
+  }));
+  return {bytes:await zipCompact(files),pdfBackgrounds,pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,omittedLinks,omittedPageLinks,
     fontSubstitutions,approximateObjects:objectEncoding.filter(t=>t.approximate).length,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
     warnings:[...warnings,...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
       ...(editableMarkers?[editableMarkers+' 条底层荧光笔以华为原生笔画写入，宽度可能变化，可能覆盖文字和图片']:[]),

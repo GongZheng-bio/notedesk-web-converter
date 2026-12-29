@@ -63,14 +63,23 @@ function labelRow(row) {
   row.reportLink.textContent = en ? 'Report' : '报告';
   row.download.textContent = en ? 'Download' : '下载';
   if (row.appearanceLabel) row.appearanceLabel.textContent = row.kind==='goodnotes'
-    ? (en ? 'Optional PDF of this Goodnotes notebook with all pages in order and the desired tape appearance'
-      : '可选：同一本 Goodnotes 笔记的 PDF，须包含全部页面、保持页序并显示所需的胶带状态')
+    ? (en ? 'Optional PDF exported from this Goodnotes notebook with all objects visible and all pages in order'
+      : '可选：同一本 Goodnotes 笔记导出的 PDF，须包含全部对象的外观并保持原页序')
+    : row.kind==='note'
+    ? (en ? 'Optional PDF exported from this Notability notebook with all objects visible and all pages in order'
+      : '可选：同一本 Notability 笔记导出的 PDF，须包含全部对象的外观并保持原页序')
     : row.kind==='starnote'
     ? (en ? 'Optional PDF exported from this StarNote notebook with all objects visible and all pages in order'
       : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序')
+    : row.kind==='marginpkg'
+    ? (en ? 'Optional PDF from the same MarginNote study set. Include all document pages and their annotations in order.'
+      : '可选：同一 MarginNote 学习集导出的批注 PDF，须包含全部原文页面及批注，并保持原页序和尺寸')
     : en
-    ? 'Optional PDF of this same FreeNotes notebook, exported with handwriting and all pages in order'
-    : '可选：同一份自由笔记导出的手写 PDF，须包含全部页面并保持原页序';
+    ? 'Optional PDF from the same FreeNotes notebook. Export all pages in order with page backgrounds, annotations, and tape enabled.'
+    : '可选：同一本自由笔记导出的 PDF。请按原页序导出全部页面，并开启包含页面背景、包含注解和保留胶带。';
+  if (row.erasureLabel) row.erasureLabel.textContent = en
+    ? 'Recover partially erased ink (experimental). Cut edges are approximate. A companion PDF takes priority.'
+    : '恢复局部擦除笔迹（实验）。擦除边缘为近似结果，优先使用配套手写 PDF。';
   row.status.textContent = localized(row.message);
 }
 function renderLanguage() {
@@ -109,6 +118,7 @@ function chooseDestination(target) {
   updateActions();
 }
 
+// A mixed queue uses each source's default until the user chooses a batch override.
 function updateActions() {
   $('queue').hidden = queue.length === 0;
   $('starnote-export-hint').hidden = !queue.some(row => row.target === 'starnote');
@@ -135,6 +145,7 @@ function updateActions() {
     row.select.disabled = batchBusy || !row.kind;
     row.remove.disabled = batchBusy;
     if (row.appearancePdf) row.appearancePdf.disabled = batchBusy;
+    if (row.recoverErasedInk) row.recoverErasedInk.disabled = batchBusy || Boolean(row.appearancePdf.files.length);
   }
 }
 function renderErrors() {
@@ -147,7 +158,6 @@ function renderErrors() {
   }));
 }
 function updateRow(row, message) {
-  if (row.appearanceInput) row.appearanceInput.hidden = row.kind==='goodnotes' && row.target!=='starnote';
   row.message = message;
   row.status.textContent = localized(message);
   row.download.hidden = !row.result;
@@ -191,21 +201,30 @@ async function append(files) {
     const download = element('a', '下载', 'download');
     select.value = defaultTarget(kind, selectedTarget);
     const row = {file, kind, select, remove, download, reportLink, status, target:select.value, result:null};
-    if (['freenotes','goodnotes','starnote'].includes(kind)) {
+    if (['freenotes','goodnotes','starnote','note','marginpkg'].includes(kind)) {
       const label=element('label','');
       row.appearanceInput=label;
-      label.hidden=kind==='goodnotes' && row.target!=='starnote';
       row.appearanceLabel=element('small','');
       row.appearancePdf=element('input','');
       row.appearancePdf.type='file';
       row.appearancePdf.accept='.pdf,application/pdf';
       label.append(row.appearanceLabel,row.appearancePdf);
       details.append(label);
-      row.appearancePdf.addEventListener('change',()=>{
+      if (kind==='freenotes') {
+        const recovery=element('label','');
+        row.recoverErasedInk=element('input','');
+        row.recoverErasedInk.type='checkbox';
+        row.erasureLabel=element('small','');
+        recovery.append(row.recoverErasedInk,row.erasureLabel);
+        details.append(recovery);
+      }
+      const resetConversion=()=>{
         release(row);
         updateRow(row,formats[row.kind]+' · 待转换');
         updateActions();
-      });
+      };
+      row.appearancePdf.addEventListener('change',resetConversion);
+      row.recoverErasedInk?.addEventListener('change',resetConversion);
     }
     labelRow(row);
     queue.push(row);
@@ -272,19 +291,27 @@ $('convert').addEventListener('click', async () => {
     showStatus('正在处理 ' + (index + 1) + ' / ' + pending.length);
     updateRow(row, '转换中…');
     try {
-      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.appearanceInput && !row.appearanceInput.hidden ? row.appearancePdf.files[0] : undefined,editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
+      const result = await workerTask({file:row.file, target:row.target, options:{appearancePdf:row.appearanceInput && !row.appearanceInput.hidden ? row.appearancePdf.files[0] : undefined,recoverErasedInk:row.recoverErasedInk?.checked===true,editableHiNote:editableHiNote.checked,editablePdf:editablePdf.checked,preservePdfText:preservePdfText.checked,editableText:noteText.checked,nativeTape:nativeTape.checked,includeRecordings:noteAudio.checked,vectorShapes:vectorShapes.checked,compressPhotos:compressPhotos.checked,appearanceFiles:row.kind==='freenotes' && row.target==='goodnotes' ? [...appearanceFiles.files] : []}});
       if (run !== generation) return;
       const name = outputName(row.file.name, row.target, used);
       const blob = new Blob([result.bytes], {type:row.target === 'pdf' ? 'application/pdf' : 'application/zip'});
       row.result = {name, url:URL.createObjectURL(blob), blob};
       attachReport(row,result.report);
-      updateRow(row, result.pages + ' 页 · ' + result.note);
+      const appCheck = en ? 'Target-app visual and editing checks: not performed' : '目标软件视觉及编辑实测：未进行';
+      updateRow(row, result.pages + ' 页 · ' + result.note + ' · ' + appCheck);
       success++;
     } catch (error) {
       if (run !== generation) return;
       if (error.report) attachReport(row,error.report);
-      updateRow(row, (en ? 'Conversion failed · ' : '转换失败 · ') + error.message);
-      errors.push({name:row.file.name, message:error.message});
+      const issues=error.report?.failureObjects??error.objectIssues??[];
+      const locations=[...new Set(issues.map(issue=>issue.page).filter(Number.isInteger))];
+      const issueSummary=issues.length
+        ? (en ? ' · ' + issues.length + ' affected objects' + (locations.length ? ' on page(s) '+locations.join(', ') : '') + '; see Report'
+          : ' · '+issues.length+' 个对象无法安全保留'+(locations.length?'，涉及第 '+locations.join('、')+' 页':'')+'，详见报告')
+        : '';
+      const message=error.message+issueSummary;
+      updateRow(row, (en ? 'Conversion failed · ' : '转换失败 · ') + message);
+      errors.push({name:row.file.name, message});
     }
   }
   batchBusy = false;

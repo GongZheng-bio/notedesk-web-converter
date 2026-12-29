@@ -50,6 +50,7 @@ export async function insertBlanks(page,gaps) {
     for(const line of g.lines) {
       line.points=line.points.map(([x,y])=>[x*g.scale,g.at+offset-y*g.scale]);
       line.width*=g.scale;
+      line.marginNoteBlankInk=true;
       page.annotations.push(line);
     }
     offset+=g.height;
@@ -135,8 +136,10 @@ export async function mindPage(nodes,{gallery=false}={}) {
     items.push(label(title,x+12,y+9,306,th,16,'#144C6B'));
     if(body) items.push(label(body,x+12,y+9+th,306,bh,12,'#233645'));
     let dy=y+12+th+bh;
-    for(const {bytes,w,h} of node.pictures??[]) {
-      items.push({kind:'image',bytes,rect:[x+14,dy,x+14+w,dy+h],opacity:1});
+    for(const {bytes,w,h,key} of node.pictures??[]) {
+      const rect=[x+14,dy,x+14+w,dy+h];
+      if(key) (node.pictureRects??=new Map()).set(key,rect);
+      items.push({kind:'image',bytes,rect,opacity:1});
       dy+=h+12;
     }
     for(const d of node.drawings) {

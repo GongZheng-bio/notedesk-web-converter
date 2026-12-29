@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {drawRichText} from '../src/text-render.js';
+import {canvasTextFont,drawRichText} from '../src/text-render.js';
 import {readRtf,writeRtf} from '../src/objects.js';
 
 function context() {
@@ -15,6 +15,31 @@ function context() {
   };
 }
 const base={kind:'text',text:'甲😀乙丙',fontSize:20,fontKey:'Example Font',color:'#000000',opacity:1};
+
+test('RTF and PDF text layout retain distinct character highlights and explicit resets',()=>{
+  const item={...base,highlightColor:'#ffff00',runs:[
+    {start:1,end:2,highlightColor:null},{start:2,end:3,highlightColor:'#00ff00'},
+  ]};
+  const roundtrip=readRtf(new TextEncoder().encode(writeRtf(item)));
+  assert.equal(roundtrip.text,item.text);
+  assert.equal(roundtrip.highlightColor,item.highlightColor);
+  assert.deepEqual(roundtrip.runs.map(({start,end,highlightColor})=>({start,end,highlightColor})),item.runs);
+  const ctx=context();
+  drawRichText(ctx,roundtrip,300,100);
+  assert.deepEqual(ctx.rectangles.map(({x,w,color})=>[x,w,color]),[
+    [0,10,'#ffff00'],[20,10,'#00ff00'],[30,10,'#ffff00'],
+  ]);
+});
+
+test('PingFang archive faces are tried before generic fonts in PDF text',()=>{
+  assert.match(canvasTextFont({fontKey:'PingFangSC-Regular'},20),/^20px "PingFang SC", Arial/);
+  assert.match(canvasTextFont({fontKey:'PingFangSC-Semibold'},20),/^600 20px "PingFang SC", Arial/);
+  assert.match(canvasTextFont({fontKey:'PingFangHK-Semibold',bold:true},20),/^600 20px "PingFang HK", Arial/);
+  assert.match(canvasTextFont({fontKey:'PingFangHK-Light',italic:true},20),/^italic 300 20px "PingFang HK", Arial/);
+  const ctx=context();
+  drawRichText(ctx,{...base,fontKey:'PingFangTC-Regular',runs:[{start:0,end:1,bold:true}]},300,100);
+  assert.match(ctx.drawn[0].font,/^bold 20px "PingFang TC", Arial/);
+});
 
 test('rich text keeps font names and applies absolute alpha exactly once',()=>{
   const ctx=context();
@@ -52,6 +77,13 @@ test('rich text wraps, retains explicit line breaks and fits within the box',()=
   const small=context();drawRichText(small,{...base,text:'A\nB\nC',runs:[]},20,12);
   assert.equal(small.drawn.length,3);
   assert.ok(small.drawn.every(x=>x.y<=12));
+});
+
+test('PDF text layout honors explicit line height and applies text opacity once',()=>{
+  const ctx=context();
+  drawRichText(ctx,{...base,text:'甲\n乙',lineHeight:38,opacity:.5},120,100);
+  assert.equal(ctx.drawn[1].y-ctx.drawn[0].y,38);
+  assert.deepEqual(ctx.drawn.map(glyph=>glyph.alpha),[.5,.5]);
 });
 
 test('RTF retains supplementary Unicode and explicit style resets',()=>{

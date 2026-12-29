@@ -1,14 +1,16 @@
+import {readEmbeddedFiles,writeEmbeddedFiles} from './embedded-files.js';
 import {starPrimitive} from './starnote-geometry.js';
 import {tapePaths} from './starnote-ink.js';
 import {hasCompletePictureData,imageSize} from './image-size.js';
 import {frame, freeText} from './objects.js';
+import {hasCharacterHighlight} from './text-render.js';
 import {readPlist, writePlist, UID, PlistReal} from './plist.js';
 import md5 from './vendor/md5.js';
 import {freeNotesTextTemplate} from './freenotes-template.js';
-import {concat as join, zipStore} from './archive.js';
+import {concat as join, zipCompact} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
-import {dashRuns,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
-import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, sameBytes, samePdfApartFromInfo, samePdfPage} from './pdf.js';
+import {dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
+import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, sameBytes, samePdfApartFromInfo, sameNotebookPaper, samePdfPage} from './pdf.js';
 
 function templateBytes() {
   const raw=atob(freeNotesTextTemplate), bytes=new Uint8Array(raw.length);
@@ -57,6 +59,10 @@ function writeTextStyles(objects, item, scale) {
   }
   const opacityOf = style => Math.max(0, Math.min(1, style.opacity ?? 1));
   function addDecorations(keys, values, style) {
+    if(style.highlightColor) {
+      keys.push(add('NSBackgroundColor'));
+      values.push(add(makeColor(colorComponents(style.highlightColor),1)));
+    }
     for (const [property,key] of [['underline','NSUnderline'],['strikethrough','NSStrikethrough']]) {
       if (style[property]) { keys.push(add(key)); values.push(add(1)); }
     }
@@ -77,7 +83,7 @@ function writeTextStyles(objects, item, scale) {
     const size = Math.max(0.1, (style.fontSize ?? 16) * scale);
     const components = colorComponents(style.color);
     const opacity = opacityOf(style);
-    const key = JSON.stringify([font,size,components,opacity,Boolean(style.underline),Boolean(style.strikethrough)]);
+    const key = JSON.stringify([font,size,components,opacity,style.highlightColor,Boolean(style.underline),Boolean(style.strikethrough)]);
     if (styles.has(key)) return styles.get(key);
     const name = add(font);
     const encodedSize = new PlistReal(size);
@@ -375,8 +381,9 @@ function freeTextArchive(item, scale, page, seconds, order, anchorTop=false, key
   writeTextStyles(objects,lineHeight ? {...item,lineHeight} : item,scale);
   const data=writePlist(archive);
   const digest=attachmentDigest(data);
-  const background = item.backgroundColor
-    ? parseInt(item.backgroundColor.slice(1),16)*256+Math.round((item.backgroundOpacity??1)*255)
+  const fill = item.backgroundColor;
+  const background = fill
+    ? parseInt(fill.slice(1),16)*256+Math.round((item.backgroundOpacity??1)*255)
     : 0xffffff00;
   const rich=join([f(1,uuid()),f(2,2),f(3,data),f(4,digest),f(5,background),f(6,0)]);
   const transform=join([real(1,dx),real(4,dx),...(Math.abs(dy)>1e-9?[real(2,dy),real(3,-dy)]:[])]);
@@ -466,17 +473,27 @@ function freeSnap(ink,scale) {
   return f(4,join([f(1,type),f(2,data),real(3,ink.width*scale)]));
 }
 
-function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, snap=empty, key=uuid()) {
+function freeInkTool(ink) {
+  // Tool 2 is a translucent highlighter. Tool 4 is reserved for tape.
+  return ink.freeTape || ink.brush==='tape' ? 4 : ink.blend || ink.highlighter ? 2 :
+    ink.brush === 'pencil' ? 3 : ink.brush === 'fine-pen' ? 5 : ink.opacity<0.99 ? 2 : 1;
+}
+
+const freeBrushNames = {1:'standard-ink',2:'highlighter',3:'pencil',4:'tape',5:'fine-pen'};
+const starBrushNames = {2:'ballpoint',5:'starnote-brush-5',15:'highlighter',47:'broad-nib',49:'starnote-brush-49'};
+
+function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, preservePressureWidths = false, snap=empty, key=uuid()) {
   const rgba = parseInt(ink.color.slice(1),16)*256+Math.round(ink.opacity*255);
-  const tool = ink.freeTape || ink.blend ? 4 : ink.brush === 'pencil' ? 3 : ink.brush === 'fine-pen' ? 5 : ink.opacity<0.99 ? 2 : 1;
+  const tool = freeInkTool(ink);
+  const nativeTape = ink.freeTape || ink.brush==='tape';
   // FreeNotes texture IDs refer to local stickers. Use the source colour
   // for native tape and reserve patterned strokes for appearance mode.
-  const style = join([f(1,tool),f(2,rgba),ink.freeTape ?
+  const style = join([f(1,tool),f(2,rgba),nativeTape ?
     join([f(4,1),f(7,Math.floor(rgba/256)*256+128)]) : empty]);
   const variable = Array.isArray(ink.widthFactors);
   const peak = variable ? ink.widthFactors.reduce((max, factor) => Math.max(max, factor), 0) : 1;
-  const width = variable && minDiameter > 0 && peak > 0
-    ? Math.max(ink.width * scale, minDiameter / peak) / scale : ink.width;
+  const width = variable && !preservePressureWidths && minDiameter > 0 && peak > 0
+    ? Math.max(ink.width * scale, minDiameter) / scale : ink.width;
   // Each point has two fixed-size pairs and a fixed64 timestamp. Write the
   // 51-byte protobuf record directly instead of allocating per-field buffers.
   const stepsAt=i=>{
@@ -497,7 +514,7 @@ function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, snap=e
         y=previous ? previous[1]+(current[1]-previous[1])*t : current[1];
       const factor=variable ? (ink.widthFactors[i-1] ?? ink.widthFactors[i] ?? 1)+
         ((ink.widthFactors[i] ?? 1)-(ink.widthFactors[i-1] ?? ink.widthFactors[i] ?? 1))*t : 1;
-      const diameter=factor<=0 ? 0 : Math.max(minDiameter,width*factor*scale), index=at/51;
+      const diameter=factor<=0?0:preservePressureWidths?width*factor*scale:Math.max(minDiameter,width*factor*scale), index=at/51;
       points[at++]=18;points[at++]=49;
       points[at++]=10;points[at++]=18;fixed(9,x*scale);fixed(17,y*scale);
       points[at++]=26;points[at++]=18;fixed(9,diameter);fixed(17,diameter);
@@ -736,8 +753,7 @@ export function nativePaths(item) {
   return paths;
 }
 
-function snappedStroke(path) {
-  const geometry = path.sub(4);
+function snappedStroke(geometry) {
   const type = geometry.num(1), bytes = geometry.data(2), width = geometry.num(3);
   if (!(width > 0) || bytes.length % 8 || bytes.length > 8000) return null;
   const view = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
@@ -777,7 +793,149 @@ function snappedStroke(path) {
   return null;
 }
 
-export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes} = {}) {
+function quadraticIntervals(a,b,c) {
+  const roots=[];
+  if (Math.abs(a)<1e-12) {
+    if (Math.abs(b)>=1e-12) roots.push(-c/b);
+  } else {
+    const discriminant=b*b-4*a*c;
+    if (discriminant>=0) {
+      const root=Math.sqrt(discriminant);
+      roots.push((-b-root)/(2*a),(-b+root)/(2*a));
+    }
+  }
+  const edges=[0,...roots.filter(value=>value>0&&value<1),1].sort((left,right)=>left-right);
+  const inside=t=>a*t*t+b*t+c<=1e-9;
+  const intervals=[];
+  for(let index=1;index<edges.length;index++) {
+    const start=edges[index-1],end=edges[index];
+    if(inside((start+end)/2)) intervals.push([start,end]);
+  }
+  return intervals;
+}
+
+function linearRange(start,slope,min,max) {
+  if(Math.abs(slope)<1e-12) return start>=min-1e-9&&start<=max+1e-9?[[0,1]]:[];
+  const first=(min-start)/slope,second=(max-start)/slope;
+  const lower=Math.max(0,Math.min(first,second)),upper=Math.min(1,Math.max(first,second));
+  return lower<=upper?[[lower,upper]]:[];
+}
+
+function intersectIntervals(first,second) {
+  const intersections=[];
+  for(const [a,b] of first) for(const [c,d] of second) {
+    const start=Math.max(a,c),end=Math.min(b,d);
+    if(start<=end+1e-9) intersections.push([start,end]);
+  }
+  return intersections;
+}
+
+function mergeIntervals(intervals) {
+  const merged=[];
+  for(const [start,end] of intervals.sort((left,right)=>left[0]-right[0])) {
+    const previous=merged.at(-1);
+    if(previous&&start<=previous[1]+1e-8) previous[1]=Math.max(previous[1],end);
+    else merged.push([start,end]);
+  }
+  return merged;
+}
+
+function capsuleIntervals(start,end,startWidth,endWidth,eraserStart,eraserEnd,eraserWidth) {
+  const dx=end[0]-start[0],dy=end[1]-start[1];
+  const ex=eraserEnd[0]-eraserStart[0],ey=eraserEnd[1]-eraserStart[1];
+  const lengthSquared=ex*ex+ey*ey;
+  const qx=start[0]-eraserStart[0],qy=start[1]-eraserStart[1];
+  const radius=(startWidth+eraserWidth)/2,slope=(endWidth-startWidth)/2;
+  const circle=(cx,cy)=>quadraticIntervals(
+    dx*dx+dy*dy-slope*slope,
+    2*((start[0]-cx)*dx+(start[1]-cy)*dy-radius*slope),
+    (start[0]-cx)**2+(start[1]-cy)**2-radius*radius,
+  );
+  const intervals=[...circle(eraserStart[0],eraserStart[1]),...circle(eraserEnd[0],eraserEnd[1])];
+  if(lengthSquared>1e-12) {
+    const length=Math.sqrt(lengthSquared);
+    const crossStart=(qx*ey-qy*ex)/length,crossSlope=(dx*ey-dy*ex)/length;
+    const rectangle=intersectIntervals(
+      quadraticIntervals(crossSlope*crossSlope-slope*slope,
+        2*(crossStart*crossSlope-radius*slope),crossStart*crossStart-radius*radius),
+      linearRange((qx*ex+qy*ey)/lengthSquared,(dx*ex+dy*ey)/lengthSquared,0,1),
+    );
+    intervals.push(...rectangle);
+  }
+  return intervals;
+}
+
+function hasKnownMaskFields(record,numbers,messages,repeated) {
+  return [...record.fields].every(([key,values])=>{
+    if (key===repeated) return values.every(value=>value instanceof Uint8Array);
+    if (values.length!==1) return false;
+    const [value]=values;
+    return (numbers.includes(key) && Number.isFinite(value)) ||
+      (messages.includes(key) && value instanceof Uint8Array);
+  });
+}
+
+function eraseStrokeFragments(points,diameters,erasers) {
+  if(!erasers.length) return [{points,diameters}];
+  const fragments=[],currentPoints=[],currentDiameters=[];
+  let active=false;
+  const interpolate=(start,end,factor)=>start+(end-start)*factor;
+  const append=(point,diameter)=>{
+    const previous=currentPoints.at(-1);
+    if(previous&&Math.hypot(previous[0]-point[0],previous[1]-point[1])<1e-8) {
+      currentDiameters[currentDiameters.length-1]=diameter;
+      return;
+    }
+    currentPoints.push(point);currentDiameters.push(diameter);
+  };
+  const finish=()=>{
+    if(currentPoints.length>=2) fragments.push({points:[...currentPoints],diameters:[...currentDiameters]});
+    currentPoints.length=0;currentDiameters.length=0;active=false;
+  };
+  if (points.every(point=>point[0]===points[0][0] && point[1]===points[0][1])) {
+    const center=points[0], diameter=diameters.reduce((max,width)=>Math.max(max,width),0);
+    let overlaps=false;
+    for (const path of erasers) for (let index=1;index<path.length;index++) {
+      const {point:end,diameter:eraserWidth}=path[index];
+      const start=path[index-1].point;
+      if (eraserWidth>=diameter && capsuleIntervals(center,center,0,0,start,end,eraserWidth-diameter).length) {
+        return [];
+      }
+      if (capsuleIntervals(center,center,diameter,diameter,start,end,eraserWidth).length) overlaps=true;
+    }
+    if (overlaps) throw Error('暂无法可靠保留被局部擦除的点状笔迹');
+    return [{points,diameters}];
+  }
+  for(let index=1;index<points.length;index++) {
+    const start=points[index-1],end=points[index],startWidth=diameters[index-1],endWidth=diameters[index];
+    const erased=[];
+    for(const path of erasers) for(let at=1;at<path.length;at++) {
+      erased.push(...capsuleIntervals(start,end,startWidth,endWidth,path[at-1].point,path[at].point,
+        Math.max(path[at-1].diameter,path[at].diameter)));
+    }
+    const covered=mergeIntervals(erased),kept=[];
+    let cursor=0;
+    for(const [from,to] of covered) {
+      if(from>cursor+1e-9) kept.push([cursor,from]);
+      cursor=Math.max(cursor,to);
+    }
+    if(cursor<1-1e-9) kept.push([cursor,1]);
+    if(!kept.length) {finish();continue;}
+    for(const [from,to] of kept) {
+      const first=[interpolate(start[0],end[0],from),interpolate(start[1],end[1],from)];
+      const last=[interpolate(start[0],end[0],to),interpolate(start[1],end[1],to)];
+      if(!active||Math.hypot(currentPoints.at(-1)[0]-first[0],currentPoints.at(-1)[1]-first[1])>1e-7) {
+        finish();active=true;append(first,interpolate(startWidth,endWidth,from));
+      }
+      append(last,interpolate(startWidth,endWidth,to));
+      if(to<1-1e-9) finish();
+    }
+  }
+  finish();
+  return fragments;
+}
+
+export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false} = {}) {
   const roots = [...files.keys()].filter(path => path.endsWith('.frnote/document.dat'));
   if (roots.length !== 1) throw Error('自由笔记文档目录无效');
   const root = roots[0].slice(0, -'document.dat'.length);
@@ -801,8 +959,26 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   const checkedAppearanceAssets = new Map();
   const appearanceIssues = [];
   const appearancePages = [];
+  const warnings = new Set();
+  const erasureRecovery=[];
   let foldedAppearancePdf;
   let tapeCount = 0;
+  let maskedStrokeCount=0,erasedFragmentCount=0,fullyErasedStrokeCount=0;
+  async function indexedPageSize(raw) {
+    const entry=new Wire(raw), row=layout.get(entry.text(1)), link=entry.sub(4);
+    const attachedPdf=link.text(2);
+    if (attachedPdf) {
+      const bytes=read('PDFs/'+attachedPdf+'.pdf');
+      if (!papers.has(attachedPdf)) papers.set(attachedPdf,await readPdf(bytes));
+      const pdf=papers.get(attachedPdf), index=link.num(3);
+      if (!Number.isInteger(index) || index<0 || index>=pdf.getPageCount()) return null;
+      const dimensions=row?.sub(1);
+      return dimensions ? [dimensions.num(1),dimensions.num(2)] : pageSize(pdf.getPage(index));
+    }
+    const dimensions=row?.sub(1);
+    const size=[dimensions?.num(1),dimensions?.num(2)];
+    return size.every(value=>Number.isFinite(value)&&value>0) ? size : null;
+  }
   async function readPage(raw) {
     const entry = new Wire(raw), row = layout.get(entry.text(1)), link = entry.sub(4);
     const template = entry.sub(5).sub(5);
@@ -826,6 +1002,16 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       paper = {pdf, index, resource, originalBytes};
       const dimensions = row?.sub(1);
       size = attachedPdf || !dimensions ? pageSize(pdf.getPage(index)) : [dimensions.num(1), dimensions.num(2)];
+      if (!attachedPdf && dimensions) {
+        const source=pdf.getPage(index), media=source.getMediaBox(), crop=source.getCropBox();
+        // FreeNotes template exports can retain a one-point trailing margin
+        // outside the embedded artwork. Keep its PDF placement and line spacing.
+        if (source.getRotation().angle===0 && media.x===0 && media.y===0 &&
+            Object.keys(media).every(key=>media[key]===crop[key]) &&
+            size[0]===media.width && size[1]===media.height+1) {
+          paper.preserveTemplateScale=true;
+        }
+      }
     } else {
       const dimensions = row?.sub(1);
       size = [dimensions?.num(1), dimensions?.num(2)];
@@ -858,7 +1044,9 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         item = {kind:'image',bytes,rect:frame(x,y,w,h),rotation};
       } else {
         if (!obj.data(6).length && !obj.data(10).length) {
-          throw objectFailure(pageNumber,'FreeNotes 对象','无法识别对象内容，也无法确认 PDF 底图包含该对象');
+          const error=objectFailure(pageNumber,'FreeNotes 对象','无法识别对象内容，也无法确认 PDF 底图包含该对象');
+          error.objectIssue.status='unrecognized';
+          throw error;
         }
         const rich = obj.sub(obj.data(6).length?6:10), background = rich.num(5);
         const hasBackground = (background & 255) !== 0;
@@ -885,12 +1073,32 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
       }
     };
     if (entry.data(9).length) {
-      const full=new Wire(read('FNPagesFullScreenText/'+entry.text(9)+'.dat'));
-      if ([...full.fields.keys()].some(k=>k>3)) throw Error('此自由笔记全文编辑区的版本暂未支持');
-      full.all(3).forEach(raw => addObject(raw,true));
+      try {
+        const full=new Wire(read('FNPagesFullScreenText/'+entry.text(9)+'.dat'));
+        const unknownFields=[...full.fields.keys()].filter(key=>![1,2,3].includes(key));
+        if (unknownFields.length) {
+          appearanceIssues.push({...objectFailure(pageNumber,'FreeNotes 全文文本层',
+            '全文文本层含有暂未识别的字段 '+unknownFields.join('、')).objectIssue,objectCountKnown:false});
+        }
+        full.all(3).forEach(raw => addObject(raw,true));
+      } catch (error) {
+        appearanceIssues.push({...objectFailure(pageNumber,'FreeNotes 全文文本层',error.message).objectIssue,
+          objectCountKnown:false});
+      }
     }
     for (const layer of entry.all(6)) {
-      const objects = new Wire(read('FNPages/' + new TextDecoder().decode(layer) + '.dat'));
+      let objects;
+      try { objects=new Wire(read('FNPages/' + new TextDecoder().decode(layer) + '.dat')); }
+      catch (error) {
+        appearanceIssues.push({...objectFailure(pageNumber,'FreeNotes 对象层',error.message).objectIssue,
+          objectCountKnown:false});
+        continue;
+      }
+      const unknownFields=[...objects.fields.keys()].filter(key=>![1,2,3,4,6].includes(key));
+      if (unknownFields.length) {
+        appearanceIssues.push({...objectFailure(pageNumber,'FreeNotes 对象层',
+          '对象层含有暂未识别的字段 '+unknownFields.join('、')).objectIssue,objectCountKnown:false});
+      }
 
       for (const item of objects.all(3)) {
         let sourceObjectId;
@@ -898,19 +1106,29 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           const record = new Wire(item);
           sourceObjectId = record.text(1);
           const ink = record.sub(2).sub(1), style = ink.sub(2), m = ink.sub(3), path = ink.sub(4);
-          if (ink.fields.get(5)?.some(mask=>!(mask instanceof Uint8Array) || mask.length)) {
-            const reason = paper
-              ? '无法保留局部擦除蒙版，原 PDF 底图无法证明包含擦除后的笔迹'
-              : '无法保留局部擦除蒙版，此页没有可用的 PDF 底图';
-            appearanceIssues.push({page:pageNumber,type:'FreeNotes 笔迹',reason,
-              ...(sourceObjectId ? {sourceObjectId} : {})});
-            continue;
-          }
+          const maskFields=ink.fields.get(5)??[];
+          const unsupportedMask=detail=>{
+            const error=objectFailure(pageNumber,'FreeNotes 笔迹',
+            (paper ? '无法保留局部擦除蒙版，原 PDF 底图无法证明包含擦除后的笔迹' :
+              '无法保留局部擦除蒙版，此页没有可用的 PDF 底图')+(detail?'（'+detail+'）':''));
+            error.objectIssue.status='appearance-unsupported';
+            return error;
+          };
+          if(maskFields.some(mask=>!(mask instanceof Uint8Array)))
+            throw unsupportedMask('蒙版记录含无法识别的字段');
+          const rawMasks=maskFields.filter(mask=>mask.length>0);
+          if(rawMasks.length && (!recoverErasedInk || appearancePdf)) throw unsupportedMask();
           const a=m.num(1,1), b=m.num(2), c=m.num(3), d=m.num(4,1), tx=m.num(5), ty=m.num(6);
           const transform = ([x,y]) => [(x*a+y*c+tx)/scale,(x*b+y*d+ty)/scale];
           const widthScale = Math.hypot(a,b)/scale;
           const rgba = style.num(2,255), points = [], diameters = [];
-          const geometry = snappedStroke(path);
+          const nativeGeometry = path.sub(4);
+          const geometry = snappedStroke(nativeGeometry);
+          const hasGeometry = path.fields.get(4)?.some(value=>!(value instanceof Uint8Array) || value.length);
+          if (hasGeometry && !geometry) {
+            throw objectFailure(pageNumber,'FreeNotes 图形',
+              '无法读取吸附图形的原生几何记录（类型 '+nativeGeometry.num(1)+'）');
+          }
           if (geometry) {
             for (const point of geometry.points) {
               points.push(transform(point));
@@ -920,10 +1138,23 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             const sample = new Wire(value), p = sample.sub(1), x=p.num(1), y=p.num(2);
             const diameter = sample.sub(3).num(1,1);
             points.push(transform([x,y]));
-            diameters.push((style.num(1,1) === 1 && Math.abs(diameter-REFERENCE_PEN_DIAMETER)<0.0001 ? 0.8 : diameter) * widthScale);
+            diameters.push(diameter);
           }
-          const tool = style.num(1), tape = tool === 4 && style.num(4) > 0;
+          // Native FreeNotes can omit the ordinary pen code.
+          const tool = style.num(1,1), tape = tool === 4 && style.num(4) > 0;
+          const referenceSwatch = !geometry && tool === 1 && diameters.every(diameter=>
+            Math.abs(diameter-REFERENCE_PEN_DIAMETER)<0.0001);
+          if (!geometry) {
+            for (let i=0;i<diameters.length;i++) diameters[i]*=widthScale;
+          }
           const pen = stroke(points, diameters, hexColor(rgba >>> 8), (rgba & 255)/255, tool === 4 && !tape);
+          // Keep the archive diameter for readback and re-export. Other formats
+          // use the swatch's calibrated appearance through displayPaths.
+          if (referenceSwatch) pen.displayWidth=0.8*widthScale;
+          if (!Object.hasOwn(freeBrushNames,tool)) {
+            throw objectFailure(pageNumber,'FreeNotes 笔刷','未识别的 FreeNotes 笔刷工具码 '+tool+'，无法确认原始外观');
+          }
+          pen.freeNotesToolCode=tool;
           if (tape) {
             pen.brush = 'tape';
             const texture = style.text(5);
@@ -946,35 +1177,149 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
               pen.dashPattern = [dashLength * widthScale,dashGap * widthScale];
             }
           }
-          if (tool === 2) pen.sourceHighlighter = 'freenotes';
+          if (tool === 2) {
+            pen.sourceHighlighter = 'freenotes';
+            pen.highlighter = true;
+          }
           if (sourceObjectId) Object.assign(pen,{sourceId:sourceObjectId,targetObjectId:sourceObjectId});
-          annotations.push({item:pen,stamp:path.sub(3)});
+          if(rawMasks.length) {
+            // A clipped centerline cannot reproduce the compositing or texture
+            // of a masked highlighter or tape as another native stroke.
+            if (tool===2 || tool===4) throw unsupportedMask('暂无法可靠保留此笔刷的擦除外观，工具码 '+tool);
+            if(a!==1 || b!==0 || c!==0 || d!==1 || tx!==0 || ty!==0)
+              throw unsupportedMask('暂未验证带变换的原始笔迹');
+            const erasers=[];
+            for(const rawMask of rawMasks) {
+              const mask=new Wire(rawMask),transform=mask.sub(3),erasePath=new Wire(mask.data(4));
+              const eraserStyle=mask.sub(2);
+              if (!hasKnownMaskFields(mask,[],[1,2,3,4]) ||
+                  !hasKnownMaskFields(eraserStyle,[1],[]) ||
+                  !hasKnownMaskFields(transform,[1,2,3,4,5,6],[]) ||
+                  !hasKnownMaskFields(erasePath,[6],[1,3],2) || ![0,4].includes(erasePath.num(6))) {
+                throw unsupportedMask('蒙版记录含未知字段、重复字段或不支持的路径模式');
+              }
+              if(eraserStyle.num(1,-1)!==101 || !mask.data(4).length)
+                throw unsupportedMask('局部擦除蒙版类型或擦除路径暂不支持');
+              const ma=transform.num(1,1),mb=transform.num(2),mc=transform.num(3),md=transform.num(4,1),
+                mtx=transform.num(5),mty=transform.num(6);
+              if(ma!==1 || mb!==0 || mc!==0 || md!==1 || mtx!==0 || mty!==0)
+                throw unsupportedMask('暂未验证带变换的擦除路径');
+              const eraseSamples=[];
+              for(const rawSample of erasePath.all(2)) {
+                const sample=new Wire(rawSample),position=sample.sub(1),size=sample.sub(3);
+                if (!hasKnownMaskFields(sample,[4],[1,3]) || !hasKnownMaskFields(position,[1,2],[]) ||
+                    !hasKnownMaskFields(size,[1,2],[])) {
+                  throw unsupportedMask('擦除采样点含未知字段或重复字段');
+                }
+                const diameter=size.num(1);
+                if (size.num(2,diameter)!==diameter) throw unsupportedMask('暂无法保留非圆形橡皮路径');
+                const x=position.num(1,NaN),y=position.num(2,NaN);
+                if(![x,y,diameter].every(Number.isFinite)||diameter<=0)
+                  throw unsupportedMask('擦除路径含无效坐标或线宽');
+                eraseSamples.push({point:[x/scale,y/scale],diameter:diameter/scale});
+              }
+              if(!eraseSamples.length||!eraseSamples.every(sample=>sample.point.every(value=>Math.abs(value)<1e7)))
+                throw unsupportedMask('擦除路径为空或超出有效坐标范围');
+              if(eraseSamples.some(sample=>sample.diameter!==eraseSamples[0].diameter))
+                throw unsupportedMask('暂未验证宽度变化的擦除路径');
+              if(eraseSamples.length===1) eraseSamples.push({...eraseSamples[0],point:[...eraseSamples[0].point]});
+              erasers.push(eraseSamples);
+            }
+            // Resolve parallel rails, display width and dash phase on the original
+            // path before clipping. Restarting the decoration on a fragment would
+            // shift the rails or turn most of the remaining line into a gap.
+            const visiblePaths=displayPaths(pen).flatMap(nativePaths);
+            const segmentCount=erasers.reduce((sum,samples)=>sum+samples.length-1,0);
+            const sampleCount=visiblePaths.reduce((sum,visible)=>sum+visible.points.length,0);
+            if(sampleCount*segmentCount>1_000_000) throw unsupportedMask('擦除路径过于复杂');
+            const fragments=visiblePaths.flatMap(visible=>{
+              const widths=visible.widthFactors.map(factor=>visible.width*factor);
+              let remaining;
+              try { remaining=eraseStrokeFragments(visible.points,widths,erasers); }
+              catch (error) { throw unsupportedMask(error.message); }
+              return remaining
+                .filter(fragment=>fragment.diameters.some(diameter=>diameter>0))
+                .map(fragment=>({...visible,...stroke(fragment.points,fragment.diameters,pen.color,pen.opacity,pen.blend),
+                  displayWidth:undefined,parallelSpacing:undefined,sourceHighlighter:undefined,freeNotesSnappedGeometry:undefined}));
+            });
+            maskedStrokeCount++;
+            erasedFragmentCount+=Math.max(0,fragments.length-1);
+            if(!fragments.length) fullyErasedStrokeCount++;
+            erasureRecovery.push({page:pageNumber,sourceObjectId,eraserPaths:erasers.length,
+              pathSource:geometry?'snapped-geometry':'raw-samples',sourceSamples:points.length,
+              remainingFragments:fragments.length,remainingSamples:fragments.reduce((count,fragment)=>count+fragment.points.length,0)});
+            fragments.forEach((fragment,index)=>{
+              const item={...fragment,erasedFromSourceObjectId:sourceObjectId,
+                erasureFragment:index+1,erasureFragmentCount:fragments.length};
+              if(index) {delete item.sourceId;delete item.targetObjectId;}
+              annotations.push({item,stamp:path.sub(3)});
+            });
+          } else annotations.push({item:pen,stamp:path.sub(3)});
         } catch (error) {
-          const failure = objectFailure(pageNumber,'FreeNotes 笔迹',error.message);
-          if (sourceObjectId) failure.objectIssue.sourceObjectId = sourceObjectId;
-          appearanceIssues.push(failure.objectIssue);
+          const issue = error.objectIssue ?? objectFailure(pageNumber,'FreeNotes 笔迹',error.message).objectIssue;
+          appearanceIssues.push({...issue,...(sourceObjectId ? {sourceObjectId} : {})});
         }
       }
       for (const raw of objects.all(6)) {
-        const record=new Wire(raw), glyph=record.sub(2).sub(1), matrix=glyph.sub(10), text=glyph.text(2);
-        const fontSize=glyph.num(3)*Math.min(matrix.num(1,1),matrix.num(2,1))/scale;
-        const x=(glyph.num(7)+matrix.num(5))/scale, y=(glyph.num(6)+matrix.num(6))/scale;
-        const fontKey = glyph.text(5) || 'PingFangSC-Regular';
-        if (!text) continue;
-        const box = glyph.sub(8), pos = box.sub(1), size = box.sub(2);
-        const w = size.num(1)/scale, h = size.num(2)/scale;
-        const glyphBounds = w > 0 && h > 0 ? frame(pos.num(1)/scale,pos.num(2)/scale,w,h) : null;
-        const item = {kind:'text',text,fontKey,fontSize,color:hexColor(glyph.num(4,255)>>>8),opacity:(glyph.num(4,255)&255)/255,
-          rect:frame(x,y-fontSize,fontSize*(Array.from(text).length+.5),fontSize*1.4),
-          ...(glyphBounds ? {glyphBounds,baseline:y} : {})};
-        const sourceId=record.text(1);
-        if (sourceId) Object.assign(item,{sourceId,targetObjectId:sourceId});
-        annotations.push({item,stamp:glyph.sub(9)});
+        let sourceObjectId;
+        try {
+          const record=new Wire(raw);
+          sourceObjectId=record.text(1);
+          const glyph=record.sub(2).sub(1), matrix=glyph.sub(10), text=glyph.text(2);
+          const fontSize=glyph.num(3)*Math.min(matrix.num(1,1),matrix.num(2,1))/scale;
+          const x=(glyph.num(7)+matrix.num(5))/scale, y=(glyph.num(6)+matrix.num(6))/scale;
+          const fontKey = glyph.text(5) || 'PingFangSC-Regular';
+          if (!text) continue;
+          const box = glyph.sub(8), pos = box.sub(1), size = box.sub(2);
+          const w = size.num(1)/scale, h = size.num(2)/scale;
+          const glyphBounds = w > 0 && h > 0 ? frame(pos.num(1)/scale,pos.num(2)/scale,w,h) : null;
+          const item = {kind:'text',text,fontKey,fontSize,color:hexColor(glyph.num(4,255)>>>8),opacity:(glyph.num(4,255)&255)/255,
+            rect:frame(x,y-fontSize,fontSize*(Array.from(text).length+.5),fontSize*1.4),
+            ...(glyphBounds ? {glyphBounds,baseline:y} : {})};
+          if (sourceObjectId) Object.assign(item,{sourceId:sourceObjectId,targetObjectId:sourceObjectId});
+          annotations.push({item,stamp:glyph.sub(9)});
+        } catch (error) {
+        const issue=error.objectIssue ?? objectFailure(pageNumber,'FreeNotes 文本',error.message).objectIssue;
+          appearanceIssues.push({...issue,...(sourceObjectId ? {sourceObjectId} : {})});
+        }
       }
       objects.all(4).forEach(raw => addObject(raw));
     }
     annotations.sort((a,b) => Number(Boolean(b.fullPage))-Number(Boolean(a.fullPage)) ||
       a.stamp.num(1)-b.stamp.num(1) || a.stamp.num(2)-b.stamp.num(2));
+    if (preserveLegacyGlyphAppearance || (appearancePdf && preserveHighlightedTextAppearance)) {
+      for (const [index,{item}] of annotations.entries()) {
+        if (item.kind!=='text') continue;
+        const legacyGlyph=preserveLegacyGlyphAppearance && item.glyphBounds;
+        const highlighted=appearancePdf && preserveHighlightedTextAppearance && hasCharacterHighlight(item);
+        if (!legacyGlyph && !highlighted) continue;
+        appearanceIssues.push({page:pageNumber,type:'FreeNotes 文本',object:index+1,
+          sourceObjectId:item.sourceId,fontKey:item.fontKey,status:'appearance-unsupported',alreadyCounted:true,
+          ...(highlighted ? {detail:'character-highlight'} : {}),
+          reason:highlighted ? '使用配套 PDF 保留字符高亮及原文字排版' : 'FreeNotes 字形外观不能从字体名称和边界可靠重建'});
+      }
+    }
+    const page = sheet(size, paper, annotations.map(({item})=>item));
+    const paperStyle = entry.sub(5).sub(3);
+    const style = paperStyle.num(1);
+    const templateName = {1:'freenotes-ruled',2:'freenotes-grid',3:'freenotes-dotted'}[style];
+    const spacing = paperStyle.num(2);
+    if (!paper && templateName && spacing > 0 && spacing <= 1000) {
+      const color = paperStyle.num(4,0xbcbcbcff);
+      page.paperTemplate = templateName;
+      page.paperSpacing = spacing * (style === 3 ? 14.2 : 8.5);
+      page.paperLineColor = hexColor(color >>> 8);
+      page.paperLineOpacity = (color & 255) / 255;
+      // FreeNotes PDF exports draw ruled and grid lines at the stored width.
+      page.paperLineWidth = Math.max(0.25,paperStyle.num(5,1));
+    }
+    if (!paper && paperStyle.fields.has(3)) {
+      const color = paperStyle.num(3);
+      if (color !== 0xffffffff && (color & 255)) {
+        page.paperBackgroundColor = hexColor(color >>> 8);
+        page.paperBackgroundOpacity = (color & 255) / 255;
+      }
+    }
     if (appearancePdf) {
       const index=pageNumber-1;
       const pdfSize=pageSize(appearancePdf.getPage(index));
@@ -982,6 +1327,8 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         throw objectFailure(pageNumber,'FreeNotes 手写 PDF','页面尺寸或方向与原笔记不一致');
       }
       if (appearanceIssues.length>firstIssue) {
+        const objects=appearanceIssues.slice(firstIssue);
+        const objectCountKnown=objects.every(issue=>issue.objectCountKnown!==false);
         if (paper) {
           if (!checkedAppearanceAssets.has(asset)) {
             const original=read('PDFs/' + asset + '.pdf');
@@ -993,7 +1340,15 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           if (match) {
             throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 与原笔记的'+match+'完全相同，请选择包含手写内容的导出 PDF');
           }
-          if (await samePdfPage(paper,appearancePdf,index)) {
+          if (await sameNotebookPaper({size,paper},appearancePdf,index)) {
+            throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 对应页与原底图相同，请选择包含该页对象外观的导出 PDF');
+          }
+        }
+        if (!paper && (page.paperTemplate || page.paperBackgroundColor) &&
+            objects.some(issue=>issue.detail==='character-highlight')) {
+          const blankPage={...page,annotations:[]};
+          const blankPaper=await readPdf((await makePdfWithLinkReport(documentModel(name,[blankPage]))).bytes);
+          if (await samePdfPage({pdf:blankPaper,index:0},appearancePdf,index)) {
             throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 对应页与原底图相同，请选择包含该页对象外观的导出 PDF');
           }
         }
@@ -1010,31 +1365,14 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         } catch (error) {
           throw objectFailure(pageNumber,'FreeNotes 手写 PDF',error.message);
         }
-        const objects=appearanceIssues.splice(firstIssue);
+        appearanceIssues.splice(firstIssue);
         appearancePages.push({page:pageNumber,objects,foldedAnnotations:foldedAnnotationCount>0,
-          foldedAnnotationCount,flattenedObjects:annotations.length+objects.length});
+          parsedObjects:annotations.map(({item},index)=>({object:index+1,kind:item.kind,
+            sourceObjectId:item.sourceId??null})),
+          foldedAnnotationCount,flattenedObjects:objectCountKnown
+            ? annotations.length+objects.filter(issue=>!issue.alreadyCounted).length : null,objectCountKnown});
         pages.push(sheet(size,{pdf:appearancePdf,index}));
         return;
-      }
-    }
-    const page = sheet(size, paper, annotations.map(({item})=>item));
-    const paperStyle = entry.sub(5).sub(3);
-    const style = paperStyle.num(1);
-    const templateName = {1:'freenotes-ruled',2:'freenotes-grid',3:'freenotes-dotted'}[style];
-    const spacing = paperStyle.num(2);
-    if (!paper && templateName && spacing > 0 && spacing <= 1000) {
-      const color = paperStyle.num(4,0xbcbcbcff);
-      page.paperTemplate = templateName;
-      page.paperSpacing = spacing * (style === 3 ? 14 : 8.5);
-      page.paperLineColor = hexColor(color >>> 8);
-      page.paperLineOpacity = (color & 255) / 255;
-      page.paperLineWidth = Math.max(0.25,paperStyle.num(5,1) * 0.5);
-    }
-    if (!paper && paperStyle.fields.has(3)) {
-      const color = paperStyle.num(3);
-      if (color !== 0xffffffff && (color & 255)) {
-        page.paperBackgroundColor = hexColor(color >>> 8);
-        page.paperBackgroundOpacity = (color & 255) / 255;
       }
     }
     pages.push(page);
@@ -1085,14 +1423,26 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     // Keep audio whose metadata comes from an unrecognized archive revision.
   }
   for (const [path, bytes] of audio) model.recordings.push({name:path.split('/').at(-1),bytes});
-  model.warnings = [];
+  readEmbeddedFiles(model,files,root,'自由笔记');
+  model.warnings = [...warnings];
+  if(maskedStrokeCount) {
+    model.erasureRecovery={maskedStrokes:maskedStrokeCount,additionalFragments:erasedFragmentCount,
+      fullyErasedStrokes:fullyErasedStrokeCount,objects:erasureRecovery};
+    const remainingFragments=erasureRecovery.reduce((count,item)=>count+item.remainingFragments,0);
+    model.warnings.push('FreeNotes 局部擦除：'+maskedStrokeCount+' 条源笔迹裁切后保留 '+remainingFragments+
+      ' 个笔迹段，'+fullyErasedStrokeCount+' 条完全擦除。边缘为几何近似，未完成客户端视觉对照');
+  }
   if (appearancePages.length) {
     model.appearancePages=appearancePages;
-    const isMask=issue=>issue.type==='FreeNotes 笔迹' && issue.reason.startsWith('无法保留局部擦除蒙版');
+    const isMask=issue=>issue.type==='FreeNotes 笔迹' && issue.status==='appearance-unsupported';
     const maskedPages=appearancePages.filter(page=>page.objects.some(isMask));
-    const unresolvedPages=appearancePages.filter(page=>page.objects.some(issue=>!isMask(issue)));
+    const unresolvedPages=appearancePages.filter(page=>page.objects.some(issue=>!isMask(issue) && !issue.alreadyCounted));
+    const glyphPages=appearancePages.filter(page=>page.objects.some(issue=>issue.alreadyCounted && issue.detail!=='character-highlight'));
+    const highlightPages=appearancePages.filter(page=>page.objects.some(issue=>issue.detail==='character-highlight'));
     if (maskedPages.length) model.warnings.push('第 '+maskedPages.map(item=>item.page).join('、')+' 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹');
     if (unresolvedPages.length) model.warnings.push('第 '+unresolvedPages.map(item=>item.page).join('、')+' 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象');
+    if (glyphPages.length) model.warnings.push('第 '+glyphPages.map(item=>item.page).join('、')+' 页的旧版字形使用配套 PDF 保留外观，页内对象不可单独编辑');
+    if (highlightPages.length) model.warnings.push('第 '+highlightPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留字符高亮及排版，页内对象不可单独编辑，尚未逐项核对外观');
   }
   if (tapeCount) model.warnings.push(tapeCount+' 条自由笔记胶带无法点击揭开，未提供印花的胶带按纯色显示');
   return model;
@@ -1130,6 +1480,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   // vector paper asset. Keep the PDF-backed route for general input documents.
   const firstPage = model.pages[0];
   const customGrid = model.pages.every(page => page.paperTemplate === 'notability-legacy-grid' && !page.paper &&
+    !page.annotations.some(item=>item.airbrush) &&
     page.paperBackgroundColor === firstPage.paperBackgroundColor &&
     page.paperBackgroundOpacity === firstPage.paperBackgroundOpacity &&
     page.size.every((value,i) => value === firstPage.size[i]));
@@ -1138,6 +1489,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   const pages=[], rows=[], ids=[], mapping=[], bands=new Map(), files=[];
   const include = (name, data) => files.push([root+name, data]);
   const background = model.pages.map(page => ({...page, annotations:[]}));
+  const preparedBackgroundPages = new Set();
   const imageAssets = new Map();
   const templateName = 'Notability 方格纸';
   const gridTemplate = customGrid ? join([f(2,2),f(5,join([f(2,1),f(4,ref),f(5,asset),f(7,templateName),f(8,0xffffffff)]))]) : empty;
@@ -1145,11 +1497,15 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   let splitStrokes=0, outlineShapes=0, imageShapes=0, flattenedShapes=0, mappedBrushes=0;
   let nativeShapes=0, nativeTapes=0, adjustedStrokes = 0, calibratedMarginStrokes = 0, flattenedObjects = 0;
   const widthChanges=[], brushChanges=[], objectEncoding=[];
+  const embeddedFileEncoding=writeEmbeddedFiles(model,include);
   const isUnderlay = item =>
     (item.kind === 'stroke' && (item.blend || item.opacity < 0.99)) ||
     (item.kind === 'shape' && (item.fillOpacity || item.opacity) < 0.99);
   for (const [i, physical] of model.pageOrder.entries()) {
     const page = model.pages[physical-1], id = uuid();
+    // The PDF renderer copies this source page for every occurrence in pageOrder.
+    const prepareBackground = !preparedBackgroundPages.has(physical);
+    preparedBackgroundPages.add(physical);
     const scale=width/page.size[0], height=page.size[1]*scale;
     if (height>100000 || offset+height>1e8) throw Error('自由笔记页面比例超出限制');
     const index=i ? f(3,i) : empty;
@@ -1175,7 +1531,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         const encoded = diameter => diameter <= 0 ? 0 : Math.min(diameter * 4, 2 + diameter / 2);
         const width = encoded(ink.width);
         if (width > 0) {
-          const widthFactors = ink.widthFactors?.map(factor => encoded(ink.width * factor) / width);
+        const widthFactors = ink.widthFactors?.map(factor => factor<=0?0:encoded(ink.width * factor) / width);
           // In FreeNotes 4.1 tool 4 tints intersecting handwriting even when
           // stored first. Use the same translucent ink as snapped highlights.
           ink = {...ink,width,widthFactors,blend:ink.blend && ink.opacity >= 0.99};
@@ -1195,12 +1551,26 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       // visible strokes and keep native FreeNotes imports at their own widths.
       const entirelyThinStandardInk = Boolean(model.sourceFormat) && model.sourceFormat !== 'freenotes' &&
         !customGrid && pen && !ink.brush && !ink.freeTape && ink.kind === 'stroke' && ink.width * scale < 2.1;
-      const minimum=goodPen ? 2.26 : marginPen ? 2.3 : model.extractedPdf && pen ? REFERENCE_PEN_DIAMETER :
-        entirelyThinStandardInk ? 2.1 : 0.01;
+      // Keep the PDF visibility compensation for wholly thin standard ink.
+      // On a visible stroke the low-width samples may be intentional tips.
+      const minimum=goodPen ? 2.26 : marginPen ? 2.3 : entirelyThinStandardInk
+        ? (model.extractedPdf ? REFERENCE_PEN_DIAMETER : 2.1) : 0.01;
+      const peak=ink.width*scale;
+      const floorTransition=2*(minimum-2);
+      const thinPressure=goodPen && ['goodnotes','starnote'].includes(model.sourceFormat) &&
+        Boolean(ink.widthFactors?.some(factor=>factor>0 && factor<1 && peak*factor<floorTransition));
+      const preservePressureWidths=thinPressure;
       if(marginPen || goodPen) {
-        const encode=d=>Math.max(minimum,d,2+d/2);
-        const peak=ink.width*scale, encoded=encode(peak);
-        const factors=ink.widthFactors?.map(f=>f<=0 ? 0 : encode(peak*f)/encoded);
+        const transition=Math.min(peak,floorTransition);
+        // The old clamp made distinct positive samples below 0.52 identical.
+        // Use the observed 2.1 standard-ink floor for their lower endpoint.
+        const encode=diameter=>{
+          if (diameter<=0) return 0;
+          if (thinPressure && diameter<transition) return 2.1+(minimum-2.1)*diameter/transition;
+          return Math.max(minimum,diameter,2+diameter/2);
+        };
+        const encoded=encode(peak);
+        const factors=ink.widthFactors?.map(f=>f<=0?0:encode(peak*f)/encoded);
         penAdjusted=encoded!==peak || Boolean(factors?.some((f,i)=>Math.abs(f-ink.widthFactors[i])>1e-9));
         ink={...ink,width:encoded/scale,widthFactors:factors};
       }
@@ -1211,47 +1581,74 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         const width=diameter(ink.width);
         ink={...ink,width,widthFactors:ink.widthFactors?.map(f=>diameter(ink.width*f)/width)};
       }
-      const peak=ink.widthFactors?.reduce((max,factor)=>Math.max(max,factor),0);
-      const encoded=peak>0?{...ink,width:Math.max(ink.width,minimum/peak/scale)}:ink;
-      return {ink,encoded,peakDiameter:Math.max(minimum/scale,encoded.width*(peak??1)),
-        minimum,entirelyThinStandardInk,gridAdjusted,penAdjusted,goodPen,marginPen};
+      const encoded=ink;
+      return {ink,encoded,peakDiameter:Math.max(minimum/scale,encoded.width),
+        minimum,entirelyThinStandardInk,gridAdjusted,penAdjusted,goodPen,marginPen,preservePressureWidths,thinPressure};
     }
     function addStroke(candidate) {
       const original=candidate.points===sourceItem.points ? sourceItem : candidate;
-      let {ink,encoded,minimum,entirelyThinStandardInk,gridAdjusted,penAdjusted,goodPen,marginPen}=prepareStroke(candidate);
+      const {ink:preparedInk,encoded,minimum,entirelyThinStandardInk,gridAdjusted,penAdjusted,goodPen,marginPen,
+        preservePressureWidths,thinPressure}=prepareStroke(candidate);
+      let ink=preparedInk;
       if (gridAdjusted) adjustedStrokes++;
       if (penAdjusted && goodPen) adjustedStrokes++;
       else if (penAdjusted && marginPen) calibratedMarginStrokes++;
       if (ink.brush) mappedBrushes++;
-      if (original.brush) brushChanges.push({page:i+1,object:objectIndex.get(sourceItem),
-        from:original.brush,to:ink.freeTape?'tape':ink.blend?'highlighter':ink.brush??'standard-ink'});
+      const tool=freeInkTool(ink);
+      const from=sourceItem.tapePattern ? 'tape' : sourceItem.brush ??
+        (model.sourceFormat==='starnote' ? starBrushNames[sourceItem.sourceType] : undefined) ??
+        (sourceItem.goodnotesBrushCode ? 'brush-'+sourceItem.goodnotesBrushCode : undefined);
+      if (from) brushChanges.push({page:i+1,sourcePage:physical,object:trace.modelObject,sourceObjectId:sourceItem.sourceId,
+        from,to:freeBrushNames[tool],targetBrushCode:tool,
+        ...(from==='tape' ? {texturePreserved:false,revealInteractionPreserved:false} : {})});
       const snap=model.sourceFormat==='starnote' || ink.goodnotesStraight?freeSnap(ink,scale):undefined;
       if(snap && sourceItem.kind==='stroke') nativeShapes++;
       const previousWidthChanges=widthChanges.length;
-      const reportedWidth = {...encoded,width:1,widthFactors:encoded.points.map((_,index)=>{
-        const width=encoded.width*(encoded.widthFactors?.[index]??1);
-        return width<=0 ? 0 : Math.max(width,minimum/scale);
-      })};
-      recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,reportedWidth);
+      const pressureFloor=2.1/scale;
+      recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,encoded,
+        thinPressure?0:minimum/scale);
       // Report width changes at source points before inserting interpolated corner samples.
       if(ink.goodnotesStraight || (!snap && model.sourceFormat==='starnote' && ink.sourceType===40)) ink=preserveStarCorners(ink,scale);
-      addNative(snap?'shape':ink.freeTape?'tape':'stroke', key=>freeStrokeObject(ink,scale,id,now,entries.length,minimum,snap,key));
+      const targetKind=snap?'shape':tool===4?'tape':'stroke';
+      if (targetKind==='tape') nativeTapes++;
+      addNative(targetKind, key=>freeStrokeObject(ink,scale,id,now,entries.length,
+        minimum,preservePressureWidths,snap,key));
+      trace.targetObjects.at(-1).brushCode=tool;
+      if (from) brushChanges.at(-1).targetObjectId=trace.targetObjects.at(-1).targetObjectId;
       if (widthChanges.length>previousWidthChanges) {
         const change=widthChanges.at(-1);
-        change.minimum=minimum/scale;
+        if (thinPressure) {
+          change.minimum=pressureFloor;
+          change.calibration={
+            sourceFormat:model.sourceFormat,targetFormat:'freenotes',targetBrush:'standard-ink',
+            canvasUnitsPerPoint:scale,minimumCanvasWidth:2.1,
+            pressureWidthMapping:'monotonic-display-floor',
+            evidence:'macos-freenotes-target-width-calibration-extrapolated-across-source-formats',
+          };
+        }
         change.minimumAppliedPoints=change.after.reduce((count,width,index)=>count+Number(
           change.before[index]<change.minimum-1e-8 && Math.abs(width-change.minimum)<1e-8
         ),0);
+        if (thinPressure) {
+          // The visibility ramp can lift a sample above the floor without clamping it to the floor.
+          const transition=Math.min(candidate.width*scale,2*(minimum-2));
+          change.visibilityAdjustedSamples=candidate.points.flatMap((_,index)=>{
+            const width=candidate.width*(candidate.widthFactors?.[index]??1)*scale;
+            return width>0 && width<=transition && change.after[index]>change.before[index]+1e-8 ? [index+1] : [];
+          });
+        }
         change.rendererCompensation=gridAdjusted || penAdjusted || Boolean(ink.freeTape) ||
           candidate.width!==original.width || candidate.widthFactors!==original.widthFactors;
         change.sourcePage=physical;
         if (sourceItem.sourceId) change.sourceObjectId=sourceItem.sourceId;
         change.targetObjectId=trace.targetObjects.at(-1).targetObjectId;
-        if (entirelyThinStandardInk && minimum===2.1) {
+        if (!thinPressure && entirelyThinStandardInk && minimum===2.1) {
           change.calibration={
             sourceFormat:model.sourceFormat,targetFormat:'freenotes',targetBrush:'standard-ink',
             canvasUnitsPerPoint:scale,minimumCanvasWidth:minimum,
-            evidence:model.sourceFormat==='note'?'macos-sample-visible-and-whole-stroke-erase':'extrapolated-from-notability-sample',
+            evidence:model.sourceFormat==='note'
+              ? 'macos-freenotes-sample-visible-and-whole-stroke-erase'
+              : 'macos-freenotes-target-width-calibration-extrapolated-across-source-formats',
           };
         }
       }
@@ -1263,13 +1660,18 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         const body=item.tapeRect?tapePaths({...item,tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'})[0]:item;
         return [{...body,freeTape:true,tapePattern:item.tapePattern}];
       }
+      if (model.sourceFormat==='starnote' && item.highlighter) {
+        const encode=diameter=>diameter>0 ? (2+diameter*scale/2)/scale : 0;
+        const width=encode(item.width);
+        return [{...item,width,widthFactors:item.widthFactors?.map(factor=>encode(item.width*factor)/width),blend:true}];
+      }
       if (item.behindContent || (model.extractedPdf && item.opacity<.99)) {
         // FreeNotes highlighter paints over text regardless of archive order.
         // A translucent pen follows object order and paints about twice its
         // stored diameter, minus roughly four canvas units.
         const encoded=diameter=>Math.min(diameter,(diameter+4/scale)/2);
         const width=encoded(item.width);
-        const widthFactors=item.widthFactors?.map(factor=>encoded(item.width*factor)/width);
+        const widthFactors=item.widthFactors?.map(factor=>factor<=0?0:encoded(item.width*factor)/width);
         return [{...item,width,widthFactors,blend:false}];
       }
       if (model.sourceFormat==='hinote' && !item.brush && item.opacity<.99) {
@@ -1283,10 +1685,11 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     const planned = annotations.map(item => {
       const dimensions = item.kind === 'image' ? imageSize(item.bytes) : null;
       // Native FreeNotes highlighter can paint over content regardless of archive order.
-      const underlayInk = model.sourceFormat==='starnote' && item.kind==='stroke' && item.behindContent;
+      const underlayInk = (model.sourceFormat==='starnote' || model.sourceFormat==='goodnotes') &&
+        item.kind==='stroke' && item.behindContent;
       const translucentStarInk = model.sourceFormat==='starnote' && item.kind==='stroke' &&
         item.opacity<.99 && !item.highlighter && !item.blend && !item.brush && !item.tapePattern;
-      const forcePdf = underlayInk || translucentStarInk ||
+      const forcePdf = item.airbrush || underlayInk || translucentStarInk ||
         (vectorShapes && !customGrid && item.kind === 'shape');
       let partial = null;
       if (!forcePdf && item.kind === 'shape') {
@@ -1297,7 +1700,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         // Keep the two endpoints for thin Notability lines saved after erasing or moving ink.
         partial = thinNotabilityLine ? [{...item,kind:'stroke',line:'solid',widthFactors:[1,1]}] : nativePaths(item);
       }
-      const canLift = !forcePdf && (partial?.length || dimensions ||
+      const canLift = !forcePdf && (partial?.length || dimensions && (item.opacity??1)===1 ||
         (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && item.line === 'solid'));
       return {item,dimensions,partial,canLift,underlayInk,translucentStarInk};
     });
@@ -1329,13 +1732,17 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested'};
       objectEncoding.push(trace);
       if (pdf) {
-        background[physical-1].annotations.push(item);
+        if (prepareBackground) background[physical-1].annotations.push(item);
         flattenedObjects++;
         if (item.kind === 'shape') flattenedShapes++;
-        if (underlayInk) {
+        if (item.airbrush) {
+          trace.reason='FreeNotes 原生笔刷无法保留喷枪的渐变边缘，已用 PDF 渲染近似外观';
+        } else if (underlayInk) {
           trace.reason='底层笔迹合入 PDF 底图，保留混合模式以及与正文的遮挡顺序';
         } else if (translucentStarInk) {
           trace.reason='半透明普通笔迹合入 PDF 底图，避免使用会改变线宽的荧光笔';
+        } else if (item.kind==='image' && (item.opacity??1)!==1) {
+          trace.reason='FreeNotes 原生图片对象无法保留透明度，已合入 PDF 底图';
         } else if (canLift) {
           trace.reason='保留与后续 PDF 对象的遮挡顺序';
           flattenedForOrder++;
@@ -1375,7 +1782,6 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       } else if (item.kind === 'stroke' && item.line === 'solid') {
         for (const candidate of strokeCandidates(item)) {
           addStroke(candidate);
-          if (candidate.freeTape && model.sourceFormat==='starnote' && item.tapePattern && nativeTape) nativeTapes++;
         }
         nativeStrokes++;
       } else if (dimensions) {
@@ -1452,5 +1858,5 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (splitStrokes) warnings.push(splitStrokes + ' 条虚线或点线已拆成笔迹段');
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
-  return {...audio,bytes:zipStore(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
+  return {...audio,embeddedFileEncoding,bytes:await zipCompact(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,widthChanges,brushChanges,objectEncoding,approximateObjects:splitStrokes+outlineShapes+imageShapes};
 }
