@@ -444,12 +444,16 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     }
     const sourcePoints=original?.points?.length??null;
     const targetPoints=actual.points?.length??0;
-    if (!direct || actual.kind!=='stroke' || original?.kind!=='stroke' || original.line!=='solid' ||
+    const nativeDashRoundTrip=target==='note' && model.sourceFormat==='note' &&
+      [1,2].includes(original?.notabilityDashPattern) &&
+      actual.notabilityDashPattern===original.notabilityDashPattern && actual.line===original.line;
+    const comparableLine=original?.line==='solid' || nativeDashRoundTrip;
+    if (!direct || actual.kind!=='stroke' || original?.kind!=='stroke' || !comparableLine ||
         sourcePoints!==targetPoints) {
       strokeComparison.uncomparedRecords++;
       strokeComparison.uncomparedPointRecords.push({page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,
         targetObjectId:record.targetObjectId,modelObject:record.modelObject,sourcePoints,targetPoints,
-        reasons:[...(!direct?['multiple-target-records']:[]),...(original?.line!=='solid'?['patterned-source-stroke']:[]),
+        reasons:[...(!direct?['multiple-target-records']:[]),...(!comparableLine?['patterned-source-stroke']:[]),
           ...(actual.kind!=='stroke'||original?.kind!=='stroke'?['different-object-type']:[]),
           ...(sourcePoints!==targetPoints?['different-point-count']:[])]});
       continue;
@@ -708,7 +712,7 @@ async function runConversion(file,target,options,state) {
     }
     if (target==='starnote' && issues.length && options?.appearancePdf) {
       // Resolve all replacements together so links share one PDF reference.
-      issues.push(...starNoteTextAppearanceIssues(model).map(issue=>({...issue,alreadyCounted:true})));
+      issues.push(...starNoteTextAppearanceIssues(model,{preferSourceLineHeight:true}).map(issue=>({...issue,alreadyCounted:true})));
     }
     if (issues.length && !options?.appearancePdf) {
       const {page,type,reason}=issues[0];
@@ -779,6 +783,11 @@ async function runConversion(file,target,options,state) {
         page:index+1,type:'Notability 笔迹样式 '+item.notabilityUnknownStyle,
         ...(item.sourceId?{sourceObjectId:item.sourceId}:{}),
         reason:'此样式尚无可靠语义映射，无法原生转换',
+      }];
+      if(item.notabilityUnknownDashStyle) return [{
+        page:index+1,type:item.kind==='shape' ? 'Notability 图形虚线样式' : 'Notability 笔迹虚线样式',
+        ...(item.sourceId?{sourceObjectId:item.sourceId}:{}),
+        reason:'无法可靠读取虚线图案或间距',
       }];
       if(item.kind==='text' && item.notabilityUnknownTextStyle) return [{
         ...item.notabilityUnknownTextStyle,...(item.sourceId?{sourceObjectId:item.sourceId}:{}),

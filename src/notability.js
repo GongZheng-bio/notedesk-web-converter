@@ -276,17 +276,49 @@ export async function importNotability(files, name) {
   const blankSize = landscape ? [physical[1],physical[0]] : [612,803.25];
   const width=value(dict(rich.reflowState).pageWidthInDocumentCoordsKey)??768, height=width*blankSize[1]/blankSize[0];
   if(!(width>=100&&width<=10000)) throw Error('Notability 页面尺寸无效');
-  const layout=array(rich.pageLayoutArray), pages=[], offsets=[0], papers=new Map();
+  const richLayout=array(rich.pageLayoutArray);
+  const paperLayout=array(paperModel.pageLayoutArray);
+  const pdfName=entry=>get(entry,'kPageLayoutPDFFileNameKey') ||
+    get(get(entry,'kPageLayoutPDFFileKey'),'pdfFileName');
+  let layout=richLayout.length ? richLayout : paperLayout;
+  if (richLayout.length && paperLayout.length>richLayout.length && paperLayout.some(pdfName)) {
+    const pageNumber=entry=>get(entry,'kPageLayoutDocumentPageNumberKey');
+    const pdfPage=entry=>get(entry,'kPageLayoutPDFPageNumberKey');
+    const mismatch=richLayout.findIndex((entry,index)=>{
+      const other=paperLayout[index];
+      return pageNumber(entry)!==index+1 || pageNumber(other)!==index+1 ||
+        pdfName(entry)!==pdfName(other) || (pdfName(entry) && pdfPage(entry)!==pdfPage(other));
+    });
+    if (mismatch!==-1 || !paperLayout.every((entry,index)=>pageNumber(entry)===index+1)) {
+      throw objectFailure(mismatch===-1 ? null : mismatch+1,'Notability 页面布局',
+        '笔记的两套 PDF 页面布局不一致，无法确定底图页序');
+    }
+    // The paper layout extends the same ordered prefix. Keep the richer rows for that prefix.
+    layout=[...richLayout,...paperLayout.slice(richLayout.length)];
+  }
+  const pages=[], offsets=[0], papers=new Map();
+  if (!layout.length && (array(rich.pdfFiles).length || [...files.keys()].some(path=>
+    path.startsWith(root+'PDFs/') && /[.]pdf$/i.test(path)))) {
+    throw objectFailure(null,'Notability 页面布局','笔记含有 PDF 底图，但缺少页面布局，无法确定底图页序');
+  }
   if(layout.length>3000) throw Error('Notability 页数超过限制');
-  const pdfLayout=layout.some(entry=>get(entry,'kPageLayoutPDFFileNameKey'));
+  const pdfLayout=layout.some(pdfName);
   const makeBlank=()=>sheet(pages.at(-1)?.size??blankSize);
   for(const entry of layout) {
-    const file=get(entry,'kPageLayoutPDFFileNameKey');
+    const file=pdfName(entry);
+    const pdfPageNumber=get(entry,'kPageLayoutPDFPageNumberKey');
+    // Native blank pages use NSNotFound (Int64.max) as their PDF page number.
+    const blankPdfPageNumber=pdfPageNumber===Number(9223372036854775807n);
+    if (!file && ((pdfPageNumber>0 && !blankPdfPageNumber) || get(entry,'kPageLayoutPDFFileKey'))) {
+      throw objectFailure(pages.length+1,'Notability PDF 底图','页面引用了 PDF，但缺少可读取的底图文件名');
+    }
     if(file) {
       try {
         if (!papers.has(file)) {
           const expected=root+'PDFs/'+file;
-          const resource=files.has(expected) ? expected : [...files.keys()].find(key=>key.endsWith('/PDFs/'+file));
+          const candidates=files.has(expected) ? [expected] : [...files.keys()].filter(key=>key.endsWith('/PDFs/'+file));
+          if (candidates.length>1) throw Error('Notability 存在多个同名 PDF 底图，无法确定页面来源');
+          const [resource]=candidates;
           if (!resource) throw Error('Notability 缺少 PDF 底图');
           const originalBytes=files.get(resource);
           papers.set(file,{pdf:await readPdf(originalBytes),originalBytes,resource});
@@ -294,7 +326,7 @@ export async function importNotability(files, name) {
       } catch (error) {
         throw objectFailure(pages.length+1,'Notability PDF 底图',error.message);
       }
-      const background=papers.get(file), index=get(entry,'kPageLayoutPDFPageNumberKey')-1;
+      const background=papers.get(file), index=pdfPageNumber-1;
       if(!Number.isInteger(index)||index<0||index>=background.pdf.getPageCount())
         throw objectFailure(pages.length+1,'Notability PDF 底图','Notability 底图页码无效');
       pages.push(sheet(pageSize(background.pdf.getPage(index)),{...background,index}));
@@ -349,7 +381,17 @@ export async function importNotability(files, name) {
     const originalShapes=depth===0 && rawShapes instanceof Uint8Array && rawShapes.length
       ? readPlist(rawShapes,{preserveReals:true}).shapes : undefined;
     const review = decodeMeta(resolve(ink.reviewPattern)).reviewPattern ?? {};
-    const dashTable=decodeMeta(resolve(ink.dashStyles)).objectPatterns??{};
+    let dashTable={};
+    let unreadableDashTable=false;
+    try {
+      const metadata=decodeMeta(resolve(ink.dashStyles));
+      const patterns=metadata?.objectPatterns;
+      unreadableDashTable=!metadata || typeof metadata!=='object' || Array.isArray(metadata) ||
+        (patterns!==undefined && (!patterns || typeof patterns!=='object' || Array.isArray(patterns) || patterns instanceof Uint8Array));
+      if (!unreadableDashTable) dashTable=patterns??{};
+    } catch {
+      unreadableDashTable=true;
+    }
     const slots=new Map();
     for(const [i,shape] of (shapeTable.shapes??[]).entries()) {
       const index=shapeTable.indices?.[i]??i;
@@ -430,7 +472,10 @@ export async function importNotability(files, name) {
       }));
       const path = mapPath(commands);
       const penWidth = (appearance.strokeWidth ?? 1) * scale * thickness;
-      const dash = appearance.dashStyle?.pattern;
+      const dashStyle=appearance.dashStyle;
+      const dash=dashStyle?.pattern;
+      const unknownDashStyle=dashStyle!=null &&
+        (Object.keys(dashStyle).length!==1 || ![0,1,2].includes(dash));
       const line = dash === 1 ? 'dashed' : dash === 2 ? 'dotted' : 'solid';
       const partial = kind === 'partialshape' ? {centerPath:mapPath(centerPath), penWidth} : {};
       // Notability can save a straight review tape in the shape table.
@@ -438,7 +483,7 @@ export async function importNotability(files, name) {
       if (reviewPattern !== undefined) tapeCount++;
       const item={kind:'shape',...archiveId(shape.uuid),shapeType:kind,points:points.map(place),path,closed,color,opacity,
         fill:silhouette?color:fill,fillOpacity:silhouette?opacity:fillOpacity,
-        ...partial, ...(reviewPattern === undefined ? {} : {reviewPattern}), line, width:silhouette?0:penWidth};
+        ...partial, ...(unknownDashStyle ? {notabilityUnknownDashStyle:true} : {}), ...(reviewPattern === undefined ? {} : {reviewPattern}), line, width:silhouette?0:penWidth};
       if(kind === 'partialshape' && !path) {
         throw objectFailure(page+1,'Notability 复杂图形',
           '描边路径与中心路径均缺失或无法解析，不能确认图形视觉效果');
@@ -522,7 +567,12 @@ export async function importNotability(files, name) {
       }
       const dash=dashTable[i];
       item.line=dash?.pattern===1?'dashed':dash?.pattern===2?'dotted':'solid';
-      if (item.line!=='solid' && Object.keys(dash).length===1) item.notabilityDashPattern=dash.pattern;
+      if (unreadableDashTable) item.notabilityUnknownDashStyle=true;
+      else if (Object.hasOwn(dashTable,i)) {
+        const known=!!dash && Object.keys(dash).length===1 && [0,1,2].includes(dash.pattern);
+        if (!known) item.notabilityUnknownDashStyle=true;
+        else if (dash.pattern!==0) item.notabilityDashPattern=dash.pattern;
+      }
       pages[page].annotations.push(item);
     }
     for (const index of [...new Set([...slots.keys(),...groups.keys()])].sort((a,b)=>a-b)) flushShapes(index);
@@ -719,6 +769,14 @@ function paintBoundsIndex([width,height]) {
 }
 
 export async function exportNotability(model, {editableText = false, includeRecordings = false, nativeTape = false} = {}) {
+  for (const pageNumber of model.pageOrder) {
+    const unsupportedDash=model.pages[pageNumber-1].annotations.find(item=>item.notabilityUnknownDashStyle);
+    if (unsupportedDash) {
+      const error=objectFailure(pageNumber,unsupportedDash.kind==='shape' ? 'Notability 图形虚线样式' : 'Notability 笔迹虚线样式','无法可靠读取虚线图案或间距。请使用同一本笔记导出的配套 PDF 保留外观');
+      if (unsupportedDash.sourceId) error.objectIssue.sourceObjectId=unsupportedDash.sourceId;
+      throw error;
+    }
+  }
   const recordings=[], recordingEncoding=[];
   for (const [index,recording] of (model.recordings??[]).entries()) {
     const trace={object:index+1,page:recording.page??null,sourceObjectId:recording.sourceId??null,

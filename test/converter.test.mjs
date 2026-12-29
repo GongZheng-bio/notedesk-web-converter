@@ -300,6 +300,26 @@ test('Goodnotes companion PDF accepts native PDF units and retains the other pag
   }
 });
 
+test('StarNote renders fixed-line-height text while retaining independent ink',{
+  skip:typeof OffscreenCanvas==='undefined',
+},async()=>{
+  const ink=stroke([[20,130],[100,145]],[2,3],'#2357ab',1);
+  const text={kind:'text',text:'First line'+String.fromCharCode(10)+'Second line',fontKey:'Helvetica',
+    fontSize:14,lineHeight:25,rect:[20,20,180,90],color:'#213547'};
+  const model=documentModel('Fixed line height',[sheet([200,200],null,[ink,text])]);
+  model.sourceFormat='goodnotes';
+  const result=await exportStarNote(model);
+  const reopened=await importStarNote(await unzip(result.bytes),model.name);
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.kind),['stroke']);
+  assert.match(result.objectEncoding[1].reason,/固定行高/);
+  assert.equal(result.objectEncoding[1].method,'pdf-layer');
+  assert.equal(isBlankPdfContent(reopened.pages[0].paper.pdf.getPage(reopened.pages[0].paper.index)),false);
+  const pdf=await PDFDocument.create();
+  pdf.addPage([200,200]).drawText('Source appearance',{x:20,y:160});
+  const companion=await exportStarNote(model,{appearancePdf:new Blob([await pdf.save()])});
+  assert.deepEqual(companion.appearancePages.map(page=>page.page),[1]);
+});
+
 test('Goodnotes to StarNote uses companion PDF for unsupported text while preserving ink on the other page',async()=>{
   const ink=stroke([[20,30],[100,45]],[2,3],'#2357ab',1);
   const text={kind:'text',text:'Sample',fontKey:'Helvetica',fontSize:14,rect:[20,30,150,70],
@@ -2735,6 +2755,106 @@ test('Notability PDF references, page bookmarks and ink channels match the nativ
   assert.equal((await importNotability(files,'结构')).pages[1].bookmarked,true);
 });
 
+test('Notability accepts the native no-PDF marker on blank pages',async()=>{
+  const files=await unzip((await exportNotability(documentModel('Blank marker',[
+    sheet([612,803.25]),sheet([612,803.25]),
+  ]))).bytes);
+  const path='Blank marker/Session.plist';
+  const archive=readPlist(files.get(path));
+  const ref=id=>archive.$objects[id.index];
+  const session=ref(archive.$top.$0);
+  const rich=ref(session.richText);
+  const paper=ref(session.NBNoteTakingSessionDocumentPaperLayoutModelKey);
+  const marker=new UID(archive.$objects.push(Number(9223372036854775807n))-1);
+  for (const layout of [rich,paper]) {
+    for (const id of ref(layout.pageLayoutArray)['NS.objects']) {
+      const row=ref(id);
+      const pairs=row['NS.keys'].map((key,index)=>[key,row['NS.objects'][index]])
+        .filter(([key])=>!['kPageLayoutPDFFileKey','kPageLayoutPDFFileNameKey'].includes(ref(key)));
+      row['NS.keys']=pairs.map(([key])=>key);
+      row['NS.objects']=pairs.map(([key,value])=>ref(key)==='kPageLayoutPDFPageNumberKey' ? marker : value);
+    }
+  }
+  const rdf=ref(rich.pdfFiles);
+  rdf['NS.objects']=[];
+  files.set(path,writePlist(archive));
+  const reopened=await importNotability(files,'Blank marker');
+  assert.deepEqual(reopened.pages.map(page=>page.paper),[null,null]);
+});
+
+test('Notability recovers the paper layout when the rich-text layout is missing',async()=>{
+  const pdf=await PDFDocument.create();
+  pdf.addPage([300,400]).drawText('first page');
+  pdf.addPage([420,280]).drawText('second page');
+  const bytes=await pdf.save();
+  const paper=await readPdf(bytes);
+  const pen=stroke([[32,44],[95,88]],[1,3],'#123456',1);
+  const model=documentModel('Paper layout',[sheet([300,400],{pdf:paper,index:0}),
+    {...sheet([420,280],{pdf:paper,index:1},[pen]),bookmarked:true}],bytes);
+  const files=await unzip((await exportNotability(model)).bytes);
+  const path='Paper layout/Session.plist';
+  const archive=readPlist(files.get(path));
+  const ref=id=>archive.$objects[id.index];
+  const session=ref(archive.$top.$0);
+  const rich=ref(session.richText);
+  for (const id of ref(rich.pageLayoutArray)['NS.objects']) {
+    const entry=ref(id);
+    const index=entry['NS.keys'].findIndex(key=>ref(key)==='kPageLayoutPDFFileNameKey');
+    assert.ok(index>=0);
+    entry['NS.keys'].splice(index,1);
+    entry['NS.objects'].splice(index,1);
+  }
+  files.set(path,writePlist(archive));
+  const referenceOnly=await importNotability(files,'Paper layout');
+  assert.deepEqual(referenceOnly.pages.map(page=>page.size),[[300,400],[420,280]]);
+  assert.ok(referenceOnly.pages.every(page=>page.paper?.pdf.getPageCount()===2));
+  const pdfPath=[...files.keys()].find(key=>key.endsWith('.pdf'));
+  const originalPaper=files.get(pdfPath);
+  const suffix=pdfPath.slice(pdfPath.indexOf('/PDFs/'));
+  const duplicateFiles=new Map(files);
+  duplicateFiles.delete(pdfPath);
+  duplicateFiles.set('first'+suffix,originalPaper);
+  duplicateFiles.set('second'+suffix,originalPaper);
+  await assert.rejects(importNotability(duplicateFiles,'Paper layout'),error=>
+    error.objectIssue?.page===1 && /多个同名 PDF 底图/.test(error.message));
+  duplicateFiles.delete('second'+suffix);
+  assert.equal((await importNotability(duplicateFiles,'Paper layout')).pages.length,2);
+  const pdfFile=ref(ref(rich.pdfFiles)['NS.objects'][0]);
+  const originalName=pdfFile.pdfFileName;
+  delete pdfFile.pdfFileName;
+  files.set(path,writePlist(archive));
+  await assert.rejects(importNotability(files,'Paper layout'),error=>
+    error.objectIssue?.page===1 && /缺少可读取的底图文件名/.test(error.message));
+  pdfFile.pdfFileName=originalName;
+  const rows=ref(rich.pageLayoutArray)['NS.objects'];
+  const tail=rows.pop();
+  files.set(path,writePlist(archive));
+  const recovered=await convert(new File([zipStore([...files])],'truncated-layout.note'),'goodnotes');
+  assert.equal(recovered.report.readbackVerification.status,'passed');
+  const recoveredPages=(await importGoodNotes(await unzip(recovered.bytes),'Paper layout')).pages;
+  assert.deepEqual(recoveredPages.map(page=>page.size),[[300,400],[420,280]]);
+  assert.deepEqual(recoveredPages.map(page=>page.annotations.length),[0,1]);
+  rows[0]=tail;
+  files.set(path,writePlist(archive));
+  await assert.rejects(convert(new File([zipStore([...files])],'conflicting-layout.note'),'pdf'),error=>
+    error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 页面布局'));
+  delete rich.pageLayoutArray;
+  files.set(path,writePlist(archive));
+  const result=await convert(new File([zipStore([...files])],'paper-layout.note'),'goodnotes');
+  assert.equal(result.report.readbackVerification.status,'passed');
+  const {pages}=await importGoodNotes(await unzip(result.bytes),'Paper layout');
+  assert.deepEqual(pages.map(page=>page.size),[[300,400],[420,280]]);
+  const restored=await importNotability(files,'Paper layout');
+  assert.equal(restored.pages[1].bookmarked,true);
+  assert.deepEqual(restored.pages.map(page=>page.annotations.length),[0,1]);
+  assert.ok(restored.pages[1].annotations[0].points.every(([x,y],i)=>
+    Math.hypot(x-pen.points[i][0],y-pen.points[i][1])<0.001));
+  delete ref(session.NBNoteTakingSessionDocumentPaperLayoutModelKey).pageLayoutArray;
+  files.set(path,writePlist(archive));
+  await assert.rejects(convert(new File([zipStore([...files])],'missing-layout.note'),'pdf'),error=>
+    error.report.failureObjects.some(issue=>issue.type==='Notability 页面布局' && /缺少页面布局/.test(issue.reason)));
+});
+
 test('Notability imports curved control points and interpolates widths between saved samples',async()=>{
   const pen=stroke([[20,100],[100,100]],[1,3],'#113355',1);
   const model=documentModel('Curve controls',[sheet([610,800],null,[pen])]);
@@ -2847,6 +2967,32 @@ test('Notability reports a partial shape when both visual paths are unreadable',
     assert.equal(error.report.visualPreservation,'failed');
     return true;
   });
+});
+
+test('Notability requires source appearance for an unrecognized shape dash style',async()=>{
+  const rect={...stroke([[30,40],[130,40],[130,100],[30,100],[30,40]],[3,3,3,3,3],'#123456',1),starGeometry:'rectangle'};
+  const model=documentModel('Shape dash',[sheet([300,400],null,[rect]),sheet([300,360],null,[stroke([[30,40],[130,80]],[2,4],'#123456',1)])]);
+  model.sourceFormat='starnote';
+  const files=await unzip((await exportNotability(model)).bytes);
+  const path='Shape dash/Session.plist';
+  const archive=readPlist(files.get(path));
+  const ink=archive.$objects.find(item=>item?.shapes instanceof UID);
+  const table=readPlist(archive.$objects[ink.shapes.index]);
+  table.shapes[0].appearance.dashStyle={pattern:99};
+  archive.$objects[ink.shapes.index]=writePlist(table);
+  files.set(path,writePlist(archive));
+  const file=new File([zipStore([...files])],'shape-dash.note');
+  await assert.rejects(convert(file,'goodnotes'),error=>error.report.failureObjects.some(issue=>
+    issue.page===1 && issue.type==='Notability 图形虚线样式'));
+  const pdf=await PDFDocument.create();
+  pdf.addPage([300,400]).drawRectangle({x:30,y:300,width:100,height:60,borderWidth:3,borderDashArray:[7,3]});
+  pdf.addPage([300,360]);
+  const output=await convert(file,'goodnotes',{appearancePdf:new Blob([await pdf.save()])});
+  assert.equal(output.report.readbackVerification.status,'passed');
+  const {pages}=await importGoodNotes(await unzip(output.bytes),'Shape dash');
+  assert.deepEqual(pages.map(page=>page.size),[[300,400],[300,360]]);
+  assert.deepEqual(pages.map(page=>page.annotations.length),[0,1]);
+  assert.ok(pages[0].paper);
 });
 
 test('Notability relocates unchanged native shapes when the document width changes',async()=>{
@@ -4383,6 +4529,47 @@ test('Notability round trip retains native dash records at their output curve in
   assert.equal(output.objectEncoding[3].method,'pdf-background');
   const verification=await verifyExportReadback(output.bytes,'note',input.name,input,output.objectEncoding,output.pdfBackgrounds);
   assert.equal(verification.status,'passed');
+  assert.equal(verification.strokeComparison.comparedRecords,3);
+  assert.equal(verification.strokeComparison.uncomparedRecords,0);
   assert.ok(verification.strokeComparison.maxPositionDeltaPt<0.001);
   assert.ok(verification.strokeComparison.maxWidthDeltaPt<0.001);
+});
+
+test('unrecognized Notability dash records require source appearance and keep other pages editable',async()=>{
+  const pen=stroke([[30,40],[130,80]],[2,4],'#356aab',1);
+  const dashed={...pen,line:'dashed',notabilityDashPattern:1};
+  const model=documentModel('Dash appearance',[sheet([300,400],null,[dashed]),sheet([300,360],null,[pen])]);
+  model.sourceFormat='note';
+  const files=await unzip((await exportNotability(model)).bytes);
+  const path='Dash appearance/Session.plist';
+  const archive=readPlist(files.get(path));
+  const ink=archive.$objects.find(item=>item?.dashStyles instanceof UID);
+  const pdf=await PDFDocument.create();
+  const page=pdf.addPage([300,400]);
+  page.drawLine({start:{x:30,y:360},end:{x:130,y:320},thickness:2,dashArray:[7,3]});
+  pdf.addPage([300,360]).drawLine({start:{x:30,y:320},end:{x:130,y:280},thickness:2});
+  const appearancePdf=new Blob([await pdf.save()]);
+  for (const record of [{pattern:99},{pattern:1,spacing:7},null]) {
+    archive.$objects[ink.dashStyles.index]=record ? writePlist({objectPatterns:{0:record}}) : Uint8Array.of(255,1,2);
+    files.set(path,writePlist(archive));
+    const file=new File([zipStore([...files])],'dash-appearance.note');
+    const imported=await importNotability(files,'Dash appearance');
+    await assert.rejects(exportNotability(imported),error=>
+      error.objectIssue?.page===1 && error.objectIssue?.type==='Notability 笔迹虚线样式' &&
+      error.objectIssue?.sourceObjectId===imported.pages[0].annotations[0].sourceId);
+    const affectedPages=record ? [1] : [1,2];
+    for (const target of targets('note')) {
+      await assert.rejects(convert(file,target),error=>
+        error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 笔迹虚线样式'),target);
+      const output=await convert(file,target,{appearancePdf});
+      assert.equal(output.report.readbackVerification.status,'passed',target);
+      assert.deepEqual(output.report.appearancePages.map(entry=>entry.page),affectedPages,target);
+    }
+    const goodnotes=await convert(file,'goodnotes',{appearancePdf});
+    const {pages}=await importGoodNotes(await unzip(goodnotes.bytes),'Dash appearance');
+    assert.deepEqual(pages.map(item=>item.size),[[300,400],[300,360]]);
+    assert.deepEqual(pages.map(item=>item.annotations.length),record ? [0,1] : [0,0]);
+    assert.match(backgroundText(pages[0].paper.pdf,pages[0].paper.index),/\[7 3\] 0 d/);
+    if (record) assert.equal(pages[1].annotations[0].color,pen.color);
+  }
 });

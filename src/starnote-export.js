@@ -1,7 +1,7 @@
 import {concat,jsonBytes,zipCompact,zipStore} from './archive.js';
 import {field,uuid} from './wire.js';
 import {styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sheet} from './model.js';
-import {hasCompletePictureData,imageSize} from './image-size.js';
+import {hasCompletePictureData,imageSize,jpeg2000Size} from './image-size.js';
 import {hasCharacterHighlight} from './text-render.js';
 import {foldPdfAnnotationAppearances,isBlankPdfContent,matchesGoodNotesAppearanceSize,makePdf,pageSize,pdfLinkTargetPages,readPdf,sameNotebookPaper} from './pdf.js';
 
@@ -315,7 +315,8 @@ function reusablePdfResources(pages) {
 function canDrawOnPdf(item) {
   if (item.texture || item.tapePattern || item.shadow ||
       item.brush==='pencil') return false;
-  if (item.kind==='image') return !!pictureExtension(item) && Number.isFinite(item.rotation??0) &&
+  if (item.kind==='image') return (!!pictureExtension(item) ||
+    (!item.crop && !item.glyphBounds && !item.blend && item.bytes && jpeg2000Size(item.bytes))) && Number.isFinite(item.rotation??0) &&
     Number.isFinite(item.opacity??1) && (item.opacity??1)>=0 && (item.opacity??1)<=1;
   if (item.kind==='shape') return !item.blend && !item.widthFactors &&
     (!item.line || ['solid','dashed','dotted'].includes(item.line));
@@ -323,7 +324,7 @@ function canDrawOnPdf(item) {
     // The canvas renderer handles fixed line height, but does not draw text
     // with explicit letter spacing or fit it to measured glyph bounds.
     if (item.letterSpacing || item.glyphBounds) return false;
-    if (hasCharacterHighlight(item)) return typeof OffscreenCanvas!=='undefined' && item.fontSize>0;
+    if (hasCharacterHighlight(item) || item.lineHeight>0) return typeof OffscreenCanvas!=='undefined' && item.fontSize>0;
     return /^[ -~]+$/.test(item.text) && !item.fontKey && !item.runs?.length &&
       !item.rotation && !item.bold && !item.italic && !item.underline && !item.strikethrough &&
       !item.backgroundColor && !item.lineHeight && (!item.align || item.align==='left') && item.fontSize>0;
@@ -385,9 +386,10 @@ function textAppearanceReason(item) {
   return 'StarNote 实验导出暂无法保留此文本的字体、样式或布局';
 }
 
-export function starNoteTextAppearanceIssues(model) {
+export function starNoteTextAppearanceIssues(model, {preferSourceLineHeight=false}={}) {
   return model.pageOrder.flatMap((physical,index)=>model.pages[physical-1].annotations.flatMap((item,object)=>
-    item.kind==='text' && !canEncodeText(item) && !canDrawOnPdf(item)
+    item.kind==='text' && !canEncodeText(item) &&
+      (!canDrawOnPdf(item) || (preferSourceLineHeight && item.lineHeight>0))
       ? [exportObjectFailure(index+1,item,object,textAppearanceReason(item)).objectIssue]
       : []));
 }
@@ -401,7 +403,7 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
   const paintingOrder=[...underlay,...foreground];
   const requiresPdf=new Set();
   for (const [i,item] of page.annotations.entries()) {
-    if (!canDrawOnPdf(item) || canEncodeInk(item,sourceFormat) || (item.kind==='image' && canEncodePicture(item))) continue;
+    if (!canDrawOnPdf(item) || canEncodeInk(item,sourceFormat) || (item.kind==='image' && pictureExtension(item) && canEncodePicture(item))) continue;
     if (!shapeRecord(item,'','',0,sourceFormat,'')) {
       requiresPdf.add(i);
     }
@@ -431,7 +433,7 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
 
 async function goodNotesAppearance(model, appearancePdf) {
   const textIssues=new Map();
-  for (const issue of starNoteTextAppearanceIssues(model)) {
+  for (const issue of starNoteTextAppearanceIssues(model,{preferSourceLineHeight:!!appearancePdf})) {
     if (!textIssues.has(issue.page)) textIssues.set(issue.page,[]);
     textIssues.get(issue.page).push(issue);
   }
@@ -663,9 +665,10 @@ export async function exportStarNote(model, {appearancePdf}={}) {
         trace.reason=requiredPdf.has(i)?'目标缺少能保留此对象外观的原生编码':'随其他 PDF 对象保留原有叠放顺序';
         Object.assign(trace,pdfPlans[index].layerFallbacks.get(i));
         if (ink.kind==='text') {
-          trace.reason+=hasCharacterHighlight(ink) ? '，字符高亮绘入 PDF，排版待实测' : '，使用默认字体绘制，排版待实测';
+          trace.reason+=ink.lineHeight>0 ? '，使用固定行高参数重新绘制，字体和排版待实测' :
+            hasCharacterHighlight(ink) ? '，字符高亮绘入 PDF，排版待实测' : '，使用默认字体绘制，排版待实测';
           approximateObjects++;
-          if (!hasCharacterHighlight(ink)) fontSubstitutions++;
+          if (!hasCharacterHighlight(ink) && !(ink.lineHeight>0)) fontSubstitutions++;
         }
         objectEncoding.push(trace);
         flattenedObjects++;

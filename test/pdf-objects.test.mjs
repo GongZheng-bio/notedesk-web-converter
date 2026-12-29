@@ -59,6 +59,27 @@ test('PDF backgrounds retain 16-bit PNG samples and the embedded color profile',
   }
 });
 
+test('PDF export reports a JPEG 2000 image with a missing or truncated codestream',async()=>{
+  const box=(type,payload)=>{
+    const header=Buffer.alloc(8);
+    header.writeUInt32BE(8+payload.length);
+    header.write(type,4);
+    return Buffer.concat([header,payload]);
+  };
+  const signature=box('jP  ',Buffer.from([13,10,135,10]));
+  const dimensions=Buffer.alloc(14);
+  dimensions.writeUInt32BE(2,0);
+  dimensions.writeUInt32BE(3,4);
+  const header=box('jp2h',box('ihdr',dimensions));
+  const truncated=box('jp2c',Buffer.from([255,79,255,81,0,41]));
+  for(const imageBytes of [Buffer.concat([signature,header]),Buffer.concat([signature,header,truncated])]) {
+    const picture={kind:'image',bytes:imageBytes,rect:[5,5,40,40],sourceId:'image-1'};
+    const model=documentModel('Truncated JPEG 2000',[sheet([60,60],null,[picture])]);
+    await assert.rejects(makePdf(model),error=>error.objectIssue?.page===1 &&
+      error.objectIssue?.type==='image' && error.objectIssue?.sourceObjectId==='image-1');
+  }
+});
+
 test('a re-encoded background is still the same PDF page', async()=>{
   const source=await PDFDocument.create();
   source.addPage([321,456]).drawLine({start:{x:10,y:20},end:{x:40,y:50}});

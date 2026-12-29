@@ -63,3 +63,32 @@ export function hasCompletePictureData(bytes, extension, {verifyChecksum=true}={
   return false;
 }
 
+
+export function jpeg2000Size(bytes) {
+  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  const box = (type, start, end) => {
+    for (let at=start; at+8<=end;) {
+      const declaredSize=data.getUint32(at), kind=data.getUint32(at+4);
+      const size=declaredSize===0 ? end-at : declaredSize;
+      if (size<8 || at+size>end) return;
+      if (kind===type) return [at+8,at+size];
+      at+=size;
+    }
+  };
+  if (bytes.length >= 12 && data.getUint32(0)===12 && data.getUint32(4)===0x6a502020 &&
+      data.getUint32(8)===0x0d0a870a) {
+    const codestream=box(0x6a703263,0,bytes.length);
+    // Require the codestream start and end markers before passing through compressed bytes.
+    if (!codestream || codestream[1]-codestream[0]<6 || data.getUint32(codestream[0])!==0xff4fff51 ||
+        data.getUint16(codestream[1]-2)!==0xffd9) return null;
+    const parent=box(0x6a703268,0,bytes.length);
+    const header=parent && box(0x69686472,...parent);
+    if (header && header[1]-header[0]>=14) {
+      const width=data.getUint32(header[0]+4), height=data.getUint32(header[0]);
+      if (width && height && width*height<=64000000) {
+        return [width,height];
+      }
+    }
+  }
+  return null;
+}

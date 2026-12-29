@@ -1,3 +1,4 @@
+import {jpeg2000Size} from './image-size.js';
 import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
 import {canvasTextFont,drawRichText} from './text-render.js';
 import {drawEllipsePath,closePath,fillAndStroke,setFillingColor,setStrokingColor,setLineWidth,setGraphicsState} from './vendor/pdf-lib.mjs';
@@ -448,26 +449,11 @@ async function embedPicture(pdf, bytes) {
     return imageRef ? {imageRef} : pdf.embedPng(bytes);
   }
   if (bytes[0] === 255 && bytes[1] === 216) return pdf.embedJpg(Uint8Array.from(bytes));
-  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-  const box = (type, start, end) => {
-    for (let at=start; at+8<=end;) {
-      const size=data.getUint32(at), kind=data.getUint32(at+4);
-      if (size<8 || at+size>end) return;
-      if (kind===type) return [at+8,at+size];
-      at+=size;
-    }
-  };
-  if (bytes.length >= 12 && data.getUint32(4) === 0x6a502020) {
-    const parent=box(0x6a703268,0,bytes.length);
-    const header=parent && box(0x69686472,...parent);
-    if (header && header[1]-header[0]>=14) {
-      const width=data.getUint32(header[0]+4), height=data.getUint32(header[0]);
-      if (width && height && width*height<=64000000) {
-        const stream=pdf.context.stream(bytes,{Type:'XObject',Subtype:'Image',Filter:'JPXDecode',Width:width,Height:height});
-        const ref=pdf.context.register(stream);
-        return {imageRef:ref};
-      }
-    }
+  const size=jpeg2000Size(bytes);
+  if (size) {
+    const [width,height]=size;
+    const stream=pdf.context.stream(bytes,{Type:'XObject',Subtype:'Image',Filter:'JPXDecode',Width:width,Height:height});
+    return {imageRef:pdf.context.register(stream)};
   }
   throw Error('此笔记包含暂未支持的图片编码');
 }
