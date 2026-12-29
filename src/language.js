@@ -81,6 +81,8 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  const flattenedPressure=value.match(/^([0-9]+) 个笔迹对象因最小线宽限制丢失了粗细变化$/);
+  if (flattenedPressure) return 'The minimum width removed width variation from '+flattenedPressure[1]+' stroke(s).';
   if (value === '1 个文本对象写入 MarginNote 可编辑卡片，已从 PDF 底图中排除')
     return '1 text object saved as an editable MarginNote card and removed from the PDF background.';
   if (value === '1 个文本对象另写入 MarginNote 卡片，页面文字保留在 PDF 底图中')
@@ -100,8 +102,11 @@ function detail(value) {
   if (readback) return 'Re-imported output, checked dimensions for ' + readback[1] + ' pages and read ' + readback[2] + ' model objects.';
   if (value==='导出 PDF 与输入 PDF 字节一致') return 'The exported PDF is byte-for-byte identical to the source PDF.';
   if (value==='导出 PDF 与配套 PDF 字节一致') return 'The exported PDF is byte-for-byte identical to the companion PDF.';
-  const pdfRecords=value.match(/^回读核对 (\d+) 页的 PDF 页序与内容流引用$/);
-  if (pdfRecords) return 'Checked PDF page order and content stream references for '+pdfRecords[1]+' pages.';
+  if (value==='请对照原笔记核实配套 PDF 的页序及批注。输出回读无法确认两者一致') {
+    return 'Check the companion PDF page order and annotations against the original notebook. Reading back the output cannot confirm that they match.';
+  }
+  const pdfRecords=value.match(/^回读核对 (\d+) 页的输出 PDF 页序与内容流引用$/);
+  if (pdfRecords) return 'Checked page order and content stream references for '+pdfRecords[1]+' pages in the output PDF.';
   const pdfPaperGeometry=value.match(/^回读核对 (\d+) 页的 PDF 底图裁切框和旋转$/);
   if (pdfPaperGeometry) return 'Checked PDF background crop boxes and rotation for '+pdfPaperGeometry[1]+' pages.';
   const strokes = value.match(/^按页核对 (\d+) 条笔迹记录$/);

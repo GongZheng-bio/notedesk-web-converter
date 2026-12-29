@@ -115,6 +115,34 @@ function selectionMedia(raw) {
   return {keys,textPages};
 }
 
+function coordinateSelectionPages(db,keys,start,end) {
+  const pages=new Set();
+  try {
+    for (const key of keys) {
+      const rows=db.exec('SELECT ZDATA FROM ZMEDIA WHERE ZMD5=? LIMIT 2',[key])[0]?.values;
+      if (rows?.length!==1) return null;
+      const {root,value}=keyedValues(rows[0][0]);
+      const bytes=value(root?.['NS.data']??root);
+      if (!(bytes instanceof Uint8Array) || bytes.length>1024*1024) return null;
+      const entries=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+      if (!Array.isArray(entries) || !entries.length) return null;
+      let hasRectangle=false;
+      for (const entry of entries) {
+        // Native coordinate arrays use empty objects as line separators.
+        if (entry && Object.getPrototypeOf(entry)===Object.prototype && !Object.keys(entry).length) continue;
+        const {page,rect}=entry??{};
+        if (!Number.isInteger(page) || page<start || page>end || Object.keys(entry).some(key=>key!=='page' && key!=='rect') || !rect ||
+            rect._jsonvalueType!=='CGRect' || ![rect.x,rect.y,rect.w,rect.h].every(Number.isFinite) ||
+            rect.w<=0 || rect.h<=0) return null;
+        pages.add(page);
+        hasRectangle=true;
+      }
+      if (!hasRectangle) return null;
+    }
+  } catch { return null; }
+  return pages.size ? pages : null;
+}
+
 function picture(raw) {
   const {root,value}=keyedValues(raw),bytes=value(root?.['NS.data']??root);
   if(!(bytes instanceof Uint8Array)||bytes.length<33) throw Error();
@@ -250,14 +278,17 @@ async function appendNotes(db,pages,warnings,documents,cardRecords,appearanceIss
       const textOnly=textPages.size>0 && !selectionKeys.size;
       if(!problems.length && (quote?.trim() || excerpts.length || textOnly) &&
           Number.isInteger(no) && Number.isInteger(last) && no>=1 && last>=no && last<=document?.pages.length) {
-        if (textOnly && [...textPages].some(page=>page<no || page>last)) {
+        if ([...textPages].some(page=>page<no || page>last)) {
           unresolvedCards.push({page:sourcePage(book,no),type:'MarginNote 原文标记',sourceObjectId:id??null,
             reason:'文字选区页码超出卡片记录的原文页范围，无法确认对应的 PDF 页'});
           continue;
         }
         const issues=appearanceIssues??unresolvedCards;
+        const coordinatePages=!unreadableSelection && selectionKeys.size
+          ? coordinateSelectionPages(db,selectionKeys,no,last) : null;
         for(let local=no;local<=last;local++) {
           if (textOnly && !textPages.has(local)) continue;
+          if (coordinatePages && !coordinatePages.has(local) && !textPages.has(local)) continue;
           const page=document.start+local;
           // Source markings and their cards can reference the same selection.
           // A different style or page range may represent a distinct marking.
@@ -493,13 +524,10 @@ export async function importMarginNote(files,name,{editable=false,linkedPdf=fals
   if(appearanceIssues?.length) {
     result.marginAppearanceIssues=appearanceIssues;
     result.marginAppearancePapers=new Map();
-    const affected=new Set(appearanceIssues.map(issue=>issue.page));
     for(const doc of documents) {
-      if(!doc.pages.some((_,index)=>affected.has(doc.start+index+1))) continue;
       const pdf=await readPdf(doc.bytes);
       for(const [index] of doc.pages.entries()) {
-        const number=doc.start+index+1;
-        if(affected.has(number)) result.marginAppearancePapers.set(number,{pdf,index});
+        result.marginAppearancePapers.set(doc.start+index+1,{pdf,index});
       }
     }
   }

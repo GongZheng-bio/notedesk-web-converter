@@ -286,30 +286,51 @@ test('Goodnotes rejects a paper-only companion scaled from a full-size template'
   }
 });
 
-test('Goodnotes rejects an adjacent original PDF page substituted for a tape page',async()=>{
+test('Goodnotes rejects any other original PDF page substituted for a tape page',async()=>{
   const paper=await PDFDocument.create();
   paper.addPage([200,300]).drawText('First page');
   paper.addPage([200,300]).drawText('Second page');
+  paper.addPage([200,300]).drawText('Third page');
   const tape={...stroke([[20,60],[100,60]],[18,18],'#ff9f49',1),tapePattern:'TAPE_FILL_STYLE_PURE_COLOR'};
   const model=documentModel('Distinct backgrounds',[
     sheet([200,300],{pdf:paper,index:0},[tape]),sheet([200,300],{pdf:paper,index:1}),
+    sheet([200,300],{pdf:paper,index:2}),
   ]);
   const {bytes}=await exportGoodNotes(model,{nativeTape:true});
   const source=new File([bytes],'Distinct backgrounds.goodnotes');
   const reopened=await importGoodNotes(await unzip(bytes),model.name);
   const backgrounds={...reopened,pages:reopened.pages.map(page=>({...page,annotations:[]}))};
-  const swapped=await makePdf(backgrounds,[2,1],6/11);
-  const companion=await readPdf(await makePdf(backgrounds,[1,2],6/11));
-  companion.getPage(0).drawRectangle({x:12,y:18,width:60,height:12});
+  const addInkAnnotation=(pdf,index)=>{
+    const appearance=pdf.context.register(pdf.context.flateStream('0 0 60 12 re f',{
+      Type:'XObject',Subtype:'Form',BBox:[0,0,60,12],Resources:{},
+    }));
+    pdf.getPage(index).node.addAnnot(pdf.context.register(pdf.context.obj({
+      Type:'Annot',Subtype:'Ink',Rect:[12,18,72,30],AP:{N:appearance},
+    })));
+  };
+  const companion=await readPdf(await makePdf(backgrounds,[1,2,3],6/11));
+  addInkAnnotation(companion,0);
   const appearancePdf=new Blob([await companion.save()]);
-  for (const target of ['note','starnote']) {
-    await assert.rejects(convert(source,target,{appearancePdf:new Blob([swapped])}),error=>{
+  const swappedWithInk=await readPdf(await makePdf(backgrounds,[3,2,1],6/11));
+  addInkAnnotation(swappedWithInk,0);
+  const wrongAppearancePdf=new Blob([await swappedWithInk.save()]);
+  for (const target of targets('goodnotes')) {
+    for (const order of [[2,1,3],[3,2,1]]) {
+      const swapped=await makePdf(backgrounds,order,6/11);
+      await assert.rejects(convert(source,target,{appearancePdf:new Blob([swapped])}),error=>{
+        assert.equal(error.objectIssue?.page,1);
+        assert.ok(error.message.includes('第 '+order[0]+' 页的底图相同，请核对页序'));
+        return true;
+      },target);
+    }
+    await assert.rejects(convert(source,target,{appearancePdf:wrongAppearancePdf}),error=>{
       assert.equal(error.objectIssue?.page,1);
-      assert.match(error.message,/第 2 页的底图相同，请核对页序/);
+      assert.match(error.message,/第 3 页的底图相同，请核对页序/);
       return true;
-    });
+    },target);
     const {report}=await convert(source,target,{appearancePdf});
     assert.deepEqual(report.appearancePages.map(page=>page.page),[1]);
+    assert.equal(report.appearancePages[0].foldedAnnotationCount,1);
     assert.equal(report.readbackVerification.status,'passed');
   }
 });
@@ -1650,6 +1671,13 @@ test('FreeNotes PDF export preserves companion text, patterned tape and highligh
     if (path.includes('/FNPages/') && path.endsWith('.dat')) files.set(path,patterned(bytes));
   }
   const source=new File([zipStore([...files])],'Pattern.freenotes');
+  const roundTrip=await convert(source,'freenotes',{roundTrip:true});
+  const sourceModel=await importFreeNotes(files,'Pattern',{reuseTapeStyle:true});
+  const reopened=await importFreeNotes(await unzip(roundTrip.bytes),'Pattern',{reuseTapeStyle:true});
+  const [actualTape]=reopened.pages[0].annotations;
+  assert.equal(actualTape.texture,'fixture-pattern');
+  assert.deepEqual(actualTape.freeNotesTapeStyle,sourceModel.pages[0].annotations[0].freeNotesTapeStyle);
+  assert.equal(roundTrip.report.objectEncoding[0].targetObjects[0].nativeTapeStyleReused,true);
   await assert.rejects(convert(source,'pdf'),error=>{
     assert.equal(error.report.failureObjects[0].page,1);
     assert.equal(error.report.failureObjects[0].type,'FreeNotes 印花胶带');
@@ -1682,6 +1710,10 @@ test('FreeNotes whole-notebook PDF preserves populated and blank pages without n
   assert.deepEqual(direct.bytes,original);
   assert.equal(direct.report.readbackVerification.status,'passed');
   assert.deepEqual(direct.report.pdfByteVerification,{reference:'companion-pdf',status:'identical'});
+  assert.deepEqual(direct.report.companionPdfVerification,{
+    sourcePageOrder:'not-confirmed',sourceObjectAppearance:'not-compared',replacementPages:[1,2],
+  });
+  assert.match(direct.note,/请对照原笔记核实配套 PDF 的页序及批注/);
   assert.equal(direct.report.visualPreservation,'not-compared');
   assert.equal(direct.report.appVerification,'not-tested');
   assert.match(direct.note,/导出 PDF 与配套 PDF 字节一致/);
@@ -1977,6 +2009,9 @@ test('Notability to FreeNotes reports the display floor for wholly thin standard
   assert.ok(output.report.widthChanges[0].sourceObjectId);
   assert.equal(output.report.widthChanges[0].targetObjectId,thinOutput.targetObjectId);
   assert.equal(output.report.widthChanges[0].minimumAppliedPoints,3);
+  assert.equal(output.report.widthChanges[0].pressureVariationFlattenedByMinimum,true);
+  assert.equal(output.report.pressureVariationFlattenedStrokeObjects,1);
+  assert.match(output.note,/因最小线宽限制丢失了粗细变化/);
   assert.equal(output.report.widthChanges[0].rendererCompensation,false);
   assert.equal(output.report.minimumWidthStrokeObjects,1);
   assert.equal(output.report.rendererCompensatedStrokeObjects,0);
@@ -2373,8 +2408,44 @@ test('FreeNotes experimental erasure clips between samples and preserves pressur
     field(2,field(1,concat([wrapper.data(1),mask])))]));
   files.set(layer,concat([files.get(layer),masked]));
   await assert.rejects(importFreeNotes(files,source.name),/无法保留局部擦除蒙版/);
+  const roundTrip=await convert(new File([zipStore([...files])],'Partial erase.freenotes'),
+    'freenotes',{roundTrip:true});
+  assert.equal(roundTrip.report.readbackVerification.verifiedNativeErasureRecords,1);
+  const roundTripFiles=await unzip(roundTrip.bytes);
+  const native=await importFreeNotes(roundTripFiles,source.name,{reuseErasure:true});
+  assert.equal(native.pages[0].annotations.length,2);
+  const nativeInk=new Wire(native.pages[0].annotations[1].freeNotesMaskedInk);
+  assert.deepEqual(nativeInk.all(5),new Wire(mask).all(5));
   const recovered=await importFreeNotes(files,source.name,{recoverErasedInk:true});
   const [untouched,...fragments]=recovered.pages[0].annotations;
+  const recoveredRoundTrip=await importFreeNotes(roundTripFiles,source.name,{recoverErasedInk:true});
+  const geometry=({points,width,widthFactors})=>({points,width,widthFactors});
+  assert.deepEqual(recoveredRoundTrip.pages[0].annotations.map(geometry),
+    recovered.pages[0].annotations.map(geometry));
+  const [outputLayer]=[...roundTripFiles.keys()].filter(path=>path.includes('/FNPages/') && path.endsWith('.dat'));
+  // Re-encode only the enclosing length-delimited records so the masked stroke
+  // keeps its ID and geometry when the eraser data is removed.
+  const replace=(bytes,oldField,newField)=>{
+    const at=Buffer.from(bytes).indexOf(oldField);
+    assert.ok(at>=0);
+    return concat([bytes.subarray(0,at),newField,bytes.subarray(at+oldField.length)]);
+  };
+  const pageBytes=roundTripFiles.get(outputLayer);
+  const [,row]=new Wire(pageBytes).all(3);
+  const wrapped=new Wire(row).data(2), ink=new Wire(wrapped).data(1);
+  const unmasked=replace(ink,mask,new Uint8Array());
+  const updatedWrapper=replace(wrapped,field(1,ink),field(1,unmasked));
+  const updatedRow=replace(row,field(2,wrapped),field(2,updatedWrapper));
+  const missingMaskFiles=new Map(roundTripFiles);
+  missingMaskFiles.set(outputLayer,replace(pageBytes,field(3,row),field(3,updatedRow)));
+  const originalNative=await importFreeNotes(files,source.name,{reuseErasure:true});
+  await assert.rejects(verifyExportReadback(zipStore([...missingMaskFiles]),'freenotes',source.name,
+    originalNative,roundTrip.report.objectEncoding,roundTrip.report.pdfBackgrounds),error=>{
+    assert.equal(error.objectIssues[0].page,1);
+    assert.equal(error.objectIssues[0].sourceObjectId,'partial-erase',JSON.stringify(error.objectIssues));
+    assert.match(error.objectIssues[0].reason,/原生擦除笔迹与源记录不一致/);
+    return true;
+  });
   assert.deepEqual(untouched.points,source.pages[0].annotations[0].points);
   assert.equal(fragments.length,2);
   assert.equal(recovered.erasureRecovery.objects[0].remainingSamples,4);
@@ -3596,6 +3667,33 @@ test('FreeNotes recording export reports page-link loss and rejects invalid audi
   assert.equal(rejected.recordingEncoding[0].reason,'录音时长或创建时间无效');
 });
 
+test('FreeNotes verifies original recording metadata even when no audio is recognized',async()=>{
+  const model=documentModel('Recording metadata only',[sheet([200,300])]);
+  const source=await exportFreeNotes(model);
+  const files=await unzip(source.bytes);
+  const indexPath=[...files.keys()].find(path=>path.endsWith('/Records/record.dat'));
+  const extension='RecordExtensions/manifest.dat';
+  const metadata=field(1,field(1,'2EFC06D6-0278-4ABC-B2CA-208E3103B468'));
+  files.set(indexPath,metadata);
+  files.set(indexPath.replace('Records/record.dat',extension),metadata);
+  const file=new File([zipStore([...files])],'metadata.freenotes');
+  const result=await convert(file,'freenotes',{roundTrip:true});
+  assert.equal(result.report.recordingCounts.exported,0);
+  assert.equal(result.report.readbackVerification.verifiedNativeRecordingFiles,2);
+  assert.match(result.note,/未识别出可迁移的音频/);
+  const output=await unzip(result.bytes);
+  const extensionPath=[...output.keys()].find(path=>path.endsWith('/'+extension));
+  assert.deepEqual(output.get(extensionPath),metadata);
+  output.delete(extensionPath);
+  const original=await importFreeNotes(files,model.name,{reuseRecordingFiles:true});
+  await assert.rejects(verifyExportReadback(zipStore([...output]),'freenotes',model.name,
+    original,result.report.objectEncoding,result.report.pdfBackgrounds),/扩展记录与源文件不一致/);
+  const disabled=await convert(file,'freenotes',{roundTrip:true,includeRecordings:false});
+  const disabledFiles=await unzip(disabled.bytes);
+  assert.ok(![...disabledFiles.keys()].some(path=>path.endsWith('/'+extension)));
+  assert.equal(disabled.report.readbackVerification.verifiedNativeRecordingFiles,undefined);
+});
+
 test('Notability keeps a solid rectangular StarNote tape in the PDF by default',async()=>{
   const pen=stroke([[20,20],[60,20]],[2,2],'#000000',1);
   const tape={...stroke([[20,75],[60,75]],[10,10],'#90dedd',1),
@@ -4027,6 +4125,22 @@ test('PDF to FreeNotes only applies the visibility floor to wholly thin ink',asy
   assert.deepEqual(output.report.widthChanges.map(change=>change.object),[1]);
   assert.deepEqual(output.report.widthChanges[0].before,[.2,.2]);
   assert.deepEqual(output.report.widthChanges[0].after,Array(2).fill(reopened.annotations[0].width));
+});
+
+test('FreeNotes preserves sparse native fine-pen and pencil samples on re-export',async()=>{
+  const points=[[10,20],[30,23],[60,20]];
+  const widths=[0,.2,1.8];
+  const items=[['fine-pen',5],['pencil',3]].map(([brush,freeNotesToolCode])=>
+    ({...stroke(points,widths,'#123456',1),brush,freeNotesToolCode}));
+  const model=documentModel('Sparse brush samples',[sheet([791,900],null,items)]);
+  model.sourceFormat='freenotes';
+  const source=await exportFreeNotes(model);
+  const output=await convert(new File([source.bytes],'brushes.freenotes'),'freenotes',{roundTrip:true});
+  const reopened=await importFreeNotes(await unzip(output.bytes),model.name);
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.points),[points,points]);
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.widthFactors.map(factor=>item.width*factor)),[widths,widths]);
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.freeNotesToolCode),[5,3]);
+  assert.equal(output.report.readbackVerification.strokeComparison.comparedPoints,6);
 });
 
 test('FreeNotes retains the encoded width and display width of a uniform pen swatch',async()=>{

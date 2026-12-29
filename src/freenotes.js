@@ -11,7 +11,7 @@ import {freeNotesTextTemplate} from './freenotes-template.js';
 import {concat as join, zipCompact} from './archive.js';
 import {field as f, real, pairs, empty, uuid, vint, Wire} from './wire.js';
 import {dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,documentModel, sheet, stroke, hexColor} from './model.js';
-import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, rejectAdjacentCompanionPaper, sameBytes, samePdfApartFromInfo, sameNotebookPaper, samePdfPage} from './pdf.js';
+import {foldPdfAnnotationAppearances, isBlankPdfContent, makePdfWithLinkReport, readPdf, pageSize, createCompanionPaperOrderCheck, sameBytes, samePdfApartFromInfo, sameNotebookPaper, samePdfPage} from './pdf.js';
 
 function templateBytes() {
   const raw=atob(freeNotesTextTemplate), bytes=new Uint8Array(raw.length);
@@ -516,13 +516,30 @@ function freeInkTool(ink) {
 const freeBrushNames = {1:'standard-ink',2:'highlighter',3:'pencil',4:'tape',5:'fine-pen'};
 const starBrushNames = {2:'ballpoint',5:'starnote-brush-5',15:'highlighter',47:'broad-nib',49:'starnote-brush-49'};
 
+export function restampMaskedInk(bytes,id,stamp) {
+  // Only replace the archive-local ID and stacking timestamp. Preserve wire
+  // types, transforms, brush, geometry and eraser subrecords verbatim.
+  const replace=(record,tag,value)=>{
+    const wire=new Wire(record), old=wire.data(tag);
+    const prefix=f(tag,old);
+    const start=old.byteOffset-record.byteOffset-(prefix.length-old.length);
+    if (wire.fields.get(tag)?.length!==1 || !old.length || start<0 ||
+        !sameBytes(record.subarray(start,start+prefix.length),prefix)) {
+      throw Error('无法原样保留擦除笔迹的记录结构');
+    }
+    return join([record.subarray(0,start),f(tag,value),record.subarray(start+prefix.length)]);
+  };
+  const path=new Wire(bytes).data(4);
+  return replace(replace(bytes,4,replace(path,3,stamp)),1,new TextEncoder().encode(id));
+}
+
 function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, preservePressureWidths = false, snap=empty, key=uuid(), pathPlans) {
   const rgba = parseInt(ink.color.slice(1),16)*256+Math.round(ink.opacity*255);
   const tool = freeInkTool(ink);
   const nativeTape = ink.freeTape || ink.brush==='tape';
   // FreeNotes texture IDs refer to local stickers. Use the source colour
   // for native tape and reserve patterned strokes for appearance mode.
-  const style = join([f(1,tool),f(2,rgba),nativeTape ?
+  const style = ink.freeNotesTapeStyle ?? join([f(1,tool),f(2,rgba),nativeTape ?
     join([f(4,1),f(7,Math.floor(rgba/256)*256+128)]) : empty]);
   const variable = Array.isArray(ink.widthFactors);
   const peak = variable ? ink.widthFactors.reduce((max, factor) => Math.max(max, factor), 0) : 1;
@@ -531,7 +548,8 @@ function freeStrokeObject(ink, scale, id, now, order, minDiameter = 0.01, preser
   // Each point has two fixed-size pairs and a fixed64 timestamp. Write the
   // 51-byte protobuf record directly instead of allocating per-field buffers.
   const stepsAt=i=>{
-    if(!i || (variable && !ink.brush)) return 1;
+    // Imported FreeNotes strokes already carry the native brush samples.
+    if(!i || ink.freeNotesToolCode!==undefined || (variable && !ink.brush)) return 1;
     const current=ink.points[i], previous=ink.points[i-1];
     return Math.min(512,Math.max(1,Math.ceil(Math.hypot(current[0]-previous[0],current[1]-previous[1])*scale/3)));
   };
@@ -984,7 +1002,7 @@ function eraseStrokeFragments(points,diameters,erasers) {
   return fragments;
 }
 
-export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false,preserveTextAppearance=false,requireTapeTextureAppearance=false,preserveHighlighterAppearance=false,textFallback} = {}) {
+export async function importFreeNotes(files, name, {appearancePdf,appearanceBytes,preserveAllPdfPages=false,recoverErasedInk=false,preserveLegacyGlyphAppearance=false,preserveHighlightedTextAppearance=false,preserveTextAppearance=false,requireTapeTextureAppearance=false,preserveHighlighterAppearance=false,textFallback,reuseTapeStyle=false,reuseErasure=false,reuseRecordingFiles=false} = {}) {
   const roots = [...files.keys()].filter(path => path.endsWith('.frnote/document.dat'));
   if (roots.length !== 1) throw Error('自由笔记文档目录无效');
   const root = roots[0].slice(0, -'document.dat'.length);
@@ -1168,7 +1186,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           if(maskFields.some(mask=>!(mask instanceof Uint8Array)))
             throw unsupportedMask('蒙版记录含无法识别的字段');
           const rawMasks=maskFields.filter(mask=>mask.length>0);
-          if(rawMasks.length && (!recoverErasedInk || appearancePdf)) throw unsupportedMask();
+          if(rawMasks.length && (!(recoverErasedInk || reuseErasure) || appearancePdf)) throw unsupportedMask();
           const a=m.num(1,1), b=m.num(2), c=m.num(3), d=m.num(4,1), tx=m.num(5), ty=m.num(6);
           const transform = ([x,y]) => [(x*a+y*c+tx)/scale,(x*b+y*d+ty)/scale];
           const widthScale = Math.hypot(a,b)/scale;
@@ -1219,6 +1237,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           pen.freeNotesToolCode=tool;
           if (tape) {
             pen.brush = 'tape';
+            if (reuseTapeStyle) pen.freeNotesTapeStyle=ink.data(2);
             const texture = style.text(5);
             if (texture) pen.texture = texture;
             tapeCount++;
@@ -1250,7 +1269,11 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             pen.highlighter = true;
           }
           if (sourceObjectId) Object.assign(pen,{sourceId:sourceObjectId,targetObjectId:sourceObjectId});
-          if(rawMasks.length) {
+          if (rawMasks.length && reuseErasure) {
+            pen.freeNotesMaskedInk=record.sub(2).data(1);
+            pen.freeNotesInkScale=scale;
+            annotations.push({item:pen,stamp:path.sub(3)});
+          } else if(rawMasks.length) {
             // A clipped centerline cannot reproduce the compositing or texture
             // of a masked highlighter or tape as another native stroke.
             if (tool===2 || tool===4) throw unsupportedMask('暂无法可靠保留此笔刷的擦除外观，工具码 '+tool);
@@ -1472,10 +1495,11 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   }
   try {
     for (const raw of entries) await readPage(raw);
+    const checkPaperOrder=createCompanionPaperOrderCheck(appearancePdf,pages.length,index=>
+      originalAppearancePapers.get(index)??pages[index]);
     for (const {page} of appearancePages) {
       try {
-        await rejectAdjacentCompanionPaper(appearancePdf,page-1,pages.length,index=>
-          originalAppearancePapers.get(index)??pages[index]);
+        await checkPaperOrder(page-1);
       } catch (error) {
         throw objectFailure(page,'FreeNotes 手写 PDF',error.message);
       }
@@ -1527,6 +1551,14 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     // Keep audio whose metadata comes from an unrecognized archive revision.
   }
   for (const [path, bytes] of audio) model.recordings.push({name:path.split('/').at(-1),bytes});
+  if (reuseRecordingFiles) {
+    model.freeNotesRecordingFiles=new Map([...files].flatMap(([path,bytes])=>{
+      if (!path.startsWith(root)) return [];
+      const relative=path.slice(root.length);
+      const recordingPath=relative.startsWith('Records/') || relative.startsWith('RecordExtensions/');
+      return recordingPath && !relative.endsWith('/') ? [[relative,bytes]] : [];
+    }));
+  }
   readEmbeddedFiles(model,files,root,'自由笔记');
   model.warnings = [...warnings];
   if(maskedStrokeCount) {
@@ -1557,14 +1589,26 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     if (tapePages.length) model.warnings.push('第 '+tapePages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留胶带印花及遮盖外观');
     if (highlightPages.length) model.warnings.push('第 '+highlightPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留字符高亮及排版，页内对象不可单独编辑，尚未逐项核对外观');
   }
-  if (tapeCount) model.warnings.push(tapeCount+' 条自由笔记胶带无法点击揭开');
-  if (pages.some(page=>page.annotations.some(item=>item.brush==='tape' && item.texture))) {
+  if (tapeCount && !reuseTapeStyle) model.warnings.push(tapeCount+' 条自由笔记胶带无法点击揭开');
+  if (!reuseTapeStyle && pages.some(page=>page.annotations.some(item=>item.brush==='tape' && item.texture))) {
     model.warnings.push('未恢复印花的自由笔记胶带按纯色显示');
   }
   return model;
 }
 
 function writeRecordings(model,enabled,include,warnings) {
+  if (enabled && model.sourceFormat==='freenotes' && model.freeNotesRecordingFiles?.size) {
+    for (const [path,bytes] of model.freeNotesRecordingFiles) include(path,bytes);
+    const recordingEncoding=model.recordings.map((audio,index)=>({object:index+1,page:null,
+      sourceObjectId:audio.sourceId??null,status:'exported',targetFile:audio.name,
+      durationSeconds:audio.duration??null,timingPreserved:null,pageAssociationPreserved:null,
+      nativeRecordingFilesReused:true}));
+    const hasRecordingData=[...model.freeNotesRecordingFiles.values()].some(bytes=>bytes.length>0);
+    if (hasRecordingData) warnings.push(recordingEncoding.length
+      ? '已保留自由笔记原生录音文件、索引及扩展数据，客户端播放、笔迹同步和页面关联尚未实测'
+      : '录音归档数据已保留，未识别出可迁移的音频，客户端播放尚未实测');
+    return {nativeRecordings:recordingEncoding.length,recordingEncoding};
+  }
   const rows=[], recordingEncoding=[];
   const pages=new Set(model.pageOrder);
   for(const [index,audio] of (model.recordings??[]).entries()) {
@@ -1611,7 +1655,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   const gridTemplate = customGrid ? join([f(2,2),f(5,join([f(2,1),f(4,ref),f(5,asset),f(7,templateName),f(8,0xffffffff)]))]) : empty;
   let offset=0, nativeStrokes=0, nativeText=0, nativeImages=0, flattenedForOrder=0;
   let splitStrokes=0, outlineShapes=0, inkFillShapes=0, imageShapes=0, flattenedShapes=0, mappedBrushes=0;
-  let nativeShapes=0, nativeTapes=0, adjustedStrokes = 0, calibratedMarginStrokes = 0, flattenedObjects = 0;
+  let nativeShapes=0, nativeTapes=0, reusedTapeStyles=0, adjustedStrokes = 0, calibratedMarginStrokes = 0, flattenedObjects = 0;
   const widthChanges=[], brushChanges=[], objectEncoding=[];
   const pathPlans=new Map();
   const embeddedFileEncoding=writeEmbeddedFiles(model,include);
@@ -1623,7 +1667,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     // The PDF renderer copies this source page for every occurrence in pageOrder.
     const prepareBackground = !preparedBackgroundPages.has(physical);
     preparedBackgroundPages.add(physical);
-    const scale=width/page.size[0], height=page.size[1]*scale;
+    const scale=page.annotations.find(item=>item.freeNotesMaskedInk)?.freeNotesInkScale ?? width/page.size[0];
+    const pageWidth=page.size[0]*scale, height=page.size[1]*scale;
     if (height>100000 || offset+height>1e8) throw Error('自由笔记页面比例超出限制');
     const index=i ? f(3,i) : empty;
     let layerRef=empty;
@@ -1671,7 +1716,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       // Keep the PDF visibility compensation for wholly thin standard ink.
       // On a visible stroke the low-width samples may be intentional tips.
       const minimum=goodPen ? 2.26 : marginPen ? 2.3 : entirelyThinStandardInk
-        ? (model.extractedPdf ? REFERENCE_PEN_DIAMETER : 2.1) : 0.01;
+        ? (model.extractedPdf ? REFERENCE_PEN_DIAMETER : 2.1) : model.sourceFormat==='freenotes' ? 0 : 0.01;
       const peak=ink.width*scale;
       const floorTransition=2*(minimum-2);
       const thinPressure=goodPen && ['goodnotes','starnote'].includes(model.sourceFormat) &&
@@ -1721,7 +1766,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         (sourceItem.goodnotesBrushCode ? 'brush-'+sourceItem.goodnotesBrushCode : undefined);
       if (from) brushChanges.push({page:i+1,sourcePage:physical,object:trace.modelObject,sourceObjectId:sourceItem.sourceId,
         from,to:freeBrushNames[tool],targetBrushCode:tool,
-        ...(from==='tape' ? {texturePreserved:false,revealInteractionPreserved:false} : {})});
+        ...(from==='tape' ? {texturePreserved:ink.freeNotesTapeStyle ? null : false,
+          revealInteractionPreserved:ink.freeNotesTapeStyle ? null : false} : {})});
       const snap=polygonSnap ?? resaveFreeCurve(ink,scale) ?? (model.sourceFormat==='starnote' || ink.goodnotesStraight || ink.freeNotesPolygon
         ? freeSnap(ink,scale) : undefined);
       if(snap && (sourceItem.kind==='stroke' || sourceItem.oneNoteNativePolygon)) nativeShapes++;
@@ -1733,9 +1779,11 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       if(ink.goodnotesStraight || (!snap && model.sourceFormat==='onenote' && ink.points.length<=16) || (!snap && model.sourceFormat==='starnote' && ink.sourceType===40)) ink=preserveStarCorners(ink,scale);
       const targetKind=snap?'shape':tool===4?'tape':'stroke';
       if (targetKind==='tape') nativeTapes++;
+      if (ink.freeNotesTapeStyle) reusedTapeStyles++;
       addNative(targetKind, key=>freeStrokeObject(ink,scale,id,now,entries.length,
         minimum,preservePressureWidths,snap,key,targetKind==='stroke' && sourceItem.kind==='shape' ? pathPlans : undefined));
       trace.targetObjects.at(-1).brushCode=tool;
+      if (ink.freeNotesTapeStyle) trace.targetObjects.at(-1).nativeTapeStyleReused=true;
       if (from) brushChanges.at(-1).targetObjectId=trace.targetObjects.at(-1).targetObjectId;
       if (widthChanges.length>previousWidthChanges) {
         const change=widthChanges.at(-1);
@@ -1751,6 +1799,13 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         change.minimumAppliedPoints=change.after.reduce((count,width,index)=>count+Number(
           change.before[index]<change.minimum-1e-8 && Math.abs(width-change.minimum)<1e-8
         ),0);
+        if (change.minimumAppliedPoints>0) {
+          const firstPositive=change.before.find(width=>width>0);
+          if (change.before.some(width=>width>0 && Math.abs(width-firstPositive)>1e-8) &&
+              change.after.every(width=>width===0 || Math.abs(width-change.minimum)<1e-8)) {
+            change.pressureVariationFlattenedByMinimum=true;
+          }
+        }
         if (thinPressure) {
           // The visibility ramp can lift a sample above the floor without clamping it to the floor.
           const transition=Math.min(candidate.width*scale,2*(minimum-2));
@@ -1844,7 +1899,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         } catch { /* Unsupported geometry stays in the PDF with an explicit reason. */ }
       }
       const canLift = !forcePdf && (partial?.length || dimensions && (item.opacity??1)===1 ||
-        (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && item.line === 'solid'));
+        (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && (item.line === 'solid' || item.freeNotesMaskedInk)));
       return {item,dimensions,partial,canLift,underlayInk,translucentStarInk,fillAsInk};
     });
     // Keep editable objects unless moving them above a later PDF object
@@ -1874,6 +1929,22 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       trace={page:i+1,modelObject:objectIndex.get(item),sourceObjectId:item.sourceId,
         modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested'};
       objectEncoding.push(trace);
+      if (item.freeNotesMaskedInk) {
+        if (pdf || item.freeNotesInkScale!==scale) {
+          throw objectFailure(i+1,'FreeNotes 笔迹','无法在保留页面层级的同时写入原生擦除蒙版');
+        }
+        addNative(item.brush==='tape'?'tape':item.freeNotesSnappedGeometry?'shape':'stroke',key=>{
+          const ink=restampMaskedInk(item.freeNotesMaskedInk,key,join([now,f(2,(order+1)*10000)]));
+          return join([f(1,key),f(2,join([f(1,ink),f(2,id),f(3,id)]))]);
+        });
+        trace.targetObjects.at(-1).nativeErasureReused=true;
+        trace.targetObjects.at(-1).brushCode=item.freeNotesToolCode;
+        if (item.freeNotesSnappedGeometry) nativeShapes++;
+        if (item.brush==='tape') nativeTapes++;
+        strokeCount++;
+        nativeStrokes++;
+        continue;
+      }
       if (pdf) {
         if (prepareBackground) background[physical-1].annotations.push(item);
         flattenedObjects++;
@@ -1970,7 +2041,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     pages.push(f(1,join([f(1,id),index,pageType,layerRef,f(11,now)])));
     ids.push(f(2,id));
     mapping.push(f(3,join([f(1,i),f(2,join([i?f(1,i):empty,f(2,id)]))])));
-    rows.push(f(3,join([f(1,pairs(width,height)),real(2,scale),f(3,i?real(2,offset):empty),i?f(4,i):empty,f(5,id)])));
+    rows.push(f(3,join([f(1,pairs(pageWidth,height)),real(2,scale),f(3,i?real(2,offset):empty),i?f(4,i):empty,f(5,id)])));
     for (let b=Math.floor(offset/3000); b<Math.ceil((offset+height)/3000); b++) {
       if (!bands.has(b)) bands.set(b,[]);
       bands.get(b).push(f(2,id));
@@ -2003,7 +2074,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   const audio=writeRecordings(model,includeRecordings,include,warnings);
   for (const name of ['WebVideos/webVideo.dat','AssetState/imageState.dat','AssetState/assetState.dat','Objects/Images/','Images/','FNPages/','FNPagesObject/']) include(name,empty);
   if (calibratedMarginStrokes) warnings.push(calibratedMarginStrokes + ' 条笔迹按自由笔记的显示效果调整了笔宽，极细线可能偏粗');
-  if(nativeTapes) warnings.push('自由笔记原生胶带沿用原色，显示为自由笔记的默认斜纹');
+  if(nativeTapes>reusedTapeStyles) warnings.push('自由笔记原生胶带沿用原色，显示为自由笔记的默认斜纹');
+  if(reusedTapeStyles) warnings.push('已保留自由笔记原生胶带样式记录，印花显示和揭开交互尚未实测');
   if (adjustedStrokes) warnings.push(adjustedStrokes + ' 个笔迹对象按自由笔记 4.1 的显示效果校准了笔宽');
   if (mappedBrushes) warnings.push(mappedBrushes + ' 条铅笔或细线使用自由笔记的对应笔刷，笔宽和深浅可能有差异');
   if (nativeText) warnings.push('原字体需在目标设备可用，否则自由笔记可能替换字体');

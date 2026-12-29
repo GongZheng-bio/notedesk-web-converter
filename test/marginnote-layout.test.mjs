@@ -276,7 +276,17 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   db.run("DELETE FROM ZBOOKNOTE WHERE ZNOTEID='selection'");
   db.run('UPDATE ZBOOKNOTE SET ZHIGHLIGHTS=?',[textSelection]);
   const textOnlyFile=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
+  db.run('CREATE TABLE ZMEDIA(ZMD5,ZDATA)');
+  db.run('UPDATE ZBOOKNOTE SET ZHIGHLIGHTS=?',[highlights]);
+  const coords=new TextEncoder().encode(JSON.stringify([{},
+    {page:1,rect:{_jsonvalueType:'CGRect',x:10,y:20,w:100,h:12}}]));
+  db.run('INSERT INTO ZMEDIA VALUES (?,?)',[key,writePlist({$objects:['$null',{'NS.data':coords}],$top:{root:new UID(1)}})]);
+  const coordinateFile=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
   db.close();
+  await assert.rejects(convert(coordinateFile,'goodnotes'),error=>{
+    assert.deepEqual(error.report.failureObjects.map(({page})=>page),[1]);
+    return true;
+  });
   await assert.rejects(convert(textOnlyFile,'goodnotes'),error=>{
     assert.deepEqual(error.report.failureObjects.map(({page,type,sourceObjectId})=>[page,type,sourceObjectId]),
       [[1,'MarginNote 原文标记','card']]);
@@ -307,6 +317,9 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   const restored=await importStarNote(await unzip(textOnly.bytes),'sample');
   const {paper}=restored.pages[1];
   assert.ok(await samePdfPage({pdf:await readPdf(originalBytes),index:1},paper.pdf,paper.index));
+  const coordinateResult=await convert(coordinateFile,'goodnotes',{appearancePdf:new Blob([await companion.save()])});
+  assert.deepEqual(coordinateResult.report.appearancePages.map(({page})=>page),[1]);
+  assert.equal(coordinateResult.report.readbackVerification.status,'passed');
   await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([await companion.save()])}),error=>
     error.objectIssue?.page===2 && /与原底图相同/.test(error.message));
   companion.getPage(1).drawRectangle({x:15,y:30,width:75,height:12,opacity:0.25});

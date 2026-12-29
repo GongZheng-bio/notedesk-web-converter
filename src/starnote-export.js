@@ -3,7 +3,7 @@ import {field,uuid} from './wire.js';
 import {styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sheet} from './model.js';
 import {hasCompletePictureData,imageSize,jpeg2000Size} from './image-size.js';
 import {hasCharacterHighlight} from './text-render.js';
-import {foldPdfAnnotationAppearances,isBlankPdfContent,matchesGoodNotesAppearanceSize,makePdf,pageSize,pdfLinkTargetPages,readPdf,rejectAdjacentCompanionPaper,sameNotebookPaper} from './pdf.js';
+import {foldPdfAnnotationAppearances,isBlankPdfContent,matchesGoodNotesAppearanceSize,makePdf,pageSize,pdfLinkTargetPages,readPdf,createCompanionPaperOrderCheck,sameNotebookPaper} from './pdf.js';
 
 const units=254/72;
 const json=(key,value)=>field(key,jsonBytes(value));
@@ -483,10 +483,11 @@ async function goodNotesAppearance(model, appearancePdf) {
     }
     const outputPages=model.pageOrder.map(physical=>model.pages[physical-1]);
     const appearancePages=[];
+    const checkPaperOrder=createCompanionPaperOrderCheck(pdf,outputPages.length,index=>model.pages[model.pageOrder[index]-1]);
     for (const {page,index,objects} of rows) {
       currentPage=index+1;
       if (await sameNotebookPaper(page,pdf,index,{ignoreLinkAnnotations:true})) throw Error('提供的 PDF 对应页与原底图相同');
-      await rejectAdjacentCompanionPaper(pdf,index,model.pageOrder.length,neighbor=>model.pages[model.pageOrder[neighbor]-1]);
+      await checkPaperOrder(index);
       const reference=pdf.getPage(index);
       // The supplied PDF was loaded for this conversion. Keep its page references
       // intact so the background writer can resolve destinations across pages.

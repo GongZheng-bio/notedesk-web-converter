@@ -1,3 +1,4 @@
+import {crc32} from './archive.js';
 import {jpeg2000Size} from './image-size.js';
 import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
 import {canvasTextFont,drawRichText} from './text-render.js';
@@ -85,112 +86,174 @@ export function matchesGoodNotesAppearanceSize(notebookSize, pdfSize) {
 
 // Some notebook formats store paper in their own coordinate units. Compare
 // the paper at the reference size as well as in its original PDF units.
-export async function sameNotebookPaper(page, right, rightIndex, options) {
+const samePageSize=(a,b)=>a.every((value,axis)=>Math.abs(value-b[axis])<1e-7);
+
+async function normalizeNotebookPaper(page,referenceSize) {
   const paper=page.paper;
-  if (!paper) return false;
-  if (await samePdfPage(paper,right,rightIndex,options)) return true;
-  const referenceSize=pageSize(right.getPage(rightIndex));
   const paperSize=pageSize(paper.pdf.getPage(paper.index));
-  const sameSize=(a,b)=>a.every((value,axis)=>Math.abs(value-b[axis])<1e-7);
   const scale=6/11;
-  const scaledNotebook=sameSize(page.size.map(value=>value*scale),referenceSize);
-  if (!scaledNotebook && sameSize(paperSize,referenceSize)) return false;
+  const scaledNotebook=samePageSize(page.size.map(value=>value*scale),referenceSize);
+  if (!scaledNotebook && samePageSize(paperSize,referenceSize)) return null;
   const normalized=await readPdf(await makePdf({pages:[{
     size:scaledNotebook ? page.size : referenceSize,paper,annotations:[],edits:[],
   }]},[1],scaledNotebook ? scale : 1));
-  return samePdfPage({pdf:normalized,index:0},right,rightIndex,options);
+  return {pdf:normalized,index:0};
 }
 
-export async function rejectAdjacentCompanionPaper(pdf,index,pageCount,paperAt) {
-  for (const neighbor of [index-1,index+1]) {
-    if (neighbor<0 || neighbor>=pageCount) continue;
-    const page=paperAt(neighbor);
-    const paper=page?.paper;
-    if (!paper?.pdf || isBlankPdfContent(paper.pdf.getPage(paper.index))) continue;
-    // Some in-memory pages cannot be isolated for comparison until saved.
-    // An inconclusive neighbor comparison is not evidence of a page swap.
-    const matches=await sameNotebookPaper(page,pdf,index,{ignoreLinkAnnotations:true}).catch(()=>false);
-    if (matches) {
-      throw Error('提供的 PDF 对应页与原笔记第 '+(neighbor+1)+' 页的底图相同，请核对页序');
+export async function sameNotebookPaper(page,right,rightIndex,options) {
+  if (!page.paper) return false;
+  if (await samePdfPage(page.paper,right,rightIndex,options)) return true;
+  const normalized=await normalizeNotebookPaper(page,pageSize(right.getPage(rightIndex)));
+  return normalized ? samePdfPage(normalized,right,rightIndex,options) : false;
+}
+
+export function createCompanionPaperOrderCheck(pdf,pageCount,paperAt) {
+  const bySize=new Map();
+  const geometry=new Map();
+  // Compare the paper independently of annotations added by the notebook.
+  const options={ignoreAnnotations:true};
+  const encoder=new TextEncoder();
+  // Use a compact lookup key, then confirm candidates with the full comparison.
+  // Hash collisions only cause extra comparisons and cannot reject a page.
+  const key=isolated=>{
+    let checksum=0;
+    for (const [ref,value] of isolated.context.enumerateIndirectObjects()) {
+      if (ref===isolated.context.trailerInfo.Info) continue;
+      const stream=value instanceof PDFRawStream;
+      checksum=crc32(encoder.encode(String(ref)+' '+String(stream ? value.dict : value)),checksum);
+      if (stream) checksum=crc32(value.getContents(),checksum);
+    }
+    return checksum;
+  };
+  return async index=>{
+    const size=pageSize(pdf.getPage(index)), sizeKey=size.join(',');
+    if (!bySize.has(sizeKey)) {
+      const papers=new Map();
+      for (let i=0;i<pageCount;i++) {
+        const page=paperAt(i), paper=page?.paper;
+        if (!paper?.pdf) continue;
+        try {
+          if (!geometry.has(i)) {
+            const source=paper.pdf.getPage(paper.index);
+            geometry.set(i,isBlankPdfContent(source) ? null : pageSize(source));
+          }
+          const originalSize=geometry.get(i);
+          if (!originalSize) continue;
+          if (samePageSize(originalSize,size)) {
+            const signature=key(await isolatePdfPage(paper.pdf,paper.index,options));
+            if (!papers.has(signature)) papers.set(signature,[]);
+            papers.get(signature).push({page,index:i,normalized:false});
+          }
+          if (samePageSize(page.size,size) || samePageSize(page.size.map(value=>value*(6/11)),size)) {
+            const normalized=await normalizeNotebookPaper(page,size);
+            if (!normalized) continue;
+            const signature=key(await isolatePdfPage(normalized.pdf,normalized.index,options));
+            if (!papers.has(signature)) papers.set(signature,[]);
+            papers.get(signature).push({page,index:i,normalized:true});
+          }
+        } catch {
+          // Uncomparable source paper is not evidence of a swap.
+        }
+      }
+      bySize.set(sizeKey,papers);
+    }
+    const papers=bySize.get(sizeKey);
+    if (!papers.size) return;
+    const companion=await isolatePdfPage(pdf,index,options);
+    const candidates=papers.get(key(companion))??[];
+    const matches=async candidate=>{
+      const paper=candidate.normalized ? await normalizeNotebookPaper(candidate.page,size) : candidate.page.paper;
+      return samePdfApartFromInfo(await isolatePdfPage(paper.pdf,paper.index,options),companion);
+    };
+    // Repeated backgrounds cannot establish that a page came from another position.
+    for (const candidate of candidates) {
+      if (candidate.index===index && await matches(candidate)) return;
+    }
+    for (const candidate of candidates) {
+      if (candidate.index!==index && await matches(candidate)) {
+        throw Error('提供的 PDF 对应页与原笔记第 '+(candidate.index+1)+' 页的底图相同，请核对页序');
+      }
+    }
+  };
+}
+
+async function isolatePdfPage(source,index,{ignoreLinkAnnotations=false,ignoreAnnotations=false}={}) {
+  let pdf = await PDFDocument.create();
+  let page = await copyPdfPageWithLayers(pdf,source,index,new Map());
+  const name=PDFName.of;
+  const annotations=page.node.Annots()?.asArray()??[];
+  const visible=annotations.filter(ref=>{
+    if (ignoreAnnotations) return false;
+    const annotation=pdf.context.lookupMaybe(ref,PDFDict);
+    if (!annotation) return true;
+    const flags=annotation.lookupMaybe(name('F'),PDFNumber)?.asNumber()??0;
+    if (flags & (2|32)) return false;
+    if (annotation.lookupMaybe(name('Subtype'),PDFName)!==name('Link')) return true;
+    if (ignoreLinkAnnotations) return false;
+    if (annotation.has(name('AP'))) return true;
+    const style=annotation.lookupMaybe(name('BS'),PDFDict);
+    const border=annotation.lookupMaybe(name('Border'),PDFArray);
+    const width=style ? style.lookupMaybe(name('W'),PDFNumber) : border?.lookupMaybe(2,PDFNumber);
+    return width?.asNumber()!==0;
+  });
+  if (visible.length) page.node.set(name('Annots'),pdf.context.obj(visible));
+  else page.node.delete(name('Annots'));
+  // A save can wrap the entire page in standalone q/Q streams. Strip
+  // those wrappers and trailing empty streams, leaving interior streams intact.
+  const contents=page.node.Contents();
+  if (contents instanceof PDFArray) {
+    const entries=contents.asArray();
+    const instruction=ref=>{
+      const stream=pdf.context.lookupMaybe(ref,PDFRawStream);
+      if (!stream || stream.getContentsSize()>4096) return null;
+      try {
+        const bytes=decodePDFRawStream(stream).getBytes(4097);
+        if (bytes.length>4096) return null;
+        return new TextDecoder('latin1',{ignoreBOM:true}).decode(bytes)
+          .replace(/%[^\r\n]*(?=[\r\n])/g,'').trim();
+      } catch { return null; }
+    };
+    let start=0,end=entries.length;
+    while (end>start && instruction(entries[end-1])==='') end--;
+    while (end-start>=2 && instruction(entries[start])==='q' && instruction(entries[end-1])==='Q') {
+      start++;
+      end--;
+      while (end>start && instruction(entries[end-1])==='') end--;
+    }
+    if (start || end!==entries.length) {
+      if (end>start) page.node.set(name('Contents'),pdf.context.obj(entries.slice(start,end)));
+      else page.node.delete(name('Contents'));
     }
   }
+  pdf.addPage(page);
+  // Recopy both pages to normalize reference order and exclude objects
+  // reachable only through annotations removed from the comparison.
+  const clean=await PDFDocument.create();
+  page=await copyPdfPageWithLayers(clean,pdf,0,new Map());
+  pdf=clean;
+  pdf.addPage(page);
+  // Compare page commands independently of how a PDF editor compressed them.
+  // Form XObjects can hold the page's drawing commands too. Keep their
+  // dictionaries, including appearance and resource metadata, in the comparison.
+  const content = page.node.Contents();
+  const streams = new Set(content instanceof PDFArray ? content.asArray() : content ? [page.node.get(PDFName.of('Contents'))] : []);
+  for (const [ref, stream] of pdf.context.enumerateIndirectObjects()) {
+    if (!(stream instanceof PDFRawStream)) continue;
+    if (!streams.has(ref) && stream.dict.get(PDFName.of('Subtype')) !== PDFName.of('Form')) continue;
+    try {
+      const bytes = decodePDFRawStream(stream).decode();
+      const dict = stream.dict.clone();
+      for (const key of ['Filter','DecodeParms','Length']) dict.delete(PDFName.of(key));
+      pdf.context.assign(ref,PDFRawStream.of(dict,bytes));
+    } catch {
+      // Unsupported encodings can still be compared as exact stored bytes.
+    }
+  }
+  return pdf;
 }
 
-export async function samePdfPage(left, right, rightIndex, {ignoreLinkAnnotations=false}={}) {
-  const isolate = async (source, index) => {
-    let pdf = await PDFDocument.create();
-    let page = await copyPdfPageWithLayers(pdf,source,index,new Map());
-    const name=PDFName.of;
-    const annotations=page.node.Annots()?.asArray()??[];
-    const visible=annotations.filter(ref=>{
-      const annotation=pdf.context.lookupMaybe(ref,PDFDict);
-      if (!annotation) return true;
-      const flags=annotation.lookupMaybe(name('F'),PDFNumber)?.asNumber()??0;
-      if (flags & (2|32)) return false;
-      if (annotation.lookupMaybe(name('Subtype'),PDFName)!==name('Link')) return true;
-      if (ignoreLinkAnnotations) return false;
-      if (annotation.has(name('AP'))) return true;
-      const style=annotation.lookupMaybe(name('BS'),PDFDict);
-      const border=annotation.lookupMaybe(name('Border'),PDFArray);
-      const width=style ? style.lookupMaybe(name('W'),PDFNumber) : border?.lookupMaybe(2,PDFNumber);
-      return width?.asNumber()!==0;
-    });
-    if (visible.length) page.node.set(name('Annots'),pdf.context.obj(visible));
-    else page.node.delete(name('Annots'));
-    // A save can wrap the entire page in standalone q/Q streams. Strip
-    // those wrappers and trailing empty streams, leaving interior streams intact.
-    const contents=page.node.Contents();
-    if (contents instanceof PDFArray) {
-      const entries=contents.asArray();
-      const instruction=ref=>{
-        const stream=pdf.context.lookupMaybe(ref,PDFRawStream);
-        if (!stream || stream.getContentsSize()>4096) return null;
-        try {
-          const bytes=decodePDFRawStream(stream).getBytes(4097);
-          if (bytes.length>4096) return null;
-          return new TextDecoder('latin1',{ignoreBOM:true}).decode(bytes)
-            .replace(/%[^\r\n]*(?=[\r\n])/g,'').trim();
-        } catch { return null; }
-      };
-      let start=0,end=entries.length;
-      while (end>start && instruction(entries[end-1])==='') end--;
-      while (end-start>=2 && instruction(entries[start])==='q' && instruction(entries[end-1])==='Q') {
-        start++;
-        end--;
-        while (end>start && instruction(entries[end-1])==='') end--;
-      }
-      if (start || end!==entries.length) {
-        if (end>start) page.node.set(name('Contents'),pdf.context.obj(entries.slice(start,end)));
-        else page.node.delete(name('Contents'));
-      }
-    }
-    pdf.addPage(page);
-    // Recopy both pages to normalize reference order and exclude objects
-    // reachable only through annotations removed from the comparison.
-    const clean=await PDFDocument.create();
-    page=await copyPdfPageWithLayers(clean,pdf,0,new Map());
-    pdf=clean;
-    pdf.addPage(page);
-    // Compare page commands independently of how a PDF editor compressed them.
-    // Form XObjects can hold the page's drawing commands too. Keep their
-    // dictionaries, including appearance and resource metadata, in the comparison.
-    const content = page.node.Contents();
-    const streams = new Set(content instanceof PDFArray ? content.asArray() : content ? [page.node.get(PDFName.of('Contents'))] : []);
-    for (const [ref, stream] of pdf.context.enumerateIndirectObjects()) {
-      if (!(stream instanceof PDFRawStream)) continue;
-      if (!streams.has(ref) && stream.dict.get(PDFName.of('Subtype')) !== PDFName.of('Form')) continue;
-      try {
-        const bytes = decodePDFRawStream(stream).decode();
-        const dict = stream.dict.clone();
-        for (const key of ['Filter','DecodeParms','Length']) dict.delete(PDFName.of(key));
-        pdf.context.assign(ref,PDFRawStream.of(dict,bytes));
-      } catch {
-        // Unsupported encodings can still be compared as exact stored bytes.
-      }
-    }
-    return pdf;
-  };
-  const pages = await Promise.all([isolate(left.pdf,left.index),isolate(right,rightIndex)]);
+export async function samePdfPage(left,right,rightIndex,options) {
+  const pages=await Promise.all([isolatePdfPage(left.pdf,left.index,options),isolatePdfPage(right,rightIndex,options)]);
   return samePdfApartFromInfo(...pages);
 }
 
