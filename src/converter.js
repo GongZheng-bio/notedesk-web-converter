@@ -4,6 +4,7 @@ import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
 import {foldPdfAnnotationAppearances, isBlankPdfContent, matchesGoodNotesAppearanceSize, makePdf, makePdfWithLinkReport, matchesPdfPaperGeometry, readPdf, pageSize, pdfPageRecord, createCompanionPaperOrderCheck, reusableOriginalPdf, sameBytes, sameNotebookPaper} from './pdf.js';
 import {sheet, documentModel, objectFailure} from './model.js';
+import {matchesPdfAttachment,readPdfDocumentAttachments} from './pdf.js';
 import {importFreeNotes, exportFreeNotes, restampMaskedInk} from './freenotes.js';
 
 import {importGoodNotes, exportGoodNotes} from './goodnotes.js';
@@ -734,9 +735,11 @@ export function describeEmbeddedFiles(model,recordingEncoding=[],embeddedFileEnc
     const id=key(index+1,sourceId);
     const media=!!mimeType?.startsWith('audio/') || mimeType==='video/mp4';
     const trace=slots.get(key(index+1,slot+1)) ?? (sourceId!=null ? traces.get(id) : undefined);
-    const entry={page:index+1,sourceObjectId:sourceId,name,mimeType,media,size:bytes?.length??0,rect};
+    const entry={page:index+1,sourceObjectId:sourceId,name,mimeType,media,size:bytes?.length??0,rect,
+      ...(file.documentAttachment ? {sourceScope:'document'} : {})};
     if(trace?.status==='exported') return {...entry,status:'exported',targetFile:trace.targetFile,
-      ...(trace.archivePath?{clientVisible:trace.clientVisible,storage:'archive'}:{storage:'recording'}),
+      ...(trace.storage ? {storage:trace.storage,clientVisible:trace.clientVisible} :
+        trace.archivePath ? {clientVisible:trace.clientVisible,storage:'archive'} : {storage:'recording'}),
       pageAssociationPreserved:trace.pageAssociationPreserved};
     const reason=trace?.reason ?? (!bytes?.length ? '附件资源缺失或为空' :
       !media ? '暂不支持写入普通附件' : !recordings.has(id) ? '无法识别为可迁移的录音' : '目标导出器暂不支持此录音');
@@ -816,7 +819,7 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
           (comparisonPage!==originalPage && await sameNotebookPaper(originalPage,pdf,index,compareOptions))) {
         throw Error('提供的 PDF 对应页与原底图相同');
       }
-      await checkPaperOrder(index);
+      const backgroundOrderCheck=await checkPaperOrder(index);
       const blankInk=originalPapers ? page.annotations.filter(item=>item.marginNoteBlankInk) : [];
       if (!expand && blankInk.length) {
         throw Error('无法确认已扩展页面的批注 PDF 是否包含留白笔迹。请提供原文档尺寸的批注 PDF，以便重新插入留白并保留笔迹');
@@ -835,7 +838,7 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
       } else if (labels.length) {
         expandedPapers.set(number,sheet(page.size,{pdf,index},labels));
       }
-      replacements.push({page:number,objects,foldedAnnotations:foldedAnnotationCount>0,
+      replacements.push({page:number,objects,backgroundOrderCheck,foldedAnnotations:foldedAnnotationCount>0,
         foldedAnnotationCount,...(expand ? {retainedBlankInk:retained} : {}),flattenedObjects:page.annotations.length-retained-labels.length+(parsedObjects ? 0 :
           objects.filter(issue=>!issue.alreadyCounted && issue.type!=='Goodnotes 胶带').length)});
     } catch (error) { throw objectFailure(number,type,error.message); }
@@ -868,6 +871,21 @@ async function runConversion(file,target,options,state) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const pdf = await readPdf(bytes);
     model = documentModel(name, pdf.getPages().map((page, index) => sheet(pageSize(page), {pdf,index,originalBytes:bytes})), bytes);
+    const documents=readPdfDocumentAttachments(pdf);
+    const attachments=readPdfDocumentAttachments(pdf,{pageAnnotations:true});
+    if (target==='pdf') {
+      if (documents.length) model.pdfDocumentAttachments=documents;
+      if (attachments.length) model.pdfPageAttachments=attachments;
+    } else {
+      if (documents.length) {
+        if (!model.pages.length) throw objectFailure(null,'PDF 附件','文件没有可关联的页面');
+        model.pages[0].embeddedFiles=documents;
+        if (['note','freenotes'].includes(target)) model.warnings=['PDF 文档级附件关联到输出第 1 页，目标软件中的可见性尚未验证'];
+      }
+      for (const item of attachments) {
+        (model.pages[item.page-1].embeddedFiles??=[]).push({...item,originalPdfRect:item.rect.slice()});
+      }
+    }
     if (target==='starnote') {
       model.warnings=[options?.editablePdf ? 'StarNote 暂不提取 PDF 对象，已保留完整 PDF 底图' : '已保留完整 PDF 底图'];
     } else if (options?.editablePdf) {
@@ -893,7 +911,7 @@ async function runConversion(file,target,options,state) {
         reuseRecordingFiles:sameFormat && options?.includeRecordings!==false,
         recoverErasedInk:options?.recoverErasedInk===true,preserveLegacyGlyphAppearance:target==='note',
         preserveTextAppearance:target==='pdf' || (target==='note' && options?.editableText!==true),
-        requireTapeTextureAppearance:target==='pdf',
+        requireTapeTextureAppearance:!sameFormat,
         preserveHighlighterAppearance:target==='pdf',
         textFallback:target==='note' && options?.editableText===true ? notabilityTextFallback : undefined,
         preserveHighlightedTextAppearance:['note','starnote','hinote','pdf'].includes(target)});
@@ -1065,6 +1083,20 @@ async function runConversion(file,target,options,state) {
   else if(['hinote','starnote','goodnotes'].includes(target) ||
     (target==='freenotes' && ['goodnotes','starnote'].includes(source))) exportOptions=options;
   let output;
+  const pdfAttachmentEncoding=[];
+  if (target==='pdf' && source!=='pdf') {
+    const files=model.pageOrder.flatMap((sourcePage,index)=>(model.pages[sourcePage-1].embeddedFiles??[])
+      .flatMap((file,slot)=>{
+        if (!file.bytes?.length) return [];
+        const page=file.documentAttachment ? undefined : index+1;
+        const name=file.name||'附件';
+        pdfAttachmentEncoding.push({sourcePage,object:slot+1,status:'exported',targetFile:name,
+          storage:'pdf-attachment',clientVisible:'unverified',pageAssociationPreserved:page==null ? null : true});
+        return [{...file,page,name,mimeType:file.mimeType||'application/octet-stream',
+          rect:page==null ? undefined : file.rect??[0,0,36,36]}];
+      }));
+    if (files.length) model.pdfNotebookAttachments=files;
+  }
   if (target==='onenote') {
     const blank=new Uint8Array(await options.oneNoteTemplate.arrayBuffer());
     const {bytes,report}=await exportOneNoteSectionCandidate(model,{
@@ -1117,7 +1149,7 @@ async function runConversion(file,target,options,state) {
   const omittedSourceRecordings=model.omittedRecordings ??
     (model.sourceObjects??[]).filter(item=>item.kind==='recording' && item.status==='omitted');
   const omittedRecordings=parsedRecordings-exportedRecordings+omittedSourceRecordings.length;
-  const embeddedFiles=describeEmbeddedFiles(model,output.recordingEncoding,output.embeddedFileEncoding);
+  const embeddedFiles=describeEmbeddedFiles(model,output.recordingEncoding,output.embeddedFileEncoding??pdfAttachmentEncoding);
   const parsedAttachments=model.attachments?.length??embeddedFiles.length;
   const exportedFiles=embeddedFiles.filter(file=>file.status==='exported').length;
   const pendingAttachments=[...(model.omittedAttachments??[]),...embeddedFiles
@@ -1202,6 +1234,22 @@ async function runConversion(file,target,options,state) {
   state.readbackVerification='failed';
   const readback=await verifyExportReadback(output.bytes??output,target,name,traceModel,objectEncoding,pdfBackgrounds,
     output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources??new Map(),model,output.pdfPageRecords,output.pathPlans);
+  if (target==='pdf') {
+    const expected=[...(model.pdfDocumentAttachments??[]),...(model.pdfPageAttachments??[]),...(model.pdfNotebookAttachments??[])];
+    if (expected.length) {
+      const restored=await readPdf(output.bytes);
+      const actual=[...readPdfDocumentAttachments(restored),...readPdfDocumentAttachments(restored,{pageAnnotations:true})];
+      for (const file of actual) {
+        const index=expected.findIndex(item=>matchesPdfAttachment(file,item));
+        if (index>=0) expected.splice(index,1);
+        else if (source==='pdf') throw objectFailure(file.page??null,'PDF 附件','回读附件内容、位置或文件名不一致');
+      }
+      if (expected.length) throw objectFailure(expected[0].page??null,'PDF 附件','回读缺少附件 '+expected[0].name);
+      if (model.pdfDocumentAttachments?.length) readback.verifiedPdfDocumentAttachments=model.pdfDocumentAttachments.length;
+      if (model.pdfPageAttachments?.length) readback.verifiedPdfPageAttachments=model.pdfPageAttachments.length;
+      if (model.pdfNotebookAttachments?.length) readback.verifiedAttachments=model.pdfNotebookAttachments.length;
+    }
+  }
   delete state.readbackVerification;
   if (output.oneNoteEncoding) {
     Object.assign(native,readback.readbackObjectKinds);
@@ -1261,7 +1309,13 @@ async function runConversion(file,target,options,state) {
       omitted:pendingAttachments.length,omittedMedia:omittedMediaAttachments},
     ...(embeddedFiles.length ? {embeddedFiles,embeddedFileCounts:{parsed:embeddedFiles.length,
       exported:exportedFiles,omitted:embeddedFiles.length-exportedFiles}} : {}),
-    ...(output.recordingEncoding?{recordingEncoding:output.recordingEncoding}:{}),
+    ...(parsedRecordings || output.recordingEncoding ? {
+      recordingEncoding:output.recordingEncoding ?? model.recordings.map((recording,index)=>({
+        object:index+1,page:recording.page??null,sourceObjectId:recording.sourceId??null,
+        status:'omitted',targetFile:null,timingPreserved:null,pageAssociationPreserved:null,
+        reason:'目标格式的导出器暂不支持录音迁移',
+      })),
+    } : {}),
     omittedSourceRecordings:omittedSourceRecordings.map(({page,sourceId,reason})=>({page,sourceObjectId:sourceId,reason})),
     ...(pendingAttachments.length ? {omittedAttachments:pendingAttachments} : {}),
     ...(model.sourceObjectAudit?.length ? {sourceObjectAudit:model.sourceObjectAudit} : {}),
@@ -1288,7 +1342,11 @@ async function runConversion(file,target,options,state) {
   ];
   if (report.pdfByteVerification) details.push(source==='pdf'
     ? '导出 PDF 与输入 PDF 字节一致' : '导出 PDF 与配套 PDF 字节一致');
-  if (report.companionPdfVerification) details.unshift('请对照原笔记核实配套 PDF 的页序及批注。输出回读无法确认两者一致');
+  if (report.companionPdfVerification) {
+    const uncertain=appearancePages.filter(page=>page.backgroundOrderCheck!=='unique-background-match').map(page=>page.page);
+    details.unshift('请对照原笔记核实配套 PDF 的页序及批注。输出回读无法确认两者一致'+
+      (uncertain.length ? '。第 '+uncertain.join('、')+' 页无法通过底图区分或确认页序' : ''));
+  }
   if (readback.pdfPageRecordVerifiedPages) details.push('回读核对 '+readback.pdfPageRecordVerifiedPages.length+' 页的输出 PDF 页序与内容流引用');
   if (readback.pdfPageGeometryVerifiedPages) details.push('回读核对 '+readback.pdfPageGeometryVerifiedPages.length+' 页的 PDF 底图裁切框和旋转');
   if (readback.readbackObjectKinds) details.push('回读对象分类：笔迹 '+readback.readbackObjectKinds.stroke+'、文本 '+readback.readbackObjectKinds.text+'、图片 '+readback.readbackObjectKinds.image+'、图形 '+readback.readbackObjectKinds.shape);
@@ -1297,7 +1355,9 @@ async function runConversion(file,target,options,state) {
   if (readback.matchedStrokeRecords) details.push('按页核对 '+readback.matchedStrokeRecords+' 条笔迹记录');
   if (parsedAttachments) details.push('解析到 '+parsedAttachments+' 项原始附件，其中媒体附件 '+parsedMediaAttachments+' 项，已迁移媒体 '+exportedMediaAttachments+' 项，未迁移媒体 '+omittedMediaAttachments+' 项，未迁移普通附件 '+pendingAttachments.length+' 项');
   const unverifiedClientFiles=embeddedFiles.filter(file=>file.status==='exported' && file.clientVisible==='unverified');
-  if (unverifiedClientFiles.length) warnings.push(unverifiedClientFiles.length+' 项附件已写入目标归档并可由 NoteDesk 回读，目标客户端页面内的原生附件显示尚未验证');
+  if (unverifiedClientFiles.length) warnings.push(unverifiedClientFiles.length+(target==='pdf'
+    ? ' 项附件已嵌入 PDF 并通过回读，尚未在 PDF 阅读器中验证打开'
+    : ' 项附件已写入目标归档并可由 NoteDesk 回读，目标客户端页面内的原生附件显示尚未验证'));
   if (readback.pdfBackgroundReferencePages) details.push('回读确认 '+readback.pdfBackgroundReferencePages.length+' 页有有效的 PDF 底图引用');
   const outlines=readback.convertedPathComparison;
   if (outlines) details.push('按导出计划核对 '+outlines.matchedRecords+' 条轮廓笔迹的 '+outlines.comparedPoints+' 个采样点');

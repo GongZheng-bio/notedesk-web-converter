@@ -1497,9 +1497,10 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     for (const raw of entries) await readPage(raw);
     const checkPaperOrder=createCompanionPaperOrderCheck(appearancePdf,pages.length,index=>
       originalAppearancePapers.get(index)??pages[index]);
-    for (const {page} of appearancePages) {
+    for (const entry of appearancePages) {
+      const {page}=entry;
       try {
-        await checkPaperOrder(page-1);
+        entry.backgroundOrderCheck=await checkPaperOrder(page-1);
       } catch (error) {
         throw objectFailure(page,'FreeNotes 手写 PDF',error.message);
       }
@@ -1586,7 +1587,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     if (glyphPages.length) model.warnings.push('第 '+glyphPages.map(item=>item.page).join('、')+' 页的旧版字形使用配套 PDF 保留外观，页内对象不可单独编辑');
     if (layoutPages.length) model.warnings.push('第 '+layoutPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留原字体及文字排版，页内对象不可单独编辑');
     if (markerPages.length) model.warnings.push('第 '+markerPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留荧光笔叠色及笔尖外观');
-    if (tapePages.length) model.warnings.push('第 '+tapePages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留胶带印花及遮盖外观');
+    if (tapePages.length) model.warnings.push('第 '+tapePages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留胶带印花及遮盖外观，页内对象不可单独编辑');
     if (highlightPages.length) model.warnings.push('第 '+highlightPages.map(item=>item.page).join('、')+' 页使用配套 PDF 保留字符高亮及排版，页内对象不可单独编辑，尚未逐项核对外观');
   }
   if (tapeCount && !reuseTapeStyle) model.warnings.push(tapeCount+' 条自由笔记胶带无法点击揭开');

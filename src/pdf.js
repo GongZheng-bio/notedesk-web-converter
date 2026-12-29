@@ -129,6 +129,14 @@ export function createCompanionPaperOrderCheck(pdf,pageCount,paperAt) {
     const size=pageSize(pdf.getPage(index)), sizeKey=size.join(',');
     if (!bySize.has(sizeKey)) {
       const papers=new Map();
+      const contentCounts=new Set();
+      const register=(isolated,page,index,normalized)=>{
+        const signature=key(isolated);
+        if (!papers.has(signature)) papers.set(signature,[]);
+        papers.get(signature).push({page,index,normalized});
+        const contents=isolated.getPage(0).node.Contents();
+        contentCounts.add(contents instanceof PDFArray ? contents.size() : contents ? 1 : 0);
+      };
       for (let i=0;i<pageCount;i++) {
         const page=paperAt(i), paper=page?.paper;
         if (!paper?.pdf) continue;
@@ -140,40 +148,52 @@ export function createCompanionPaperOrderCheck(pdf,pageCount,paperAt) {
           const originalSize=geometry.get(i);
           if (!originalSize) continue;
           if (samePageSize(originalSize,size)) {
-            const signature=key(await isolatePdfPage(paper.pdf,paper.index,options));
-            if (!papers.has(signature)) papers.set(signature,[]);
-            papers.get(signature).push({page,index:i,normalized:false});
+            register(await isolatePdfPage(paper.pdf,paper.index,options),page,i,false);
           }
           if (samePageSize(page.size,size) || samePageSize(page.size.map(value=>value*(6/11)),size)) {
             const normalized=await normalizeNotebookPaper(page,size);
             if (!normalized) continue;
-            const signature=key(await isolatePdfPage(normalized.pdf,normalized.index,options));
-            if (!papers.has(signature)) papers.set(signature,[]);
-            papers.get(signature).push({page,index:i,normalized:true});
+            register(await isolatePdfPage(normalized.pdf,normalized.index,options),page,i,true);
           }
         } catch {
           // Uncomparable source paper is not evidence of a swap.
         }
       }
-      bySize.set(sizeKey,papers);
+      bySize.set(sizeKey,{papers,contentCounts});
     }
-    const papers=bySize.get(sizeKey);
-    if (!papers.size) return;
+    const {papers,contentCounts}=bySize.get(sizeKey);
+    if (!papers.size) return 'no-comparable-background';
     const companion=await isolatePdfPage(pdf,index,options);
-    const candidates=papers.get(key(companion))??[];
-    const matches=async candidate=>{
-      const paper=candidate.normalized ? await normalizeNotebookPaper(candidate.page,size) : candidate.page.paper;
-      return samePdfApartFromInfo(await isolatePdfPage(paper.pdf,paper.index,options),companion);
+    const node=companion.getPage(0).node;
+    const contents=node.Contents();
+    const references=contents instanceof PDFArray ? contents.asArray() : [];
+    const findPages=async variant=>{
+      const matched=new Set();
+      for (const candidate of papers.get(key(variant))??[]) {
+        const paper=candidate.normalized ? await normalizeNotebookPaper(candidate.page,size) : candidate.page.paper;
+        if (samePdfApartFromInfo(await isolatePdfPage(paper.pdf,paper.index,options),variant)) matched.add(candidate.index);
+      }
+      return matched;
     };
-    // Repeated backgrounds cannot establish that a page came from another position.
-    for (const candidate of candidates) {
-      if (candidate.index===index && await matches(candidate)) return;
-    }
-    for (const candidate of candidates) {
-      if (candidate.index!==index && await matches(candidate)) {
-        throw Error('提供的 PDF 对应页与原笔记第 '+(candidate.index+1)+' 页的底图相同，请核对页序');
+    const matched=await findPages(companion);
+    // Some exports append flattened ink in new content streams. Only use a
+    // prefix if the full page did not already match an original background.
+    if (!matched.size) {
+      for (const count of new Set([references.length-1,...contentCounts])) {
+        if (count<=0 || count>=references.length) continue;
+        node.set(PDFName.of('Contents'),companion.context.obj(references.slice(0,count)));
+        try {
+          for (const match of await findPages(await isolatePdfPage(companion,0,options))) matched.add(match);
+        } finally { node.set(PDFName.of('Contents'),contents); }
       }
     }
+    // A shared background cannot establish that the page was swapped.
+    if (matched.size && !matched.has(index)) {
+      const otherPage=matched.values().next().value+1;
+      throw Error('提供的 PDF 对应页与原笔记第 '+otherPage+' 页的底图相同，请核对页序');
+    }
+    if (!matched.size) return 'background-unmatched';
+    return matched.size===1 ? 'unique-background-match' : 'shared-background-match';
   };
 }
 
@@ -423,6 +443,79 @@ function inkPath(points, transform, radiusAt, color) {
 
 export function isPdf(bytes) {
   return new TextDecoder().decode(bytes.subarray(0, 5)) === '%PDF-';
+}
+
+// PDF document attachments are stored in a name tree, outside the page tree.
+export function readPdfDocumentAttachments(pdf,{pageAnnotations=false,includeAnnotation=false}={}) {
+  const name=PDFName.of;
+  const lookup=(dict,key)=>dict instanceof PDFDict ? pdf.context.lookup(dict.get(name(key))) : undefined;
+  const tree=lookup(lookup(pdf.catalog,'Names'),'EmbeddedFiles');
+  const files=[], seen=new Set(), pending=tree && !pageAnnotations ? [tree] : [];
+  let remaining=64*1024*1024;
+  function readFile(spec,key,page,rect,annotation) {
+    const embedded=lookup(spec,'EF');
+    const stream=lookup(embedded,'UF')??lookup(embedded,'F');
+    const filename=lookup(spec,'UF')??lookup(spec,'F')??key;
+    const label=filename instanceof PDFString || filename instanceof PDFHexString ? filename.decodeText() : '附件';
+    try {
+      if (!(stream instanceof PDFRawStream)) throw Error('缺少嵌入数据');
+      const bytes=decodePDFRawStream(stream).getBytes(remaining+1);
+      if (bytes.length>remaining || files.length>=10000) throw Error('附件超过大小或数量限制');
+      remaining-=bytes.length;
+      const subtype=stream.dict.lookupMaybe(name('Subtype'),PDFName);
+      files.push({name:label,mimeType:subtype?.decodeText()||'application/octet-stream',bytes,
+        sourceId:(page==null?'pdf-file-':'pdf-page-file-')+(files.length+1),
+        ...(page==null ? {documentAttachment:true} : {page,rect}),
+        ...(includeAnnotation && annotation ? {annotation} : {})});
+    } catch (error) {
+      throw objectFailure(page,'PDF 附件',label+' · '+error.message);
+    }
+  }
+  if (pageAnnotations) for (const [index,page] of pdf.getPages().entries()) {
+    const {x,y,width,height}=page.getMediaBox();
+    const rotation=(page.getRotation().angle%360+360)%360;
+    const toModel=(a,b)=>{
+      const u=a-x,v=b-y;
+      if (rotation===90) return [v,u];
+      if (rotation===180) return [width-u,v];
+      if (rotation===270) return [height-v,width-u];
+      return [u,height-v];
+    };
+    for (const ref of page.node.Annots()?.asArray()??[]) {
+      const annot=pdf.context.lookup(ref);
+      if (!(annot instanceof PDFDict) || lookup(annot,'Subtype')!==name('FileAttachment')) continue;
+      const box=lookup(annot,'Rect');
+      const coords=box instanceof PDFArray ? box.asArray().map(value=>pdf.context.lookup(value)) : [];
+      if (coords.length!==4 || coords.some(value=>!(value instanceof PDFNumber) || !Number.isFinite(value.asNumber()))) {
+        throw objectFailure(index+1,'PDF 附件','附件批注位置无效');
+      }
+      const [a,b,c,d]=coords.map(value=>value.asNumber());
+      const [u,v]=toModel(a,b), [w,z]=toModel(c,d);
+      readFile(lookup(annot,'FS'),null,index+1,[Math.min(u,w),Math.min(v,z),Math.max(u,w),Math.max(v,z)],annot);
+    }
+  }
+  while (pending.length) {
+    const node=pending.pop();
+    if (!(node instanceof PDFDict) || seen.has(node) || seen.size>=10000) {
+      throw objectFailure(null,'PDF 附件','附件名称树无效或过大');
+    }
+    seen.add(node);
+    const kids=lookup(node,'Kids'), entries=lookup(node,'Names');
+    if (kids instanceof PDFArray) {
+      if (pending.length+kids.size()>10000) throw objectFailure(null,'PDF 附件','附件名称树过大');
+      for (const child of kids.asArray().reverse()) pending.push(pdf.context.lookup(child));
+    }
+    if (!entries) continue;
+    if (!(entries instanceof PDFArray) || entries.size()%2 || files.length+entries.size()/2>10000) {
+      throw objectFailure(null,'PDF 附件','附件名称表无效或过大');
+    }
+    for (let index=0;index<entries.size();index+=2) {
+      const key=entries.lookup(index);
+      const spec=entries.lookup(index+1);
+      readFile(spec,key,null);
+    }
+  }
+  return files;
 }
 
 export async function readPdf(bytes) {
@@ -804,6 +897,7 @@ export async function makePdfWithLinkReport(model, pages = model.pageOrder, {ver
 }
 
 export function reusableOriginalPdf(model, pages = model.pageOrder) {
+  if (model.pdfNotebookAttachments?.length) return null;
   const original = model.pages[0]?.paper?.pdf;
   if (model.originalPdf && original &&
       model.pages[0].paper.originalBytes === model.originalPdf && pages.length === original.getPageCount() &&
@@ -828,14 +922,46 @@ function paperScale(page, source) {
 export function matchesPdfPaperGeometry(page, actual) {
   const source=page.paper.pdf.getPage(page.paper.index);
   if ((source.getRotation().angle-actual.getRotation().angle)%360!==0) return false;
-  // Template resizing uses pdf-lib's setSize rules instead of scaling the paper.
-  if (page.paper.preserveTemplateScale) return null;
-  const [sx,sy]=paperScale(page,source)??[1,1];
+  // Template resizing extends the page boxes without stretching the artwork.
+  const resize=page.paper.preserveTemplateScale;
+  const [sx,sy]=resize ? [1,1] : paperScale(page,source)??[1,1];
   return ['MediaBox','CropBox'].every(name=>{
     const before=source['get'+name](), after=actual['get'+name]();
+    if (resize) {
+      const media=source.getMediaBox();
+      if (['x','y','width','height'].every(key=>before[key]===media[key])) {
+        before.width=page.size[0];
+        before.height=page.size[1];
+      }
+    }
     return ['x','y','width','height'].every(key=>
       Math.abs(before[key]*(['x','width'].includes(key)?sx:sy)-after[key])<=0.02);
   });
+}
+
+function isolateFreeNotesTemplate(page) {
+  const name=PDFName.of;
+  const resources=page.node.Resources();
+  const colors=resources?.lookupMaybe(name('ColorSpace'),PDFDict);
+  const contents=page.node.Contents();
+  if (!(contents instanceof PDFRawStream) || page.node.has(name('Group')) ||
+      !colors?.entries().some(([,value])=>{
+        const space=page.doc.context.lookup(value);
+        return space instanceof PDFArray && space.get(0)===name('ICCBased');
+      })) return;
+  // FreeNotes composites these color-managed templates as an isolated form.
+  // Keep the source commands and resources below the editable ink.
+  const context=page.doc.context;
+  const {width,height}=page.getMediaBox();
+  const form=contents.dict.clone();
+  for (const [key,value] of context.obj({Type:'XObject',Subtype:'Form',
+    BBox:[0,0,width,height],Group:{S:'Transparency',CS:'DeviceRGB',I:true}}).entries()) {
+    form.set(key,value);
+  }
+  form.set(name('Resources'),resources);
+  const paper=context.register(PDFRawStream.of(form,contents.getContents()));
+  page.node.set(name('Resources'),context.obj({XObject:{Paper:paper}}));
+  page.node.set(name('Contents'),context.register(context.flateStream('q /Paper Do Q')));
 }
 
 export async function makePdf(model, pages = model.pageOrder, outputScale = 1, linkStats, pdfPageRecords) {
@@ -865,6 +991,7 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
       // Some native paper assets use a different unit size from their page.
       // Bring the artwork and page boxes into the same space as the objects.
       if (page.paper.preserveTemplateScale) {
+        isolateFreeNotesTemplate(output);
         output.setSize(...page.size);
       } else {
         const scale=paperScale(page,output);
@@ -1236,5 +1363,74 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
     outputs[i].node.addAnnot(pdf.context.register(annot));
   }
   if (pdfPageRecords) pdfPageRecords.push(...pdf.getPages().map(pdfPageRecord));
+  for (const file of model.pdfDocumentAttachments??[]) {
+    await pdf.attach(file.bytes,file.name,{mimeType:file.mimeType});
+  }
+  if (model.pdfNotebookAttachments?.length) {
+    const existing=readPdfDocumentAttachments(pdf,{pageAnnotations:true,includeAnnotation:true});
+    for (const file of model.pdfNotebookAttachments) {
+      if (file.documentAttachment) {
+        await pdf.attach(file.bytes,file.name,{mimeType:file.mimeType});
+        continue;
+      }
+      const page=outputs[file.page-1];
+      const [left,top,right,bottom]=file.rect;
+      const a=pagePoint(page,[left,top]), b=pagePoint(page,[right,bottom]);
+      const rect=[Math.min(a.x,b.x),Math.min(a.y,b.y),Math.max(a.x,b.x),Math.max(a.y,b.y)];
+      const original=file.originalPdfRect && {...file,rect:file.originalPdfRect};
+      const candidates=original ? existing.filter(item=>matchesPdfAttachment(item,original)) : [];
+      const match=candidates.length===1 ? existing.indexOf(candidates[0]) :
+        existing.findIndex(item=>matchesPdfAttachment(item,file));
+      if (match>=0) {
+        const [retained]=existing.splice(match,1);
+        if (!matchesPdfAttachment(retained,file)) retained.annotation.set(PDFName.of('Rect'),pdf.context.obj(rect));
+        continue;
+      }
+      const stream=pdf.context.register(pdf.context.flateStream(file.bytes,{Type:'EmbeddedFile',Subtype:PDFName.of(file.mimeType)}));
+      const filename=PDFHexString.fromText(file.name);
+      const spec=pdf.context.register(pdf.context.obj({Type:'Filespec',F:filename,UF:filename,EF:{F:stream,UF:stream}}));
+      const annotation=pdf.context.obj({Type:'Annot',Subtype:'FileAttachment',Name:'PushPin',FS:spec,
+        Rect:rect});
+      page.node.addAnnot(pdf.context.register(annotation));
+    }
+  }
+  if (model.pdfDocumentAttachments?.length || model.pdfNotebookAttachments?.some(file=>file.documentAttachment)) {
+    await pdf.flush();
+    normalizeEmbeddedFileNames(pdf);
+  }
   return pdf.save();
+}
+
+function normalizeEmbeddedFileNames(pdf) {
+  // The writer creates a flat name tree. Readers look up files by its unique,
+  // byte-sorted keys. Keep the original filename in each file specification.
+  const names=pdf.catalog.lookup(PDFName.of('Names'),PDFDict);
+  const tree=names.lookup(PDFName.of('EmbeddedFiles'),PDFDict);
+  const entries=tree.lookup(PDFName.of('Names'),PDFArray);
+  const reserved=new Set(), used=new Set(), nextSuffix=new Map(), pairs=[];
+  for (let i=0;i<entries.size();i+=2) reserved.add(entries.lookup(i).decodeText());
+  for (let i=0;i<entries.size();i+=2) {
+    const original=entries.lookup(i).decodeText();
+    let key=original;
+    if (used.has(key)) {
+      let suffix=nextSuffix.get(original)??2;
+      do {
+        key=original+' ('+suffix+')';
+        suffix++;
+      }
+      while (reserved.has(key) || used.has(key));
+      nextSuffix.set(original,suffix);
+    }
+    used.add(key);
+    const encoded=PDFHexString.fromText(key);
+    pairs.push({encoded,ref:entries.get(i+1),hex:encoded.asString()});
+  }
+  pairs.sort((a,b)=>a.hex<b.hex ? -1 : a.hex>b.hex ? 1 : 0);
+  tree.set(PDFName.of('Names'),pdf.context.obj(pairs.flatMap(({encoded,ref})=>[encoded,ref])));
+}
+
+export function matchesPdfAttachment(actual,expected) {
+  return actual.page===expected.page && actual.name===expected.name && actual.mimeType===expected.mimeType &&
+    sameBytes(actual.bytes,expected.bytes) && (!expected.rect ||
+      expected.rect.every((value,axis)=>Math.abs(value-actual.rect?.[axis])<=0.02));
 }

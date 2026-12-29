@@ -281,8 +281,24 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
   const coords=new TextEncoder().encode(JSON.stringify([{},
     {page:1,rect:{_jsonvalueType:'CGRect',x:10,y:20,w:100,h:12}}]));
   db.run('INSERT INTO ZMEDIA VALUES (?,?)',[key,writePlist({$objects:['$null',{'NS.data':coords}],$top:{root:new UID(1)}})]);
-  const coordinateFile=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',db.export()]])],'sample.marginpkg');
+  const coordinateRecords=db.export();
+  const coordinateFile=new File([zipStore([['sample.pdf',originalBytes],['notes.marginnotes',coordinateRecords]])],'sample.marginpkg');
   db.close();
+  const sameSize=await PDFDocument.load(originalBytes);
+  const otherPage=sameSize.getPage(1);
+  otherPage.setSize(200,300);
+  const ink=sameSize.context.register(sameSize.context.obj({Type:'Annot',Subtype:'Ink',
+    Rect:[10,10,50,50],InkList:[[15,15,45,45]],C:[0,0,1],BS:{W:2}}));
+  otherPage.node.set(PDFName.of('Annots'),sameSize.context.obj([ink]));
+  const sameSizeBytes=await sameSize.save();
+  const sameSizeArchive=new Map([['sample.pdf',sameSizeBytes],['notes.marginnotes',coordinateRecords]]);
+  const working=await importMarginNote(sameSizeArchive,'same-size',{editable:true,linkedPdf:true,collectAppearanceIssues:true});
+  assert.ok(working.pages[1].annotations.some(item=>item.kind==='stroke'));
+  const sameSizeFile=new File([zipStore([...sameSizeArchive])],'same-size.marginpkg');
+  const swapped=await PDFDocument.create();
+  for(const page of await swapped.copyPages(await PDFDocument.load(sameSizeBytes),[1,0])) swapped.addPage(page);
+  await assert.rejects(convert(sameSizeFile,'goodnotes',{appearancePdf:new Blob([await swapped.save()])}),error=>
+    error.objectIssue?.page===1 && /原笔记第 2 页的底图相同.*核对页序/.test(error.message));
   await assert.rejects(convert(coordinateFile,'goodnotes'),error=>{
     assert.deepEqual(error.report.failureObjects.map(({page})=>page),[1]);
     return true;

@@ -487,7 +487,7 @@ async function goodNotesAppearance(model, appearancePdf) {
     for (const {page,index,objects} of rows) {
       currentPage=index+1;
       if (await sameNotebookPaper(page,pdf,index,{ignoreLinkAnnotations:true})) throw Error('提供的 PDF 对应页与原底图相同');
-      await checkPaperOrder(index);
+      const backgroundOrderCheck=await checkPaperOrder(index);
       const reference=pdf.getPage(index);
       // The supplied PDF was loaded for this conversion. Keep its page references
       // intact so the background writer can resolve destinations across pages.
@@ -496,7 +496,7 @@ async function goodNotesAppearance(model, appearancePdf) {
       if (isBlankPdfContent(reference)) throw Error('提供的 PDF 对应页没有绘制内容');
       outputPages[index]={...sheet(page.size,{pdf,index}),links:page.links,
         ...(page.paper ? {linkSource:page.paper} : {})};
-      appearancePages.push({page:currentPage,objects,foldedAnnotationCount,flattenedObjects:page.annotations.length});
+      appearancePages.push({page:currentPage,objects,backgroundOrderCheck,foldedAnnotationCount,flattenedObjects:page.annotations.length});
     }
     const changed=new Set(rows.map(row=>row.index));
     const pdfLinkTargetPagesAdded=[];

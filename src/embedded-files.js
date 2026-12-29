@@ -21,7 +21,10 @@ export function readEmbeddedFiles(model,files,root,label) {
     const bytes=files.get(root+row.path);
     if(!bytes?.length) throw Error(label+'附件资源缺失 '+row.path);
     const item={page:row.page,sourceId:row.sourceId??null,name:row.name||'附件',
-      mimeType:row.mimeType||'application/octet-stream',bytes,rect,archivePath:row.path};
+      mimeType:row.mimeType||'application/octet-stream',bytes,rect,archivePath:row.path,
+      ...(row.documentAttachment===true ? {documentAttachment:true} : {}),
+      ...(Array.isArray(row.originalPdfRect) && row.originalPdfRect.length===4 && row.originalPdfRect.every(Number.isFinite)
+        ? {originalPdfRect:row.originalPdfRect} : {})};
     model.embeddedFiles.push(item);
     (model.pages[row.page-1].embeddedFiles??=[]).push(item);
   }
@@ -40,7 +43,9 @@ export function writeEmbeddedFiles(model,include) {
       const name=item.name||'附件',path='Attachments/'+uuid()+'_'+name.replace(/[\\/:*?"<>|\x00-\x1f]/g,'_');
       include(path,item.bytes);
       rows.push({page:index+1,sourceId:item.sourceId??null,name,mimeType:item.mimeType||'application/octet-stream',
-        rect:item.rect??[0,0,36,36],path});
+        rect:item.rect??[0,0,36,36],path,
+        ...(item.documentAttachment ? {documentAttachment:true} : {}),
+        ...(item.originalPdfRect ? {originalPdfRect:item.originalPdfRect} : {})});
       Object.assign(trace,{status:'exported',targetFile:path,archivePath:path,clientVisible:'unverified',pageAssociationPreserved:true});
     }
   }
