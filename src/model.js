@@ -120,16 +120,32 @@ export function displayPaths(ink) {
     const length = Math.hypot(dx,dy);
     if (length > 0) {
       const offset = ink.parallelSpacing / (2 * length);
+      const strokeWidth=ink.parallelStrokeWidth ?? Math.min(ink.width/3,ink.parallelSpacing/3);
       return [-offset,offset].map(side => ({...ink,parallelSpacing:undefined,
         points:ink.points.map(([px,py]) => [px-dy*side,py+dx*side]),
-        width:Math.min(ink.width/3,ink.parallelSpacing/3),
+        width:strokeWidth,
       }));
     }
+  }
+  // NoteDesk-encoded markers have a fixed offset even at tapered tips.
+  // Applying the generic 1.5 multiplier here would widen the tips on re-export.
+  if (ink.sourceHighlighter==='freenotes' && ink.starMarkerScale>0) {
+    const decode=diameter=>Math.max(0,2*diameter-4/ink.starMarkerScale);
+    const width=decode(ink.width);
+    if (width>0) return [{...ink,width,sourceHighlighter:undefined,starMarkerScale:undefined,
+      widthFactors:ink.widthFactors?.map(factor=>decode(ink.width*factor)/width)}];
   }
   // FreeNotes' highlighter paints wider than the stored diameter. Calibrated
   // against the original and the corresponding stroke in the destination app.
   const width = ink.displayWidth ?? (ink.sourceHighlighter === 'freenotes' ? ink.width*1.5 : ink.width);
   return [width===ink.width ? ink : {...ink,width,sourceHighlighter:undefined}];
+}
+
+// StarNote stores snapped highlighter lines as type 40 geometry.
+export function starUnderlayMarker(item) {
+  return item.kind==='stroke' && item.behindContent && !item.shadow && !item.tapePattern &&
+    (item.sourceType===15 && item.highlighter && item.blend ||
+      item.sourceType===40 && item.starGeometry==='line');
 }
 
 export function paintBounds(item) {

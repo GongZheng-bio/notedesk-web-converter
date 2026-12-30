@@ -4,7 +4,7 @@ import {vectorImage} from './starnote-svg.js';
 import {unzip,jsonValue} from './archive.js';
 import {Wire} from './wire.js';
 import {freeNotesInkIndexPath,restoreFreeNotesStandardWidths,documentModel,sheet,stroke,hexColor,objectFailure} from './model.js';
-import {drawFeatures} from './starnote-geometry.js';
+import {drawFeatures,starGeometryAppearance} from './starnote-geometry.js';
 import {PDFDocument,rgb} from './vendor/pdf-lib.mjs';
 import {imageSize} from './image-size.js';
 import {pageSize,readPdf} from './pdf.js';
@@ -264,38 +264,21 @@ async function addObject(row,page,files,root,points,warnings) {
     if(collection.features.length===1 && target.length===start+1 &&
         !collection.features[0].properties?.lineStyle?.dashLineIntervals?.length) {
       target[start].starGeometry=collection.universalShapeType;
-      const feature=collection.features[0];
-      const snappedMarker=collection.version===2 && collection.universalShapeType==='line' &&
-          feature.geometry?.type==='LineString' && feature.geometry.coordinates?.length===2 &&
-          props.KEY_NEW_SUB_SHAPE_TYPE===15 && props.KEY_SHAPE_VERSION===2;
-      const roundedRectangle=collection.version===4 && collection.universalShapeType==='round_rectangle' &&
-          feature.geometry?.type==='MultiPoint';
-      const curve=collection.universalShapeType==='curve' &&
-          (feature.properties?.subType || feature.geometry?.type)==='Curve' &&
-          feature.geometry?.coordinates?.length===3 && target[start].points.length===65;
-      const straightLine=collection.universalShapeType==='line' &&
-          feature.geometry?.type==='LineString' && target[start].points.length===2;
-      const oval=['oval','circle'].includes(collection.universalShapeType) && feature.geometry?.type==='MultiPoint' &&
-          ['Oval','Circle'].includes(feature.properties?.subType) && target[start].points.length===73;
-      if ((snappedMarker || roundedRectangle || curve || straightLine || oval) && !row.text(13) && !row.data(14).length &&
-          ['audioMarkList','audioDataSetList','audioInfoList','textContent'].every(key=>!data[key]?.length)) {
-        target[start].starNativeGeometry={color,diameter:row.num(5,1),
-          fields:[7,8,9,11,17,20,24].flatMap(key=>row.data(key).length ? [[key,row.data(key)]] : [])};
-      }
     }
-    // The fill and sampled dashes belong to one native rounded rectangle.
-    const feature=collection.features[0];
-    if (collection.version===4 && collection.universalShapeType==='round_rectangle' &&
-        collection.features.length===1 && feature.geometry?.type==='MultiPoint' &&
-        feature.properties?.subType==='RoundRectangle' && feature.properties.lineStyle?.dashLineIntervals?.length &&
-        target.length>start+1 && target[start].kind==='shape' && !row.text(13) && !row.data(14).length &&
-        ['audioMarkList','audioDataSetList','audioInfoList','textContent'].every(key=>!data[key]?.length)) {
-      const native={color,diameter:row.num(5,1),
-        fields:[7,8,9,11,17,20,24].flatMap(key=>row.data(key).length ? [[key,row.data(key)]] : [])};
+    // The projected paths of a solid, its hidden edges, arrowheads and fills
+    // share one editable feature collection. Never copy links to other records.
+    const standalone=target.length>start && !row.text(13) && !row.data(14).length && !row.data(26).length &&
+      [19,21].every(key=>!row.data(key).length || /^\s*\[\s*\]\s*$/.test(row.text(key))) &&
+      ['audioMarkList','audioDataSetList','audioInfoList','textContent'].every(key=>!data[key]?.length);
+    if (standalone) {
       const members=target.slice(start);
+      const native={color,diameter:row.num(5,1),shapeType:collection.universalShapeType,
+        fields:[7,8,9,11,17,20,24].flatMap(key=>row.data(key).length ? [[key,row.data(key)]] : []),
+        appearances:members.map(starGeometryAppearance)};
+      if (members.length===1) members[0].starNativeGeometry=native;
       for (const [index,item] of members.entries()) item.starGeometryPart={native,index,count:members.length};
     }
-    warnings.add('部分几何图形按笔迹路径重建，曲线、箭头和虚线可能有差异');
+    if (!standalone) warnings.add('部分几何图形按笔迹路径重建，曲线、箭头和虚线可能有差异');
   } else if ([2,5,15,39,46,47,49].includes(type)) {
     const pointBytes=points.get(row.text(16))?.get(row.text(1));
     if (!pointBytes || pointBytes.length<=4) throw Error('StarNote 缺少笔迹点');

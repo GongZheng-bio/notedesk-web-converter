@@ -1,3 +1,4 @@
+import {starGeometryAppearance} from './starnote-geometry.js';
 import {concat,jsonBytes,zipCompact,zipStore} from './archive.js';
 import {field,uuid} from './wire.js';
 import {freeNotesInkIndexPath,hasFreeNotesStandardWidth,styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sampledEllipse,sheet} from './model.js';
@@ -209,13 +210,13 @@ function ellipseRecord(item,id,page,time) {
   return geometryRecord(collection,width,rgba,box,id,page,time,circle?{}:{KEY_NEW_SUB_SHAPE_TYPE:5,KEY_SHAPE_VERSION:2});
 }
 
-function shapeRecord(item,id,page,time,sourceFormat,key) {
-  if (sourceFormat==='starnote' && item.starNativeGeometry) {
-    const {color,diameter,fields}=item.starNativeGeometry;
-    return message(1,field(1,id),field(2,time),field(3,time),field(4,color>>>0),field(5,diameter,5),
-      field(12,40),field(16,key),field(18,page),json(19,[]),json(21,[]),
-      ...fields.map(([number,bytes])=>field(number,bytes)),field(27,0xffffffffffffffffn));
-  }
+function nativeGeometryRecord({color,diameter,fields},id,page,time,key) {
+  return message(1,field(1,id),field(2,time),field(3,time),field(4,color>>>0),field(5,diameter,5),
+    field(12,40),field(16,key),field(18,page),json(19,[]),json(21,[]),
+    ...fields.map(([number,bytes])=>field(number,bytes)),field(27,0xffffffffffffffffn));
+}
+
+function shapeRecord(item,id,page,time) {
   if (item.kind==='shape' && ['ellipse','circle'].includes(item.shapeType)) return ellipseRecord(item,id,page,time);
   if (item.kind!=='shape' || item.shapeType!=='line') return polygonRecord(item,id,page,time);
   const {points,width,color,opacity=1}=item;
@@ -474,10 +475,13 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
   const geometryGroups=new Map();
   if (sourceFormat==='starnote') for (const [i,item] of page.annotations.entries()) {
     const part=item.starGeometryPart;
-    if (part?.index!==0) continue;
+    if (part?.index!==0 || part.native.appearances.length!==part.count) continue;
     const members=page.annotations.slice(i,i+part.count);
     if (members.length===part.count && members.every((member,index)=>
-      member.starGeometryPart?.native===part.native && member.starGeometryPart.index===index)) {
+      member.starGeometryPart?.native===part.native && member.starGeometryPart.index===index &&
+      member.sourceId===item.sourceId && member.sourceType===40 && !member.sourceGroup &&
+      !!member.behindContent===!!item.behindContent &&
+      starGeometryAppearance(member)===part.native.appearances[index])) {
       for (const [index] of members.entries()) geometryGroups.set(i+index,i);
     }
   }
@@ -485,7 +489,7 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
   for (const [i,item] of page.annotations.entries()) {
     if (geometryGroups.has(i) || !canDrawOnPdf(item) || canEncodeInk(item,sourceFormat) || (item.kind==='text' && canEncodeText(item)) ||
         (item.kind==='image' && pictureExtension(item) && canEncodePicture(item))) continue;
-    if (!shapeRecord(item,'','',0,sourceFormat,'')) {
+    if (!shapeRecord(item,'','',0)) {
       requiresPdf.add(i);
     }
   }
@@ -494,26 +498,33 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
   const pdfIndices=new Set(), pdfBounds=[], layerFallbacks=new Map();
   let comparisons=0;
   for (let position=paintingOrder.length-1;position>=0;position--) {
-    const i=paintingOrder[position];
-    if (!requiresPdf.has(i) && !pdfBounds.length) continue;
-    const item=page.annotations[i], bounds=starPaintBounds(item);
-    if (!requiresPdf.has(i)) {
-      const later=pdfBounds.find(entry=>
-        ++comparisons>100000 || bounds.some(box=>entry.bounds.some(other=>mayOverlap(box,other))));
-      if (!later) continue;
-      layerFallbacks.set(i,comparisons>100000 ? {comparisonLimitReached:true} : {overlappingModelObject:later.index+1});
+    const last=paintingOrder[position];
+    const first=geometryGroups.get(last)??last;
+    // Members are contiguous in painting order. If one edge must stay below
+    // later PDF content, flatten the whole feature without duplicating it.
+    position-=last-first;
+    if (!requiresPdf.has(last) && !pdfBounds.length) continue;
+    const members=[];
+    let later;
+    for (let i=last;i>=first;i--) {
+      const bounds=starPaintBounds(page.annotations[i]);
+      members.push({index:i,bounds});
+      if (!requiresPdf.has(last) && !later) {
+        later=pdfBounds.find(entry=>
+          ++comparisons>100000 || bounds.some(box=>entry.bounds.some(other=>mayOverlap(box,other))));
+      }
     }
-    if (!canDrawOnPdf(item)) {
-      const failure=exportObjectFailure(pageNumber,item,i,'无法在合入 PDF 底图时保留此对象的外观或层级');
-      Object.assign(failure.objectIssue,layerFallbacks.get(i));
-      throw failure;
-    }
-    pdfIndices.add(i);
-    pdfBounds.push({index:i,bounds});
-  }
-  for (const [index,start] of geometryGroups) {
-    if (pdfIndices.has(index)!==pdfIndices.has(start)) {
-      throw exportObjectFailure(pageNumber,page.annotations[start],start,'无法在保留层级的同时完整导出原生填充和虚线轮廓');
+    if (!requiresPdf.has(last) && !later) continue;
+    for (const member of members) {
+      const i=member.index, item=page.annotations[i];
+      if (later) layerFallbacks.set(i,comparisons>100000 ? {comparisonLimitReached:true} : {overlappingModelObject:later.index+1});
+      if (!canDrawOnPdf(item)) {
+        const failure=exportObjectFailure(pageNumber,item,i,'无法在合入 PDF 底图时保留此对象的外观或层级');
+        Object.assign(failure.objectIssue,layerFallbacks.get(i));
+        throw failure;
+      }
+      pdfIndices.add(i);
+      pdfBounds.push(member);
     }
   }
   return {order:[...pdfIndices].reverse(), indices:pdfIndices, required:requiresPdf,layerFallbacks,geometryGroups};
@@ -812,8 +823,9 @@ export async function exportStarNote(model, {appearancePdf}={}) {
         if (geometryStart===i) {
           const targetObjectId=identifier();
           geometryIds.set(i,targetObjectId);
-          rows.push(shapeRecord({...ink,starNativeGeometry:ink.starGeometryPart.native},targetObjectId,id,stamp,model.sourceFormat,key));
-          trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'shape',starGeometryParts:ink.starGeometryPart.count});
+          rows.push(nativeGeometryRecord(ink.starGeometryPart.native,targetObjectId,id,stamp,key));
+          trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'shape',starGeometryParts:ink.starGeometryPart.count,
+            nativeGeometryType:ink.starGeometryPart.native.shapeType});
           nativeShapes++;
         } else {
           trace.method='native-shape-component';
@@ -868,7 +880,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       }
       if (ink.kind==='shape' || ink.starGeometry) {
         const targetObjectId=identifier();
-        const row=shapeRecord(ink,targetObjectId,id,stamp,model.sourceFormat,key);
+        const row=shapeRecord(ink,targetObjectId,id,stamp);
         if (row) {
           rows.push(row);
           trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'shape'});

@@ -1,3 +1,12 @@
+// Source feature bytes are reusable only while every painted member is
+// unchanged. Keep the comparison independent of archive IDs and page order.
+export function starGeometryAppearance(item) {
+  return JSON.stringify([item.kind,item.starGeometry,item.shapeType,item.points,item.path,
+    item.closed,item.width,item.widthFactors,item.line,item.dashPattern,item.dashPhase,
+    item.color,item.opacity,item.fill,item.fillOpacity,item.behindContent,item.blend,
+    item.shadow,item.brush,item.highlighter,item.tapePattern,item.displayWidth,item.parallelSpacing]);
+}
+
 // StarNote stores feature coordinates before the object's affine transform.
 const samples = (n, fn) => Array.from({length:n+1}, (_,i)=>fn(i/n));
 // Resolve StarNote's explicit dash lengths before the affine transform so

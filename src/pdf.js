@@ -2,7 +2,7 @@ import {tapePaths} from './starnote-ink.js';
 import {crc32} from './archive.js';
 import {jpeg2000Size} from './image-size.js';
 import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
-import {canvasTextFont,drawRichText} from './text-render.js';
+import {drawRichText} from './text-render.js';
 import {drawEllipsePath,moveTo,lineTo,stroke as strokePath,setLineCap,setLineJoin,LineJoinStyle,clip,endPath,rectangle,closePath,fillAndStroke,setFillingColor,setStrokingColor,setLineWidth,setGraphicsState,PDFContentStream} from './vendor/pdf-lib.mjs';
 import {PDFDocument, PDFPage, PDFObjectCopier, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFNumber, PDFNull, PDFOperator, PDFRawStream, PDFRef, rgb, LineCapStyle, degrees, StandardFonts, decodePDFRawStream, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject} from './vendor/pdf-lib.mjs';
 
@@ -1335,13 +1335,16 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
             continue;
           }
           if (ink.kind==='shape') {
-            // Use the same outline as freehand ink for an unfilled native rectangle.
-            // PDF viewers can snap thin stroked rectangles to the pixel grid.
-            if (ink.notabilityShape && ['rectangle','square'].includes(ink.shapeType) &&
-                ink.closed && !ink.path && ink.line==='solid' && ink.width>0 &&
+            // Stroked PDF hairlines can snap to a pixel grid. Keep the same
+            // geometric outline as ink when a native table line is read back.
+            const rectangleOutline=ink.closed && ['rectangle','square'].includes(ink.shapeType);
+            const thinLine=ink.shapeType==='line' && ink.points?.length===2 && ink.width<1;
+            if (ink.notabilityShape && (rectangleOutline || thinLine) &&
+                !ink.path && ink.line==='solid' && ink.width>0 &&
                 ink.opacity===1 && !ink.fillOpacity && ink.reviewPattern===undefined) {
               const scale=Math.min(display[0]/page.size[0],display[1]/page.size[1]);
-              output.pushOperators(inkPath([...ink.points,ink.points[0]],point,()=>ink.width*scale/2,rgbHex(ink.color)));
+              const outline=rectangleOutline ? [...ink.points,ink.points[0]] : ink.points;
+              output.pushOperators(inkPath(outline,point,()=>ink.width*scale/2,rgbHex(ink.color)));
               continue;
             }
             const points=ink.points.map(point);
@@ -1434,7 +1437,6 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
               }
               if (!ink.text) continue;
               const highlighted=Boolean(ink.highlightColor || ink.runs?.some(run=>run.highlightColor));
-              const richText=highlighted || ink.runs?.length || ink.lineHeight>0;
               if (typeof OffscreenCanvas !== 'undefined') {
                 const canvas=new OffscreenCanvas(1,1), ctx=canvas.getContext('2d');
                 const textWidth=right-left, textHeight=bottom-top;
@@ -1449,7 +1451,6 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
                 ctx.scale(scale,scale);
                 ctx.textBaseline='alphabetic';
                 ctx.fillStyle=color;
-                const paragraphs=ink.text.replaceAll('\r','').split('\n');
                 if (glyph) {
                   // The source rectangle measures the glyph itself, including very flat marks like 一.
                   const face=String(ink.fontKey??'').replace(/[^\p{L}\p{N} _-]/gu,'');
@@ -1461,46 +1462,15 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
                   if (!(gw>0 && gh>0)) throw Error('无法测量手写识别文字');
                   ctx.setTransform((canvas.width-1)/gw,0,0,(canvas.height-1)/gh,.5,.5);
                   ctx.fillText(ink.text,metrics.actualBoundingBoxLeft,metrics.actualBoundingBoxAscent);
-                } else if(richText) {
-                  drawRichText(ctx,ink,textWidth,textHeight);
                 } else {
-                  function wrap(fontSize) {
-                    ctx.font=canvasTextFont(ink,fontSize);
-                    const lines=[];
-                    for (const paragraph of paragraphs) {
-                      let line='';
-                      for (const ch of paragraph) {
-                        if (line && ctx.measureText(line+ch).width>textWidth) {
-                          lines.push(line.trimEnd());
-                          line='';
-                        }
-                        line+=ch;
-                      }
-                      lines.push(line.trimEnd());
-                    }
-                    return lines;
-                  }
-                  let fontSize=Math.min(size,textHeight), lines=wrap(fontSize);
-                  for (let attempt=0; attempt<20 && lines.length*fontSize*1.18>textHeight; attempt++) {
-                    fontSize*=0.88;
-                    lines=wrap(fontSize);
-                  }
-                  const stride=Math.min(fontSize*1.18,textHeight/lines.length);
-                  ctx.textAlign=['center','right'].includes(ink.align)?ink.align:'left';
-                  const anchor=ctx.textAlign==='center'?textWidth/2:ctx.textAlign==='right'?textWidth:0;
-                  lines.forEach((line,i)=>{
-                    const baseline=stride*i+Math.min(fontSize,stride)*0.82;
-                    ctx.fillText(line,anchor,baseline,textWidth);
-                    const length=Math.min(textWidth,ctx.measureText(line).width);
-                    const start=anchor*(1-length/textWidth);
-                    if(ink.underline) ctx.fillRect(start,baseline+fontSize*0.07,length,fontSize*0.055);
-                    if(ink.strikethrough) ctx.fillRect(start,baseline-fontSize*0.3,length,fontSize*0.055);
-                  });
+                  // A native editor can coalesce equivalent style runs on save.
+                  // Keep the same wrapping, baseline and opacity in either case.
+                  drawRichText(ctx,ink,textWidth,textHeight);
                 }
                 const image=await pdf.embedPng(await (await canvas.convertToBlob()).arrayBuffer());
                 await image.embed();
                 output.drawImage(image,{...position([left,bottom]),width:textWidth*dx,height:textHeight*dy,rotate,
-                  opacity:!glyph && richText ? 1 : ink.opacity??1});
+                  opacity:glyph ? ink.opacity??1 : 1});
               } else {
                 if (highlighted) throw Error('此环境无法绘制文字高亮，需要支持 OffscreenCanvas 的浏览器');
                 const font=await pdf.embedFont(StandardFonts.Helvetica);

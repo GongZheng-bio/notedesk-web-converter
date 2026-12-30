@@ -95,3 +95,27 @@ test('RTF retains supplementary Unicode and explicit style resets',()=>{
   assert.equal(rtf.runs[0].bold,false);assert.equal(rtf.runs[0].underline,false);
   assert.equal(rtf.runs[0].fontKey,'第二字体');
 });
+
+test('PDF layout resolves common Apple font names and embedded face traits',()=>{
+  for (const [fontKey,prefix] of [
+    ['HelveticaNeue-Medium','500 18px "Helvetica Neue"'],
+    ['Helvetica-BoldOblique','italic bold 18px "Helvetica"'],
+    ['Arial-BoldItalicMT','italic bold 18px "Arial"'],
+    ['TimesNewRomanPSMT','18px "Times New Roman"'],
+    ['CourierNewPS-ItalicMT','italic 18px "Courier New"'],
+    ['AppleColorEmoji','18px "Apple Color Emoji"'],
+    ['ELEYANG-Spring-Regular','18px "ELEYANG-Spring-Regular"'],
+  ]) assert.ok(canvasTextFont({fontKey},18).startsWith(prefix),fontKey);
+});
+
+test('equivalent adjacent styles keep shaping pairs together and fit narrow glyphs',()=>{
+  const ctx=context();
+  drawRichText(ctx,{...base,text:'AV',runs:[
+    {start:0,end:1,fontSize:16},{start:1,end:2,fontSize:16},
+  ]},32,30);
+  assert.deepEqual(ctx.drawn.map(item=>item.text),['AV']);
+  const narrow=context();
+  drawRichText(narrow,{...base,text:'甲',align:'center'},4,30);
+  assert.ok(narrow.drawn[0].x>=0);
+  assert.ok(narrow.measureText('甲').width<=4);
+});

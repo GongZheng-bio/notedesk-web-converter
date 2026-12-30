@@ -5,7 +5,7 @@ import {imageSize} from './image-size.js';
 import {frame, keyedValues} from './objects.js';
 import {concat, crc32, zipCompact} from './archive.js';
 import {PlistObjectTable, readPlist, writePlist, PlistReal, UID} from './plist.js';
-import {objectFailure,recordInkChange,displayPaths,documentModel,sheet,stroke,hexColor,paintBounds,paintBoundsIndex} from './model.js';
+import {objectFailure,recordInkChange,displayPaths,documentModel,sheet,stroke,hexColor,starUnderlayMarker,paintBounds,paintBoundsIndex} from './model.js';
 import {readNotabilitySession} from './note-kind.js';
 import {makePdfWithLinkReport, readPdf, pageSize, originalPdfForPages, sameBytes} from './pdf.js';
 import {uuid, empty} from './wire.js';
@@ -92,6 +92,48 @@ function shapeAppearance(item) {
     item.rotation,item.blend,item.shadow,item.widthFactors]);
 }
 
+function notabilityGroupAppearance(item) {
+  return JSON.stringify([shapeAppearance(item),item.notabilityCurveStyle,item.brush,item.highlighter,
+    item.tapePattern,item.dashPattern,item.dashPhase,item.parallelSpacing,item.behindContent]);
+}
+
+// Native group children often have no UUID. Their position inside the combined
+// drawing order identifies them without modifying the archived child objects.
+const groupMemberId=(index,member)=>'ink-group/'+index+'/'+member;
+function encodeGroup(native,index,top) {
+  const record=readPlist(native.bytes,{preserveReals:true});
+  const dy=top-native.top;
+  if (dy!==0) {
+    const group=record.inkGroup;
+    const transform=(group.transform??[1,0,0,1,0,0]).slice();
+    const y=transform[5] instanceof PlistReal ? transform[5].value : transform[5];
+    transform[5]=new PlistReal(y+dy);
+    record.inkGroup={...group,transform};
+  }
+  return writePlist({...record,index});
+}
+
+export function sameNotabilityGroup(before,after) {
+  return before.scale===after.scale && before.width===after.width &&
+    sameBytes(encodeGroup(before,after.index,after.top),encodeGroup(after,after.index,after.top));
+}
+
+export function sameNotabilityGroupMember(before,after) {
+  if (notabilityGroupAppearance(before)===notabilityGroupAppearance(after)) return true;
+  // Translating the group in document coordinates introduces double-precision
+  // rounding when subtracting the new page origin. All paint attributes stay exact.
+  const snap=(left,right)=>{
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length!==right.length) return right;
+    return right.map((point,i)=>Array.isArray(point)?snap(left[i],point):
+      typeof point==='number' && Math.abs(point-left[i])<1e-8 ? left[i] : point);
+  };
+  const path=(left,right)=>left?.length===right?.length ? right?.map((segment,i)=>({...segment,
+    points:snap(left[i]?.points,segment.points)})) : right;
+  return notabilityGroupAppearance(before)===notabilityGroupAppearance({...after,
+    points:snap(before.points,after.points),path:path(before.path,after.path),
+    centerPath:path(before.centerPath,after.centerPath)});
+}
+
 function relocateShape(original, top, scale) {
   const {record}=original;
   const factor=original.scale/scale;
@@ -162,7 +204,7 @@ function appendCurve(samples,diameters,a,b,c,d,leftWidth,rightWidth,depth=0) {
   appendCurve(samples,diameters,center,right,cd,d,diameter,rightWidth,depth+1);
 }
 
-export async function importNotability(files, name) {
+export async function importNotability(files, name, {collectGroupFailures=false,keepCurveControls=false}={}) {
   const keys = [...files.keys()].filter(path => !path.startsWith('__MACOSX/') && /(^|\/)session\.plist$/i.test(path));
   if(keys.length!==1) throw Error('Notability 会话文件缺失或重复');
   const key=keys[0], root=key.slice(0,-'session.plist'.length);
@@ -392,6 +434,13 @@ export async function importNotability(files, name) {
     const y=i*height/36,{page,scale,top}=metrics(y);
     pages[page].annotations.push({...textLayout,text,fontSize:16*scale,rect:frame(24*scale,(y-top)*scale,(width-48)*scale,height/36*scale)});
   }
+  const inkGroups=[], activeGroups=[], groupFailures=[];
+  let inkCount=0;
+  function appendInk(page,item) {
+    pages[page].annotations.push(item);
+    inkCount++;
+    for (const group of activeGroups) group.members.push({page:page+1,modelObject:pages[page].annotations.length,kind:item.kind});
+  }
   let tapeCount = 0;
   const ink=dict(dict(rich['Handwriting Overlay']).SpatialHash);
   const decodeMeta = raw => raw instanceof Uint8Array ? (raw.length ? readPlist(raw) : {}) : raw ?? {};
@@ -423,24 +472,68 @@ export async function importNotability(files, name) {
     const mapped=([x,y])=>[a*x+c*y+tx,b*x+d*y+ty];
     const thickness=Math.sqrt(Math.abs(a*d-b*c));
     const groups=new Map();
-    const container=resolve(ink.groupsArrays);
-    for(const raw of (Array.isArray(container)?container:resolve(container?.['NS.objects'])??[])) {
-      const group=decodeMeta(resolve(raw));
-      if(!Number.isInteger(group.index)||group.index<0||!group.inkGroup) throw Error('笔迹组索引无效');
-      if(!groups.has(group.index)) groups.set(group.index,[]);
-      groups.get(group.index).push(group.inkGroup);
+    try {
+      const container=resolve(ink.groupsArrays);
+      const entries=Array.isArray(container)?container:resolve(container?.['NS.objects']);
+      if (container && !Array.isArray(entries)) throw Error('无法解析笔迹组列表');
+      for (const raw of entries??[]) {
+        const bytes=resolve(raw), group=decodeMeta(bytes);
+        if (!Number.isInteger(group.index)||group.index<0||!group.inkGroup) throw Error('笔迹组索引无效');
+        if (!groups.has(group.index)) groups.set(group.index,[]);
+        groups.get(group.index).push({group:group.inkGroup,index:group.index,bytes});
+      }
+    } catch (error) {
+      const failure=objectFailure(pdfLayout && pages.length===1 ? 1 : null,'Notability 笔迹组',error.message);
+      if (!collectGroupFailures || !pdfLayout || depth>0) throw failure;
+      groupFailures.push(failure.objectIssue);
     }
-    function addGroup(group) {
+    function addGroup({group,index,bytes}) {
+      const children=group.inkGroupObjects;
+      const trace={group:inkGroups.length+1,depth:depth+1,childCount:children?.length,members:[],
+        groupingPreserved:false,clientEditing:'not-tested'};
+      inkGroups.push(trace);
+      activeGroups.push(trace);
+      try {
+        if (!Array.isArray(children) || !children.length) throw Error('缺少笔迹组成员');
+        readMembers(group);
+        const first=trace.members[0];
+        if (depth===0 && groups.get(index)?.length===1 && bytes instanceof Uint8Array && !group.isCustomSticker &&
+            (group.eventID==null || group.eventID===4294967295) && trace.members.length===children.length &&
+            trace.members.every((m,i)=>m.page===first.page && m.modelObject===first.modelObject+i)) {
+          const page=pages[first.page-1];
+          const items=page.annotations.slice(first.modelObject-1,first.modelObject-1+children.length);
+          const native={bytes,index,width,scale:page.size[0]/width,
+            top:pdfLayout?offsets[first.page-1]:(first.page-1)*height,signatures:items.map(notabilityGroupAppearance)};
+          for (const [i,item] of items.entries()) {
+            item.notabilityGroupPart={native,member:i};
+            item.targetObjectId=groupMemberId(index,i);
+          }
+        }
+      } catch (error) {
+        const failure=error.objectIssue ? error : objectFailure(pdfLayout && pages.length===1 ? 1 : null,
+          'Notability 笔迹组','第 '+trace.group+' 组：'+error.message);
+        // Blank notebooks can grow beyond their layout. Only a fixed PDF layout
+        // provides a complete set of pages when a child has no coordinates.
+        if (!collectGroupFailures || !pdfLayout || depth>0) throw failure;
+        trace.incomplete=true;
+        groupFailures.push({...failure.objectIssue,group:trace.group});
+      } finally {
+        activeGroups.pop();
+      }
+    }
+    function readMembers(group) {
       const [e,f,g,h,u,v]=group.transform??[1,0,0,1,0,0];
       const combined=[a*e+c*f,b*e+d*f,a*g+c*h,b*g+d*h,a*u+c*v+tx,b*u+d*v+ty];
       if(!combined.every(n=>Math.abs(n)<1e12)) throw Error('笔迹组坐标无效');
-      for(const child of group.inkGroupObjects??[]) {
+      for(const [index,child] of group.inkGroupObjects.entries()) {
+        const before=inkCount;
         if(child.type===1) {
           const nested=keyedValues(child.object instanceof Uint8Array?child.object:Uint8Array.from(child.object));
           readInk(nested.value(nested.root.SpatialHash)??nested.root,nested.value,combined,depth+1);
         } else if(child.type===2) {
           readInk({shapes:child.object},v=>v,combined,depth+1);
-        } else throw Error('不支持的笔迹组对象');
+        } else throw Error('不支持的笔迹组对象 '+child.type);
+        if (inkCount===before) throw Error('第 '+(index+1)+' 个成员未解析出任何笔迹或图形');
       }
     }
     const paint = (raw,fallback) => {
@@ -515,7 +608,7 @@ export async function importNotability(files, name) {
         item.notabilityShape={kind,record:original,top,scale,width,signature:shapeAppearance(item),
           bounds:[...place([x,y]),...place([x+w,y+h])]};
       }
-      pages[page].annotations.push(item);
+      appendInk(page,item);
     }
     const flushShapes = order => {
       for (const item of slots.get(order)??[]) addShape(...item);
@@ -566,7 +659,7 @@ export async function importNotability(files, name) {
       else if (styles[i] !== 3 && styles[i] !== 6) item.notabilityUnknownStyle = styles[i];
       const nativeReviewTape = styles[i] === 6 && review[i] === 1;
       if (nativeReviewTape) item.notabilityReviewTape = true;
-      if (step===3 && (nativeReviewTape || samples.length>pressure-firstPressure) && pressure*4<=weights.byteLength) {
+      if (step===3 && (keepCurveControls || nativeReviewTape || samples.length>pressure-firstPressure) && pressure*4<=weights.byteLength) {
         item.notabilityCurve={
           controls:Array.from({length:count},(_,n)=>{
             const offset=(firstPoint+n)*8;
@@ -618,7 +711,7 @@ export async function importNotability(files, name) {
           !item.notabilityUnknownDashStyle && markerIds.has(item.targetObjectId)) {
         item.freeNotesMarkerCompositing=true;
       }
-      pages[page].annotations.push(item);
+      appendInk(page,item);
     }
     for (const index of [...new Set([...slots.keys(),...groups.keys()])].sort((a,b)=>a-b)) flushShapes(index);
     if(at*8!==points.byteLength) throw Error('Notability 笔迹数据不完整');
@@ -628,6 +721,11 @@ export async function importNotability(files, name) {
   model.sourceFormat='note';
   model.notabilityPageWidth=width;
   model.warnings=[];
+  if (inkGroups.length || groupFailures.length) {
+    model.notabilityInkGroups=inkGroups;
+    if (groupFailures.length) model.notabilityGroupFailures=groupFailures;
+
+  }
   const grid = value(attributes.lineStyle2) === 'Grid:true:false:0.5';
   const oldGrid = value(session.paperIndex) === 12 && value(session.paperLineStyle) === 5;
   for (const [index,page] of pages.entries()) {
@@ -812,14 +910,18 @@ function normalizeNotabilityFont(font) {
 
 const notabilitySafeFont = /^(?:helvetica(?:neue)?|arial|georgia|times(?:newroman(?:ps)?)?|courier(?:new)?|menlo|monaco|avenir(?:next)?|futura|pingfang(?:sc|tc|hk)?|songti(?:sc|tc)?|stheiti|hiragino(?:sansgb|minchopron)|applecoloremoji|sf(?:pro(?:display|text)?|mono|compact|arabic|camera|ui)|noteworthy)$/;
 
+export function isKnownNotabilityFont(font) {
+  return typeof font==='string' && notabilitySafeFont.test(normalizeNotabilityFont(font));
+}
+
 function hasNotabilitySafeFont(item) {
-  const fonts=[item.fontKey,...(item.runs??[]).map(run=>run.fontKey)]
-    .filter(font=>typeof font==='string' && font);
-  return fonts.length>0 && fonts.every(font=>notabilitySafeFont.test(normalizeNotabilityFont(font)));
+  const fonts=[item.fontKey,...(item.runs??[]).map(run=>run.fontKey)].filter(Boolean);
+  return fonts.length>0 && fonts.every(isKnownNotabilityFont);
 }
 
 export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,allowHighlight=false,sourceFormat,editableText=true}={}) {
   if (sourceFormat==='freenotes' && !hasNotabilitySafeFont(item)) return 'font-unverified';
+  if (sourceFormat==='starnote' && item.starFixedText) return 'text-fixed-layout';
   if (!editableText) return;
   if (item.backgroundColor) return 'text-background';
   if (sourceFormat==='freenotes' && item.lineHeight>0 && item.text?.includes('\n')) return 'text-line-height';
@@ -870,6 +972,8 @@ export async function exportNotability(model, {editableText = false, includeReco
   const reviewPattern={};
   const objectPatterns={};
   const shapeTable={indices:[],kinds:[],shapes:[]};
+  const groupRecords=[];
+  let groupedShapes=0, groupedCurves=0;
   const pictures=[], objects=[], widthChanges=[], brushChanges=[], objectEncoding=[], curveIds=[];
   const pathPlans=new Map();
   const markerIds=[];
@@ -878,6 +982,7 @@ export async function exportNotability(model, {editableText = false, includeReco
   let nativeText=0;
   let nativeStrokes=0;
   let flattenedForOrder=0;
+  let liftedStarMarkers=0;
   let top=0;
   const base={...model,pages:model.pages.map(page=>({...page,annotations:[]}))};
   const preparedBackgrounds=new Set();
@@ -885,18 +990,23 @@ export async function exportNotability(model, {editableText = false, includeReco
     const page=model.pages[n-1], scale=page.size[0]/width;
     const pageEnd=top+page.size[1]*width/page.size[0];
     // The client may reset native images placed at later PDF page boundaries.
+    // StarNote's under-content flag also applies to snapped markers (type 40).
+    // Keep their multiply appearance, but never lift one above foreground ink.
+    const starUnderlay=ink=>model.sourceFormat==='starnote' && starUnderlayMarker(ink);
+    const foreground=page.annotations.some(starUnderlay) ? paintBoundsIndex(page.size) : null;
     const planned=page.annotations.map((ink,objectIndex)=>{
       const recognitionGlyph=model.sourceFormat==='starnote' && ink.kind==='text' && ink.sourceType===48 &&
         Array.from(ink.text??'').length===1;
       const text=Boolean(editableText && !recognitionGlyph && ink.kind==='text' && ink.text &&
-        !notabilityTextFallback(ink,page.size,{pageWidth:width,allowHighlight:model.sourceFormat==='onenote'}));
+        !notabilityTextFallback(ink,page.size,{pageWidth:width,allowHighlight:model.sourceFormat==='onenote',sourceFormat:model.sourceFormat==='starnote' ? 'starnote' : undefined}));
       const pixels=ink.kind==='image' && (ink.opacity??1)===1 &&
         ink.rect[1]>=0 && ink.rect[1]<page.size[1] &&
         !notabilityImageAtPageBoundary(ink,page.size,pageIndex,width) && imageSize(ink.bytes);
       const outsidePage=([x,y])=>x<0 || x>page.size[0] || y<0 || y>=page.size[1];
       const nativeDash=model.sourceFormat==='note' && !ink.dashPattern && !ink.dashPhase && !ink.parallelSpacing && !ink.tapePattern &&
         ((ink.line==='dashed' && ink.notabilityDashPattern===1) || (ink.line==='dotted' && ink.notabilityDashPattern===2));
-      const nativeInk=ink.kind==='stroke' && (ink.line==='solid' || nativeDash) && !ink.airbrush && !ink.behindContent &&
+      const nativeInk=ink.kind==='stroke' && (ink.line==='solid' || nativeDash) && !ink.airbrush &&
+        (!ink.behindContent || starUnderlay(ink)) &&
         ink.notabilityUnknownStyle===undefined &&
         (!ink.blend || ink.notabilityBlendedCurve===true || ink.highlighter===true) &&
         (nativeTape || !ink.tapeRect || ink.tapePattern!=='TAPE_FILL_STYLE_PURE_COLOR') &&
@@ -913,6 +1023,21 @@ export async function exportNotability(model, {editableText = false, includeReco
       return {ink,objectIndex,text,pixels,nativeInk,nativeDash,nativeShape,filledShape,lift,recognitionGlyph,
         canLift:text||pixels||nativeInk||!!nativeShape||!!filledShape};
     });
+    if (model.sourceFormat==='note') for (const [i,entry] of planned.entries()) {
+      const part=entry.ink.notabilityGroupPart;
+      if (part?.member!==0) continue;
+      const native=part.native, count=native.signatures.length;
+      if (native.width!==width || native.scale!==scale || i+count>planned.length) continue;
+      const entries=planned.slice(i,i+count);
+      if (!entries.every(({ink},member)=>ink.notabilityGroupPart?.native===native &&
+          ink.notabilityGroupPart.member===member && notabilityGroupAppearance(ink)===native.signatures[member] &&
+          ink.reviewPattern===undefined && ink.notabilityUnknownStyle===undefined && !ink.notabilityUnknownDashStyle)) continue;
+      const group={native,entries};
+      for (const member of entries) {
+        member.group=group;
+        member.canLift=true;
+      }
+    }
     // Source archive order can put under-content ink after the foreground.
     if (model.sourceFormat==='starnote' || model.sourceFormat==='goodnotes') planned.sort((a,b)=>
       Number(b.ink.behindContent===true)-Number(a.ink.behindContent===true));
@@ -922,9 +1047,25 @@ export async function exportNotability(model, {editableText = false, includeReco
     const mediaBounds=paintBoundsIndex(page.size);
     for(let i=planned.length-1;i>=0;i--) {
       const entry=planned[i], {ink}=entry;
+      if (entry.group) {
+        const members=entry.group.entries;
+        const boxes=members.map(m=>notabilityPaintBounds(m.ink,scale,false));
+        const flatten=boxes.some(bounds=>pdfBounds.overlaps(bounds) || mediaBounds.overlaps(bounds));
+        for (const [j,m] of members.entries()) {
+          m.pdf=flatten;
+          if (flatten) {
+            pdfBounds.add(boxes[j]);
+            if (m.ink.kind==='shape' && m.ink.width>0) pdfBounds.add([paintBounds({...m.ink,width:5*m.ink.width})]);
+            flattenedForOrder++;
+          }
+        }
+        i-=members.length-1;
+        continue;
+      }
       const bounds=notabilityPaintBounds(ink,scale,entry.lift);
       // Notability displays native ink above canvas media.
-      entry.pdf=!entry.canLift || pdfBounds.overlaps(bounds) ||
+      if (foreground && !ink.behindContent) foreground.add(bounds);
+      entry.pdf=!entry.canLift || pdfBounds.overlaps(bounds) || (starUnderlay(ink) && foreground.overlaps(bounds)) ||
         ((entry.nativeInk||entry.nativeShape||entry.filledShape) && mediaBounds.overlaps(bounds));
       if(entry.pdf) {
         pdfBounds.add(entry.lift ? notabilityPaintBounds(ink,scale,false) : bounds);
@@ -941,7 +1082,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       base.pages[n-1].annotations=planned.filter(entry=>entry.pdf).map(entry=>entry.ink);
       preparedBackgrounds.add(n);
     }
-    for(const {ink,objectIndex,text,pixels,pdf,canLift,lift,nativeDash,filledShape,recognitionGlyph,nativeShape:originalShape} of planned) {
+    for(const {ink,objectIndex,text,pixels,pdf,canLift,lift,nativeDash,filledShape,recognitionGlyph,nativeShape:originalShape,group} of planned) {
       const trace={page:pageIndex+1,sourcePage:n,modelObject:objectIndex+1,sourceObjectId:ink.sourceId,
         modelKind:ink.kind,method:pdf?'pdf-background':'native-layer',targetObjects:[],appVerification:'not-tested'};
       objectEncoding.push(trace);
@@ -964,6 +1105,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         else if(ink.kind==='text') {
           if (recognitionGlyph) trace.reason='StarNote 手写识别单字的字形边界无法由普通文本框保留，已按原位置绘入 PDF 底图';
           else if (!editableText) trace.reason='未启用可编辑文字，文字保留在 PDF 底图中';
+          else if (model.sourceFormat==='starnote' && ink.starFixedText) trace.reason='StarNote 固定布局文字按原文本框绘入 PDF 底图，无法单独编辑';
           else if (ink.backgroundColor) trace.reason='原生文本框无法保留源文字底色，已合入 PDF 底图';
           else if (ink.highlightColor || ink.runs?.some(run=>run.highlightColor))
             trace.reason='原生文本框无法保留源字符高亮，已合入 PDF 底图';
@@ -976,6 +1118,18 @@ export async function exportNotability(model, {editableText = false, includeReco
         }
         continue;
       }
+      if (group) {
+        const {member}=ink.notabilityGroupPart;
+        if (member===0) {
+          group.index=lengths.length+shapeTable.shapes.length+groupRecords.length;
+          groupRecords.push(encodeGroup(group.native,group.index,top));
+        }
+        trace.targetObjects.push({page:trace.page,kind:ink.kind,targetObjectId:groupMemberId(group.index,member),
+          nativeGroupIndex:group.index,nativeGroupMember:member});
+        if (ink.kind==='shape') groupedShapes++;
+        else { nativeStrokes++; groupedCurves++; }
+        continue;
+      }
       if(text || pixels) {
         const id=uuidBytes();
         track(ink.kind,id);
@@ -986,7 +1140,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       const nativeShape=originalShape ? {kind:originalShape.kind,shape:{...originalShape.record,uuid:uuidBytes()}} :
         filledShape || (model.sourceFormat==='starnote' && ink.kind==='stroke' && nativeDrawingShape(ink,scale,top,width));
       if(nativeShape) {
-        shapeTable.indices.push(lengths.length+shapeTable.shapes.length);
+        shapeTable.indices.push(lengths.length+shapeTable.shapes.length+groupRecords.length);
         shapeTable.kinds.push(nativeShape.kind);
         shapeTable.shapes.push(nativeShape.shape);
         track('shape',nativeShape.shape.uuid);
@@ -994,6 +1148,10 @@ export async function exportNotability(model, {editableText = false, includeReco
         continue;
       }
       nativeStrokes++;
+      if (starUnderlay(ink)) {
+        liftedStarMarkers++;
+        trace.reason='与前景对象分离，按原顺序写入混合笔迹层，未保留置于内容下方的设置';
+      }
       // The option controls synthesis from foreign tape. Existing Notability
       // review tape already has the native path and does not need reshaping.
       const reuseReview=ink.notabilityReviewTape===true && ink.reviewPattern===1;
@@ -1013,7 +1171,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         // FreeNotes composites its marker group with Multiply over the paper.
         // The source marker flag survives here even when displayPaths adjusts its width.
         const multiplyMarker=ink.sourceHighlighter==='freenotes';
-        const curveStyle=review ? 6 : multiplyMarker ||
+        const curveStyle=review ? 6 : multiplyMarker || starUnderlay(ink) ||
           ((path.notabilityBlendedCurve || path.highlighter || ink.highlighter) && path.blend) ? 4 : 3;
         trace.targetObjects.at(-1).curveStyle=curveStyle;
         if(curveStyle===4 && (multiplyMarker || ink.freeNotesMarkerCompositing)) {
@@ -1049,7 +1207,8 @@ export async function exportNotability(model, {editableText = false, includeReco
         const liftPath=lift && diameter<0.8;
         const adjust=d=>notabilityDiameter(d,liftPath);
         const peak=adjust(diameter);
-        const rendererCompensation=!ink.tapePattern && !review && paths.length===1 && path.width!==ink.width;
+        const parallel=!!ink.parallelSpacing && paths.length===2;
+        const rendererCompensation=!ink.tapePattern && !review && (paths.length===1 || parallel) && path.width!==ink.width;
         let originalWidths=ink.originalPdfInkWidths;
         if (liftPath || rendererCompensation) {
           const before=widthChanges.length;
@@ -1079,7 +1238,7 @@ export async function exportNotability(model, {editableText = false, includeReco
           objectPatterns[styles.length]={pattern:path.notabilityDashPattern};
         }
         styles.push(curveStyle);
-        const samples=ink.tapePattern && !review && !reuseCurve ? new Float64Array(path.points.length*3) : null;
+        const samples=(ink.tapePattern || parallel) && !review && !reuseCurve ? new Float64Array(path.points.length*3) : null;
         if (reuseCurve) {
           for (const fraction of nativeCurve.fractions) pressures.push(fraction);
         } else path.points.forEach(([x,y],i)=>{
@@ -1094,7 +1253,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         });
         const sourceWidth=ink.freeNotesCompanionSourceWidth;
         const pdfPaintMetadata=!reuseCurve && (widthsDiffer || ink.pdfRoundStroke || ink.pdfButtStroke);
-        if ((pdfPaintMetadata || sourceWidth) && path.points===ink.points &&
+        if ((pdfPaintMetadata || sourceWidth) && (path.points===ink.points || parallel && sourceWidth) &&
             curveStyle===3 && path.line==='solid' && !nativeDash && !ink.tapePattern) {
           const record=crc32(words(points.slice(pointStart),true));
           const widthRecord=crc32(words([widths.at(-1)],true),record);
@@ -1105,7 +1264,7 @@ export async function exportNotability(model, {editableText = false, includeReco
             ...(!reuseCurve && ink.pdfRoundStroke ? {roundStroke:true} : {}),
             ...(!reuseCurve && ink.pdfButtStroke ? {buttStroke:true} : {})});
         }
-        if (samples) pathPlans.set(trace.targetObjects.at(-1).targetObjectId,{samples,color,opacity:alpha/255});
+        if (samples) pathPlans.set(trace.targetObjects.at(-1).targetObjectId,{samples,color,opacity:alpha/255,tape:!!ink.tapePattern});
       }
       const change=notabilityBrushChange(ink,trace,model.sourceFormat);
       if (change) brushChanges.push(change);
@@ -1228,7 +1387,7 @@ export async function exportNotability(model, {editableText = false, includeReco
     const ink=add({$class:hashClass,
       ...(shapeTable.shapes.length ? {shapes:add(writePlist(shapeTable))} : {}),
       ...(Object.keys(objectPatterns).length ? {dashStyles:add(writePlist({objectPatterns}))} : {}),
-      ...(Object.keys(reviewPattern).length ? {reviewPattern:add(writePlist({reviewPattern}))} : {}),groupsArrays:group([]),bezierPathsDataDictionary:dict({}),
+      ...(Object.keys(reviewPattern).length ? {reviewPattern:add(writePlist({reviewPattern}))} : {}),groupsArrays:group(groupRecords.map(add)),bezierPathsDataDictionary:dict({}),
       curvespoints:words(points,true),curvesnumpoints:words(lengths),curvescolors:Uint8Array.from(colors),
       curveswidth:words(widths,true),curvesstyles:Uint8Array.from(styles),curveUUIDs:ids,
       curvesforces:words(new Float32Array(pressures.length).fill(1),true),
@@ -1293,6 +1452,7 @@ export async function exportNotability(model, {editableText = false, includeReco
   files.push([root+'Assets/',empty],[root,empty]);
   const warnings = recordings.length ? [recordings.length+' 段原始录音写入归档，未迁移页面关联、笔迹同步和转写'] : [];
   warnings.push(...linkWarnings);
+  if(liftedStarMarkers) warnings.push(liftedStarMarkers+' 条底层高亮已转为 Notability 混合笔迹，移动到其他对象上时遮挡顺序可能变化');
   if(flattenedForOrder) warnings.push(flattenedForOrder+' 个对象为保留遮挡顺序写入 PDF，无法单独编辑');
   if(Object.keys(reviewPattern).length) warnings.push('原生胶带使用 Notability 的纹理和端点');
   if(nativeText) warnings.push('原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框');
@@ -1303,5 +1463,5 @@ export async function exportNotability(model, {editableText = false, includeReco
     page:index+1,resource,resourcePage:index+1,method,
     flattenedObjects:base.pages[sourcePage-1].annotations.length,
   }));
-  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, nativeShapes:shapeTable.shapes.length, nativeCurves:lengths.length, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, pathPlans, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings};
+  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, approximateObjects:liftedStarMarkers || undefined, nativeShapes:shapeTable.shapes.length+groupedShapes, nativeCurves:lengths.length+groupedCurves, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, pathPlans, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings};
 }

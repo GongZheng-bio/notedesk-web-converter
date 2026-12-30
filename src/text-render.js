@@ -8,12 +8,19 @@ export function canvasTextFont(style,size) {
   const face=String(style.fontKey??'').replace(/[^\p{L}\p{N} _-]/gu,'');
   // Apple archives use PostScript names, while CSS resolves font families.
   const pingFang=/^PingFang(SC|TC|HK)-(Ultralight|Thin|Light|Regular|Medium|Semibold)$/.exec(face);
-  const family=pingFang ? 'PingFang '+pingFang[1] : face;
+  const named=/^(HelveticaNeue|Helvetica|Arial|TimesNewRomanPS|CourierNewPS|Georgia|Menlo|AvenirNext)(?:-(Regular|Medium|Bold|Italic|Oblique|BoldItalic|BoldOblique))?(?:MT)?$/.exec(face);
+  const family=pingFang ? 'PingFang '+pingFang[1] : named ? ({
+    HelveticaNeue:'Helvetica Neue',TimesNewRomanPS:'Times New Roman',CourierNewPS:'Courier New',
+    AvenirNext:'Avenir Next',
+  }[named[1]]??named[1]) : face==='AppleColorEmoji' ? 'Apple Color Emoji' : face;
+  const namedWeight=named?.[2]??'';
   // Goodnotes records its bold PingFang text with both the Semibold face
   // and an RTF bold flag. The named face already supplies that weight.
-  const weight=style.bold && pingFang?.[2]!=='Semibold' ? 'bold ' :
-    pingFang && pingFang[2]!=='Regular' ? pingFangWeights[pingFang[2]]+' ' : '';
-  return (style.italic?'italic ':'')+weight+size+'px '+
+  const weight=(style.bold || namedWeight.startsWith('Bold')) && pingFang?.[2]!=='Semibold' ? 'bold ' :
+    pingFang && pingFang[2]!=='Regular' ? pingFangWeights[pingFang[2]]+' ' :
+    namedWeight==='Medium' ? '500 ' : '';
+  const italic=style.italic || /Italic|Oblique/.test(namedWeight);
+  return (italic?'italic ':'')+weight+size+'px '+
     (family?JSON.stringify(family)+', ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
 }
 
@@ -30,7 +37,11 @@ export function drawRichText(ctx,item,width,height) {
       if(active) {
         const style={...item};
         for(const key of flags) if(active[key]!==undefined) style[key]=active[key];
-        styles.push(style);activeStyle=styles.length-1;
+        // Keep shaping pairs together when adjacent ranges paint identically.
+        const previous=styles[activeStyle];
+        if (!flags.every(key=>previous[key]===style[key])) {
+          styles.push(style);activeStyle=styles.length-1;
+        }
       } else activeStyle=0;
     }
     const ch=characters[i];
@@ -76,11 +87,13 @@ export function drawRichText(ctx,item,width,height) {
       const naturalHeight=Math.max(line.size*1.18,line.ascent+line.descent);
       line.height=fixedPitch ?? naturalHeight;
     }
-    return {lines,metrics,height:lines.reduce((sum,line)=>sum+line.height,0)};
+    return {lines,metrics,height:lines.reduce((sum,line)=>sum+line.height,0),
+      width:lines.reduce((max,line)=>Math.max(max,line.width),0)};
   }
   let ratio=Math.min(1,height/baseSize), result=layout(ratio);
-  for(let attempt=0;attempt<20 && result.height>height;attempt++) {
-    ratio*=Math.max(.5,Math.min(.95,height/result.height));result=layout(ratio);
+  for(let attempt=0;attempt<20 && (result.height>height || result.width>width);attempt++) {
+    // Even an isolated glyph may exceed the width of a narrow text box.
+    ratio*=Math.max(.5,Math.min(.95,height/result.height,width/result.width));result=layout(ratio);
   }
   ctx.textBaseline='alphabetic';ctx.textAlign='left';
   let y=0;

@@ -69,13 +69,17 @@ function renderSupportMatrix() {
   }
   const body=document.createElement('tbody');
   const names=new Map(targetButtons.map(button=>[button.dataset.format,button.lastElementChild.textContent]));
+  const evidenceLabels={
+    'sample-readback-passed':en ? 'Sample passed' : '样本通过',
+    'sample-companion-pdf-passed':en ? 'Sample passed with companion PDF' : '样本添加配套 PDF 后通过',
+    'sample-annotated-pdf-passed':en ? 'Sample passed with annotated PDF' : '样本添加批注 PDF 后通过',
+  };
   for (const item of [...supportMatrix,...roundTripMatrix]) {
     const row=body.insertRow();
     row.insertCell().textContent=names.get(item.source);
     row.insertCell().textContent=names.get(item.target)+(item.source===item.target ? (en ? ' · Round trip' : ' · 同格式往返') : '');
-    row.insertCell().textContent=directionReadbackEvidence(item.source,item.target)
-      ? (en ? 'Passed on a StarNote sample' : 'StarNote 样本通过')
-      : (en ? 'No result listed' : '暂无记录');
+    row.insertCell().textContent=evidenceLabels[directionReadbackEvidence(item.source,item.target)] ??
+      (en ? 'No result listed' : '暂无记录');
     row.insertCell().textContent=localized(item.label)+(item.visualOnly ? (en ? ' · Visual output' : ' · 视觉输出') : '');
   }
   table.replaceChildren(head,body);
@@ -103,9 +107,13 @@ function labelRow(row) {
       : '可选：同一本 Notability 笔记导出的 PDF，须包含全部对象的外观并保持原页序')
     : row.kind==='starnote'
     ? (en ? 'Optional PDF exported from this StarNote notebook with all objects visible and all pages in order'
-      : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序') + (row.target==='freenotes' ? (en
+      : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序') + (['freenotes','note'].includes(row.target) ? (en
         ? '. With native text boxes off, pages containing text use this PDF and their objects cannot be edited individually.'
-        : '。关闭原生文本框时，含文字的页面使用配套 PDF，页内对象不可单独编辑。') : '')
+        : '。关闭原生文本框时，含文字的页面使用配套 PDF，页内对象不可单独编辑。') : '') + (['freenotes','note','goodnotes'].includes(row.target) ? (en
+        ? ' Pages with fixed-layout text also use the companion PDF.'
+        : '。含固定布局文字的页面也使用配套 PDF。') : '') + (row.target==='note' ? (en
+        ? ' Pages with unverified fonts also use the companion PDF when native text boxes are enabled.'
+        : '。开启原生文本框时，含未验证字体的页面也使用配套 PDF。') : '')
     : row.kind==='freenotes' && row.target==='note'
     ? (en ? 'Optional PDF from this FreeNotes notebook with all pages in order and original text, ink, highlights and tape visible. Pages taken from the PDF keep their appearance, and their objects cannot be edited individually. Separate font assets are used only for FreeNotes to Goodnotes.'
       : '可选：同一本自由笔记导出的 PDF。请按原页序导出全部页面，保留原文字、笔迹、荧光笔和胶带。使用 PDF 保留外观的页面，页内对象不可单独编辑。单独的字体素材只用于自由笔记转 Goodnotes。')

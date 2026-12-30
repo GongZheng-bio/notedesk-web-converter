@@ -22,11 +22,14 @@ export const supportMatrix = Object.freeze(Object.keys(formats).flatMap(source =
   targets(source).map(target => Object.freeze({
     source,target,...directionStatus(source,target),
   }))));
-// Recorded on the four-page StarNote native sample and its exported files.
-// This evidence is scoped to NoteDesk readback of those files.
-export const directionReadbackEvidence=(source,target)=>
-  Object.hasOwn(formats,source) && Object.hasOwn(formats,target) && (source==='starnote' || target==='starnote')
-    ? 'sample-readback-passed' : null;
+// Scoped to converter readback of local native samples. The companion PDF
+// cases required handwriting or tape appearance missing from the source archive.
+export function directionReadbackEvidence(source,target) {
+  if (!Object.hasOwn(formats,source) || !Object.hasOwn(formats,target)) return null;
+  if (source==='marginpkg') return 'sample-annotated-pdf-passed';
+  if (source!==target && ['freenotes','goodnotes'].includes(source)) return 'sample-companion-pdf-passed';
+  return 'sample-readback-passed';
+}
 export const roundTripMatrix=Object.freeze(Object.keys(formats).map(format=>Object.freeze({
   source:format,target:format,...directionStatus(format,format,{roundTrip:true}),
 })));

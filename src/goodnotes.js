@@ -1113,15 +1113,33 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     const margin=Math.max(...box.map(Math.abs))*2**-23+.001;
     return box.map((edge,index)=>edge+(index<2 ? -margin : margin));
   };
+  const starTapeBounds=item=>{
+    // Include generated pattern marks, not just the tape centerline.
+    const paths=tapePaths(item);
+    if (item.tapeRect) paths[0]=item;
+    const boxes=paths.map(strokeBounds);
+    if (boxes.some(box=>!box)) return null;
+    return boxes.reduce((a,b)=>[Math.min(a[0],b[0]),Math.min(a[1],b[1]),
+      Math.max(a[2],b[2]),Math.max(a[3],b[3])]);
+  };
   const bounds=item=>{
     if (!boundsCache.has(item)) {
       const box=item.goodnotesPencil?.bounds ?? (item.kind==='shape'
         ? paintBounds({...item,width:5*(item.width??0)})
         : boundedStroke(item) || item.airbrush && item.kind==='stroke' && !item.parallelSpacing
           ? strokeBounds(item)
+          : starNoteSource && item.kind==='stroke' && item.tapePattern
+            ? starTapeBounds(item)
           : starNoteSource && (item.kind==='image' || item.kind==='text' && typeof OffscreenCanvas!=='undefined')
             ? paintBounds(item) : null);
-      boundsCache.set(item,box);
+      // Native ellipses may extend slightly beyond the sampled source path.
+      const outline=box && starNoteSource && nativeGeometry && item.starGeometry && starPrimitive(item,p=>p);
+      const shapeBox=outline && paintBounds({points:outline.bounds,width:item.width});
+      const union=shapeBox ? [Math.min(box[0],shapeBox[0]),Math.min(box[1],shapeBox[1]),
+        Math.max(box[2],shapeBox[2]),Math.max(box[3],shapeBox[3])] : box;
+      // Allow for single-point extension and rounding in native coordinates.
+      const margin=union && starNoteSource ? Math.max(...union.map(Math.abs))*2**-23+.001 : 0;
+      boundsCache.set(item,margin ? union.map((edge,i)=>edge+(i<2?-margin:margin)) : union);
     }
     return boundsCache.get(item);
   };
@@ -1129,7 +1147,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     if (item.kind==='shape') return reusableOutline(item)||reusableFill(item)||oneNoteOutline(item);
     if (pairedOutlines.has(item)) return true;
     if (item.kind==='image') return item.bytes?.length>0 && (item.opacity??1)===1;
-    if (item.kind==='text') return item.text.length>0 && Number.isFinite(item.fontSize) && (item.opacity??1)===1 &&
+    if (item.kind==='text') return !(starNoteSource && item.starFixedText) && item.text.length>0 && Number.isFinite(item.fontSize) && (item.opacity??1)===1 &&
       !item.runs?.some(run => run.opacity !== undefined && run.opacity !== 1);
     return item.kind==='stroke'&&!item.airbrush&&['solid','dashed','dotted'].includes(item.line);
   };
@@ -1148,14 +1166,14 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     const nativePencil=model.sourceFormat==='goodnotes' && !!item.goodnotesPencil?.bounds;
     const airbrushPage=model.sourceFormat==='hinote' && boundedStroke(item);
     const nativeTape=reuseSourceTape && model.sourceFormat==='goodnotes' && item.brush==='tape' && item.goodnotesTapeFields;
-    // StarNote geometry can be parsed as a stroke, but its native shape can
-    // render differently after crossing the PDF boundary.
-    const independentStarInk=starNoteSource && item.sourceType!==40 && boundedStroke(item) &&
+    const independentStarInk=starNoteSource && boundedStroke(item) &&
+      (item.sourceType!==40 || item.starGeometry || item.starGeometryPart) &&
       !item.behindContent && !item.blend && item.opacity===1;
+    const independentStarImage=starNoteSource && item.kind==='image' && !item.behindContent;
     const independentNotabilityInk=notabilitySource && item.notabilityCurveStyle===3 && boundedStroke(item) &&
       item.reviewPattern===undefined && !item.notabilityUnknownDashStyle && !item.highlighter &&
       !item.behindContent && !item.blend && item.opacity===1;
-    if (!independentStarInk && !independentNotabilityInk && !nativePencil && !airbrushPage && !nativeTape &&
+    if (!independentStarInk && !independentStarImage && !independentNotabilityInk && !nativePencil && !airbrushPage && !nativeTape &&
         !reusableOutline(item) && !reusableFill(item)) return false;
     return !flattened.some(later=>++comparisons>100000 || mayOverlap(bounds(item),bounds(later)));
   });
@@ -1209,6 +1227,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
       const trace=traces[origins.get(item)];
       if (item.kind==='image' && (item.opacity??1)!==1) trace.reason='Goodnotes 图片原生记录无法保留透明度，已合入 PDF 底图';
       else if (item.airbrush) trace.reason='Goodnotes 原生笔迹编码无法保留喷枪的渐变边缘，已渲染至 PDF 底图';
+      else if (starNoteSource && item.kind==='text' && item.starFixedText) trace.reason='StarNote 固定布局文字按原文本框绘入 PDF 底图，无法单独编辑';
       else if (canWriteNative(item)) trace.reason='保留与后续 PDF 对象的遮挡顺序';
     }
     for (const trace of traces) objectEncoding.push(trace);

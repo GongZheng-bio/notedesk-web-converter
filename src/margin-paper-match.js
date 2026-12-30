@@ -40,7 +40,7 @@ async function readPageTexts(bytes) {
         const value=normalizeText(item.str??'');
         if (!value) return [];
         const [x,y]=viewport.convertToViewportPoint(item.transform[4],item.transform[5]);
-        return [{value,x,y}];
+        return [{value,x,y,fontSize:item.height}];
       });
       result.push({value:runs.map(run=>run.value).join(''),runs,width:viewport.width,height:viewport.height});
     }
@@ -53,7 +53,7 @@ export function createCompanionTextMatcher(bytes) {
   const readReference=()=>reference??=readPageTexts(bytes);
   return {
     matchPaper:originalPapers=>matchPaperText(originalPapers,readReference),
-    matchObjects:sourcePages=>matchCompanionTextObjects(sourcePages,readReference),
+    matchObjects:(sourcePages,options)=>matchCompanionTextObjects(sourcePages,readReference,options),
   };
 }
 
@@ -79,7 +79,7 @@ export async function checkNotebookCompanionOrder(pages, bytes, orderChecks, ref
   });
   if (type==='StarNote 外观 PDF') {
     let textMatches;
-    try { textMatches=await createCompanionTextMatcher(bytes).matchObjects(pages.map(page=>page.annotations)); }
+    try { textMatches=await createCompanionTextMatcher(bytes).matchObjects(pages.map(page=>page.annotations),{matchTextBoxPosition:true}); }
     catch { /* Text may be rasterized or lack a character map. */ }
     for (const [index,match] of (textMatches??[]).entries()) {
       if (!match) continue;
@@ -130,17 +130,61 @@ export function assertCompanionVisualAgreement(index,match,type) {
 }
 
 // Match independent text objects that occur on exactly one source page.
-async function matchCompanionTextObjects(sourcePages, readReference) {
+async function matchCompanionTextObjects(sourcePages, readReference, {matchTextBoxPosition=false}={}) {
   const owners=new Map();
+  // FreeNotes PDFs can map 页 to the glyph-equivalent CJK radical U+2EDA.
+  // Only fold this in the identity index, never in the exported text.
+  const identity=value=>value.replaceAll('\u2eda','页');
+  const fullPages=new Map(), positioned=new Map();
+  const hasFullPageText=sourcePages.some(items=>items.some(item=>item.freeNotesFullPageText));
   for (const [index,items] of sourcePages.entries()) {
-    const keys=new Set(items.filter(item=>item.kind==='text').map(item=>normalizeText(item.text??'')));
-    for (const key of keys) {
-      if (key.length>=8) owners.set(key,owners.has(key) ? null : index+1);
+    const keys=new Set();
+    for (const item of items) {
+      if (item.kind!=='text') continue;
+      const value=normalizeText(item.text??'');
+      if (value.length<8) continue;
+      keys.add(value);
+      if (matchTextBoxPosition) {
+        const valid=item.rect?.length===4 && item.rect.every(Number.isFinite) && item.fontSize>0 &&
+          !item.rotation && (!item.align || item.align==='left') && !/[\r\n]/.test(item.text);
+        positioned.set(value,valid && !positioned.has(value) ? {item,page:index+1} : null);
+      }
+      if (!hasFullPageText) continue;
+      const key=identity(value);
+      // Ordinary boxes and repeated headings invalidate a unique attribution.
+      const single=item.freeNotesFullPageText && item.freeNotesTextScale>0 && item.lineHeight>0 &&
+        !item.rotation && !item.runs?.length && item.align==='left' && !/[\r\n]/.test(item.text) &&
+        Array.from(key).length>=8;
+      fullPages.set(key,single && !fullPages.has(key) ? {item,page:index+1} : null);
     }
+    for (const key of keys) owners.set(key,owners.has(key) ? null : index+1);
   }
   if (![...owners.values()].some(Boolean)) return [];
   const reference=await readReference();
   return reference.map(({runs})=>{
+    if (runs.length===1) {
+      const run=runs[0];
+      const owner=fullPages.get(identity(run.value));
+      if (owner) {
+        const {item,page}=owner;
+        // The full-page editor has a three-unit inner margin in addition to
+        // the text frame inset. A title alone is insufficient without layout.
+        if (Math.abs(run.x-item.rect[0]-3/item.freeNotesTextScale)<0.5 &&
+            Math.abs(run.y-item.rect[1]-item.lineHeight)<item.fontSize/4 &&
+            Math.abs(run.fontSize-item.fontSize)<0.1) {
+          return {page,objects:1,method:'unique-full-page-text-and-baseline'};
+        }
+      }
+    }
+    const positions=new Map();
+    for (const run of runs) {
+      const match=positioned.get(run.value);
+      if (!match) continue;
+      const {item,page}=match;
+      const [x,y,,bottom]=item.rect;
+      if (Math.abs(run.x-x)<=.75 && run.y>=y && run.y<=Math.min(bottom,y+item.fontSize*1.5) &&
+          Math.abs(run.fontSize-item.fontSize)<=.3) positions.set(page,true);
+    }
     const votes=new Map();
     for (const key of new Set(runs.map(run=>run.value))) {
       const page=owners.get(key);
@@ -149,6 +193,7 @@ async function matchCompanionTextObjects(sourcePages, readReference) {
     const ranked=[...votes].sort((a,b)=>b[1]-a[1]);
     const [page,objects]=ranked[0]??[];
     if (objects>=3 && objects>=3*(ranked[1]?.[1]??0)) return {page,objects};
+    if (positions.size===1 && votes.size===1) return {page:positions.keys().next().value,objects:1};
     return null;
   });
 }
@@ -247,8 +292,29 @@ export async function matchCompanionVisualPages(sourcePages,bytes,indices) {
       !item.brush && !item.blend && item.opacity>=.99 && item.width>=.5 &&
       item.points.length>=2 && item.points.length<=600 &&
       Math.hypot(item.points[0][0]-item.points.at(-1)[0],item.points[0][1]-item.points.at(-1)[1])>=15);
+    // FreeNotes often stores a highlighted shape as a closed centerline.
+    // Use its spread rather than endpoint distance. Repeated passes over
+    // the same bounds must not manufacture independent identity evidence.
+    if (candidates.length<3) {
+      const boxes=new Set();
+      for (const item of annotations) {
+        if (item.sourceHighlighter!=='freenotes' || item.line!=='solid' ||
+            item.opacity<.3 || item.opacity>.85 || item.width<1 ||
+            item.points.length<2 || item.points.length>600) continue;
+        const xs=item.points.map(point=>point[0]), ys=item.points.map(point=>point[1]);
+        const span=Math.hypot(xs[0]-xs.at(-1),ys[0]-ys.at(-1));
+        if (span>.01 && span<15) continue;
+        const box=[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)];
+        if (Math.hypot(box[2]-box[0],box[3]-box[1])<15) continue;
+        const key=box.map(n=>Math.round(n/3)).join(',');
+        if (boxes.has(key)) continue;
+        boxes.add(key);
+        candidates.push(item);
+      }
+    }
     const stride=Math.max(1,Math.ceil(candidates.length/20));
     return {size,ink:candidates.filter((_,index)=>index%stride===0).map(item=>({color:item.color,
+      markerAlpha:item.sourceHighlighter==='freenotes' ? item.opacity : undefined,
       marginNoteBlankSource:{points:item.points.map(([x,y])=>[x,-y]),width:item.width,sourcePageTop:0,rebuiltPageTop:0},
     }))};
   });
@@ -382,17 +448,18 @@ export function matchesBlankStroke(item,widthScale,data,width,height) {
   const dominant=delta.indexOf(Math.max(...delta));
   if (delta[dominant]<28) return false;
   const top=source.sourcePageTop*widthScale+source.rebuiltPageTop-source.sourcePageTop;
-  const matchesColor=(index,minimumAlpha)=>{
+  const matchesColor=(index,minimumAlpha,checkOpacity=false)=>{
     const alpha=(255-data[index+dominant])/delta[dominant];
-    return alpha>=minimumAlpha && delta.every((channel,i)=>Math.abs(data[index+i]-(255-alpha*channel))<=7);
+    return alpha>=minimumAlpha && (!checkOpacity || Math.abs(alpha-item.markerAlpha)<=.08) &&
+      delta.every((channel,i)=>Math.abs(data[index+i]-(255-alpha*channel))<=7);
   };
-  const matches=([x,y],minimumAlpha,radius)=>{
+  const matches=([x,y],minimumAlpha,radius,checkOpacity=false)=>{
     const centerX=Math.floor(x*inkRenderScale), centerY=Math.floor((top-y)*inkRenderScale);
     if (!(centerX>=0 && centerX<width && centerY>=0 && centerY<height)) return false;
     for (let row=Math.max(0,centerY-radius);row<=Math.min(height-1,centerY+radius);row++) {
       for (let col=Math.max(0,centerX-radius);col<=Math.min(width-1,centerX+radius);col++) {
         if ((row-centerY)**2+(col-centerX)**2>radius**2) continue;
-        if (matchesColor((row*width+col)*4,minimumAlpha)) return true;
+        if (matchesColor((row*width+col)*4,minimumAlpha,checkOpacity)) return true;
       }
     }
     return false;
@@ -413,7 +480,9 @@ export function matchesBlankStroke(item,widthScale,data,width,height) {
     for (let step=1;step<=steps;step++) {
       const sample=previous.map((value,axis)=>value+(point[axis]-value)*step/steps);
       if (!matches(sample,0.12,6)) return false;
-      if (matches(sample,0.22,6)) strong++;
+      // Crossings can be darker. Require the expected translucent color
+      // at most centerline samples, not just on antialiased outer edges.
+      if (item.markerAlpha===undefined ? matches(sample,0.22,6) : matches(sample,0.22,1,true)) strong++;
       if (hasLocalContrast(sample)) contrasting++;
       samples++;
     }
@@ -466,24 +535,43 @@ export async function compareCompanionInk(source, index, paper, recomposed, inkO
   return regions.map((region,index)=>{
     if (!region) return null;
     const a=original[index], b=removed[index], c=restored[index];
-    let removal=0, residual=0, significant=0, introduced=0, covered=0, stillPainted=0, outsideInk=0;
+    const {ink}=candidates[index];
+    const [start,end]=ink.points;
+    const metrics=()=>({removal:0,residual:0,significant:0,introduced:0,covered:0,stillPainted:0,coveredByForeground:0,outsideInk:0});
+    const strands=ink.parallelSpacing ? [metrics(),metrics()] : [metrics()];
     for (let i=0;i<a.length;i+=4) {
+      // Divide the entire crop along the source centerline. A clear strand
+      // must never dilute the error of its obscured or duplicated partner.
+      let strand=strands[0];
+      if (ink.parallelSpacing) {
+        const x=(region.x+i/4%region.width+.5)/scale-start[0];
+        const y=(region.y+Math.floor(i/4/region.width)+.5)/scale-start[1];
+        if ((end[0]-start[0])*y>(end[1]-start[1])*x) strand=strands[1];
+      }
       const difference=Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2]));
       const error=Math.max(Math.abs(a[i]-c[i]),Math.abs(a[i+1]-c[i+1]),Math.abs(a[i+2]-c[i+2]));
-      removal+=difference;
-      residual+=error;
-      if (difference>=48) significant++;
-      if (difference<12 && error>=48) introduced++;
+      strand.removal+=difference;
+      strand.residual+=error;
+      if (difference>=48) strand.significant++;
+      if (difference<12 && error>=48) strand.introduced++;
       if (mask[index][i+3]>=224) {
-        covered++;
-        if (difference<48) stillPainted++;
+        strand.covered++;
+        if (difference<48) strand.stillPainted++;
+        // A short foreground crossing can disappear in the aggregate score
+        // for a long stroke. Reject it if lifting the ink changes the crossing.
+        if (difference<12 && error>=48) strand.coveredByForeground++;
       }
-      if (mask[index][i+3]===0 && difference>=48) outsideInk++;
+      if (mask[index][i+3]===0 && difference>=48) strand.outsideInk++;
     }
-    return significant>=16 && covered>=16 && residual<=removal*.10 && introduced<=significant*.025 &&
-      stillPainted<=covered*.025 && outsideInk<=significant*.025 ? {
-      renderScale:scale,removedInkPixelDifference:removal,recomposedPixelDifference:residual,
-      inkCorePixels:covered,inkCorePixelsWithoutVisibleRemoval:stillPainted,
-    } : null;
+    if (strands.some(strand=>strand.coveredByForeground>=4)) return {rejection:'foreground-overlap'};
+    if (!strands.every(({significant,covered,residual,removal,introduced,stillPainted,outsideInk})=>
+      significant>=16 && covered>=16 && residual<=removal*.10 && introduced<=significant*.025 &&
+      stillPainted<=covered*.025 && outsideInk<=significant*.025)) return null;
+    const sum=key=>strands.reduce((total,strand)=>total+strand[key],0);
+    return {
+      renderScale:scale,removedInkPixelDifference:sum('removal'),recomposedPixelDifference:sum('residual'),
+      inkCorePixels:sum('covered'),inkCorePixelsWithoutVisibleRemoval:sum('stillPainted'),
+      ...(ink.parallelSpacing ? {strands} : {}),
+    };
   });
 }

@@ -1,5 +1,5 @@
 import {unzip,concat} from './archive.js';
-import {documentModel,paintBounds,mayOverlap} from './model.js';
+import {documentModel,displayPaths,paintBounds,mayOverlap} from './model.js';
 import {makePdf,readPdf} from './pdf.js';
 import {pdfContentTokens,unpackPdfContent} from './pdf-objects.js';
 import {PDFName,PDFRawStream} from './vendor/pdf-lib.mjs';
@@ -11,7 +11,7 @@ const get=(dict,key)=>dict?.lookup(name(key));
 const decoder=new TextDecoder('latin1',{ignoreBOM:true});
 const encoder=new TextEncoder();
 const streamLimit=4*1024*1024;
-const maxCandidates=12;
+const candidatesPerTrial=12;
 const identityMatrix=[1,0,0,1,0,0];
 const isIdentity=matrix=>matrix.length===6 && matrix.every((value,i)=>value===identityMatrix[i]);
 const ordinaryOperators=new Set(('w J j M d ri i G RG K CS SC SCN ' +
@@ -35,7 +35,7 @@ async function pageContent(page) {
 function scan(bytes, resources, height) {
   const fills=[],forms=[],stack=[];
   let g={identity:true,normal:true,opaque:true,components:1,color:'#000000'};
-  let args=[],points=[],moves=0,clip=false,pathTransformed=false;
+  let args=[],points=[],moves=0,secondStart=0,clip=false,pathTransformed=false;
   for (const token of pdfContentTokens(decoder.decode(bytes))) {
     const {value:op}=token;
     if (typeof op!=='string' || op.startsWith('/') || op.startsWith('[')) {
@@ -92,18 +92,22 @@ function scan(bytes, resources, height) {
       case 'm': case 'l': case 'c': case 'v': case 'y': {
         const count=op==='c'?6:op==='v'||op==='y'?4:2;
         if (!numeric(count)) return;
-        if (op==='m') moves++;
+        if (op==='m' && ++moves===2) secondStart=points.length;
         pathTransformed ||= !g.identity;
         for (let i=0;i<count;i+=2) points.push([values[i],height-values[i+1]]);
         break;
       }
-      case 're': moves+=2; break;
+      case 're': moves+=3; break;
       case 'h': break;
       case 'W': case 'W*': clip=true; break;
       case 'f': case 'F': case 'f*': case 'n': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
-        if (op==='f' && !clip && !pathTransformed && moves===1 && points.length>=8 && points.length<=160 &&
+        if (op==='f' && !clip && !pathTransformed && (moves===1 || moves===2) && points.length>=8 && points.length<=320 &&
             g.identity && g.normal && g.opaque && g.color) {
-          fills.push({bounds:paintBounds({points,width:0}),color:g.color,operator:token});
+          const parts=moves===2 ? [points.slice(0,secondStart),points.slice(secondStart)] : [points];
+          if (parts.every(part=>part.length>=8 && part.length<=160)) {
+            fills.push({bounds:paintBounds({points,width:0}),color:g.color,operator:token,
+              parts:parts.map(part=>paintBounds({points:part,width:0}))});
+          }
           if (fills.length>2000) return;
         }
         points=[];
@@ -124,7 +128,7 @@ function candidateInk(item) {
     ((item.freeNotesStraightGeometry && item.points.length===2) ||
       (item.freeNotesPolygon==='rectangle' && item.points.length===5)) &&
     item.line==='solid' && item.opacity===1 && !item.blend && !item.brush && !item.highlighter &&
-    !item.parallelSpacing && !item.tapePattern && !item.shadow && !item.displayWidth &&
+    !item.tapePattern && !item.shadow && !item.displayWidth &&
     !item.originalPdfInkWidths && !item.erasureFragment && !item.freeNotesMaskedInk &&
     (item.widthFactors?.every(factor=>factor===1)??true);
 }
@@ -135,6 +139,21 @@ function measuredWidth(fill,ink) {
   const radii=fill.bounds.map((edge,i)=>(edge-center[i])*(i<2?-1:1));
   const radius=radii.reduce((sum,value)=>sum+value,0)/4;
   if (radius>=.15 && radius<=Math.min(8,ink.width) && radii.every(value=>Math.abs(value-radius)<=.025)) return radius*2;
+}
+
+function matchWidth(fill,ink) {
+  if (fill.color!==ink.color) return;
+  if (!ink.parallelSpacing) return fill.parts.length===1 ? measuredWidth(fill,ink) : undefined;
+  if (fill.parts.length!==2) return;
+  const paths=displayPaths(ink);
+  if (paths.length!==2) return;
+  // The PDF may paint the two outlines in either order. Match both endpoints
+  // and both diameters before removing the shared fill operator.
+  for (const first of [0,1]) {
+    const a=measuredWidth({...fill,bounds:fill.parts[first]},paths[0]);
+    const b=measuredWidth({...fill,bounds:fill.parts[1-first]},paths[1]);
+    if (a && b && Math.abs(a-b)<.01 && Math.max(a,b)<ink.parallelSpacing) return (a+b)/2;
+  }
 }
 
 async function findCandidates(page,source) {
@@ -163,7 +182,7 @@ async function findCandidates(page,source) {
   const matches=[];
   const matchedInks=new Map(), matchedFills=new Map();
   for (const location of locations) for (const fill of location.fills) for (const ink of inks) {
-    const width=measuredWidth(fill,ink);
+    const width=matchWidth(fill,ink);
     if (!width) continue;
     matches.push({location,fill,ink,width});
     matchedInks.set(ink.sourceId,(matchedInks.get(ink.sourceId)??0)+1);
@@ -192,7 +211,12 @@ function replace(bytes,edits) {
 function editPaper(page,plan,candidates) {
   const {context}=page.doc;
   const oldContents=page.node.get(name('Contents')), oldResources=page.node.get(name('Resources'));
-  const locations=new Map(), rootEdits=[];
+  const locations=new Map(), rootEdits=[], registered=[];
+  const register=object=>{
+    const ref=context.register(object);
+    registered.push(ref);
+    return ref;
+  };
   const resources=page.node.Resources()?.clone()??context.obj({});
   const xobjects=get(resources,'XObject')?.clone()??context.obj({});
   for (const {location,fill} of candidates) {
@@ -210,16 +234,17 @@ function editPaper(page,plan,candidates) {
     for (const [key,value] of dict.entries()) stream.dict.set(key,value);
     let key;
     do { key=name(context.addRandomSuffix('NDInk')); } while (xobjects.has(key));
-    xobjects.set(key,context.register(stream));
+    xobjects.set(key,register(stream));
     rootEdits.push({...location.form.operand,value:String(key)});
   }
   if (candidates.some(({location})=>location.form)) resources.set(name('XObject'),xobjects);
   page.node.set(name('Resources'),resources);
-  page.node.set(name('Contents'),context.register(context.flateStream(replace(plan.bytes,rootEdits))));
+  page.node.set(name('Contents'),register(context.flateStream(replace(plan.bytes,rootEdits))));
   return ()=>{
     page.node.set(name('Contents'),oldContents);
     if (oldResources) page.node.set(name('Resources'),oldResources);
     else page.node.delete(name('Resources'));
+    for (const ref of registered) context.delete(ref);
   };
 }
 
@@ -247,26 +272,46 @@ export async function restoreFreeNotesCompanionInk(model) {
       workingPdf??=await readPdf(sourceBytes);
       const paper=workingPdf.getPage(page.paper.index);
       const plan=await findCandidates(paper,eligible);
-      if (!plan?.candidates.length || plan.candidates.length>maxCandidates) continue;
+      if (!plan?.candidates.length) continue;
       const candidates=plan.candidates.map(candidate=>({...candidate,native:{...candidate.ink,
-        displayWidth:candidate.width,freeNotesCompanionSourceWidth:candidate.ink.width}}));
-      undo=editPaper(paper,plan,candidates);
-      const trial={...page,paper:{pdf:workingPdf,index:page.paper.index},linkSource:undefined,
-        annotations:candidates.map(candidate=>candidate.native)};
-      const encoded=await exportNotability({...documentModel(model.name,[trial]),sourceFormat:'freenotes'});
-      const back=await importNotability(await unzip(encoded.bytes),model.name);
-      const edited=back.pages[0];
-      if (!edited?.paper?.originalBytes || back.pages.length!==1 || edited.annotations.length!==candidates.length ||
-          encoded.nativeStrokes!==candidates.length) continue;
-      const rendered=await makePdf(back);
-      const overlay=await makePdf(documentModel(model.name,[{...edited,paper:null,links:[],linkSource:undefined}]));
-      const evidence=await compareCompanionInk(sourceBytes,page.paper.index,edited.paper.originalBytes,rendered,overlay,candidates);
-      const accepted=candidates.flatMap((candidate,index)=>evidence[index] ? [{...candidate,evidence:evidence[index]}] : []);
-      if (!accepted.length) continue;
-      if (accepted.length!==candidates.length) {
-        undo();
-        undo=editPaper(paper,plan,accepted);
+        ...(candidate.ink.parallelSpacing ? {parallelStrokeWidth:candidate.width} : {displayWidth:candidate.width}),
+        freeNotesCompanionSourceWidth:candidate.ink.width}}));
+      const accepted=[];
+      // Isolate render work by batch. The candidate regions do not intersect.
+      for (let offset=0;offset<candidates.length;offset+=candidatesPerTrial) {
+        const batch=candidates.slice(offset,offset+candidatesPerTrial);
+        const revert=editPaper(paper,plan,batch);
+        try {
+          const trial={...page,paper:{pdf:workingPdf,index:page.paper.index},linkSource:undefined,
+            annotations:batch.map(candidate=>candidate.native)};
+          const encoded=await exportNotability({...documentModel(model.name,[trial]),sourceFormat:'freenotes'});
+          const back=await importNotability(await unzip(encoded.bytes),model.name);
+          const edited=back.pages[0];
+          const expectedNativeStrokes=batch.reduce((count,candidate)=>count+
+            (candidate.native.parallelSpacing ? 2 : 1),0);
+          if (!edited?.paper?.originalBytes || back.pages.length!==1 || edited.annotations.length!==expectedNativeStrokes ||
+              encoded.nativeCurves!==expectedNativeStrokes || encoded.nativeStrokes!==batch.length) continue;
+          const rendered=await makePdf(back);
+          const overlay=await makePdf(documentModel(model.name,[{...edited,paper:null,links:[],linkSource:undefined}]));
+          const evidence=await compareCompanionInk(sourceBytes,page.paper.index,edited.paper.originalBytes,rendered,overlay,batch);
+          for (const [index,candidate] of batch.entries()) {
+            const comparison=evidence[index];
+            if (!comparison) continue;
+            if (comparison.rejection) {
+              (entry.retainedInk??=[]).push({modelObject:source.indexOf(candidate.ink)+1,
+                sourceObjectId:candidate.ink.sourceId,reason:comparison.rejection});
+            } else {
+              accepted.push({...candidate,evidence:comparison});
+            }
+          }
+        } catch {
+          // A failed render leaves this batch in the PDF.
+        } finally {
+          revert();
+        }
       }
+      if (!accepted.length) continue;
+      undo=editPaper(paper,plan,accepted);
       restored.push({entry,page,accepted,source});
       undo=undefined;
     } catch {
@@ -289,8 +334,11 @@ export async function restoreFreeNotesCompanionInk(model) {
     entry.flattenedObjects-=accepted.length;
     entry.restoredInk=accepted.map(({ink,width,evidence})=>({modelObject:source.indexOf(ink)+1,
       sourceObjectId:ink.sourceId,geometry:ink.freeNotesPolygon??'line',sourceWidth:ink.width,pdfWidth:width,
+      ...(ink.parallelSpacing ? {splitNativeObjects:2,spacingPt:ink.parallelSpacing,approximation:'parallel-lines-split-into-independent-strokes'} : {}),
       ...evidence,appVerification:'not-tested'}));
   }
+  const pairs=restored.reduce((sum,{accepted})=>sum+accepted.filter(({ink})=>ink.parallelSpacing).length,0);
+  if (pairs) model.warnings.push(pairs+' 组双线已各拆为两条独立笔迹，未保留整体编辑关系');
   model.warnings.push(restored.reduce((sum,{accepted})=>sum+accepted.length,0)+
     ' 条直线或矩形轮廓经配套 PDF 与导出回读渲染对照，已写入 Notability 笔迹层。选择与擦除尚未在客户端验证');
 }

@@ -1,5 +1,7 @@
 // Translate only application messages. Never run replacements over the DOM or user filenames.
 const phrases = new Map(Object.entries({
+  'Notability 笔迹组不完整，已使用整本配套 PDF，页内对象不可单独编辑':'Incomplete Notability ink groups. The complete companion PDF was used. Page objects cannot be edited individually.',
+  '部分几何图形按笔迹路径重建，曲线、箭头和虚线可能有差异':'Some shapes were reconstructed as ink paths. Curves, arrows and dashed lines may differ.',
   '已实现，未完成实际软件验证':'Implemented, pending target-app verification',
   '实验性实现，未完成实际软件验证':'Experimental, pending target-app verification',
   '目标软件视觉及编辑实测：未进行':'Target-app visual and editing checks pending',
@@ -65,6 +67,12 @@ const counts = new Map(Object.entries({
   '个文本对象写入 MarginNote 可编辑卡片，已从 PDF 底图中排除':'text objects saved as editable MarginNote cards and removed from the PDF background.',
   '项附件未随笔记导出':'attachments omitted',
   '页带有导出的 PDF 底图':'pages with exported PDF backgrounds',
+  '个 Notability 笔迹组已通过原生分组回读，整体编辑待实测':'Notability ink groups passed native readback. Whole-group editing remains untested.',
+  '个 Notability 笔迹组已合入 PDF 底图，无法单独编辑':'Notability ink groups were merged into the PDF background and cannot be edited separately.',
+  '个 Notability 文本框使用未验证字体，添加配套 PDF 可保留这些页的排版':'Notability text boxes use unverified fonts. Add a companion PDF to preserve their page layout.',
+  '个 Notability 笔迹组已拆开，无法按原组整体编辑':'Notability ink groups were separated and cannot be edited as the original groups.',
+  '个 StarNote 图形已保留原生定义并通过回读，整体编辑待实测':'StarNote shapes retained their native definitions on readback. Whole-shape editing remains untested.',
+  '个 StarNote 图形拆为多条记录，可能无法整体编辑':'StarNote shapes were split into multiple records and may not be editable as a whole.',
   '页复用原始 PDF 字节':'pages reference the original PDF bytes',
   '页使用重建的 PDF 底图':'pages use rebuilt PDF backgrounds',
   '条写入原生笔迹层':'native strokes', '条合入 PDF 底图':'strokes merged into PDF background',
@@ -104,6 +112,8 @@ function detail(value) {
   if (fontAudit) return 'Notability text font audit. Source fonts '+fontAudit[1]+'; native text objects '+fontAudit[2]+
     ', PDF background text objects '+fontAudit[3]+'; fallback reasons '+(fontAudit[4]||'none')+
     '. Client font substitutions are unknown. App rendering has not been verified.';
+  const overlappedInk=value.match(/^(\d+) 个笔迹对象因前景遮挡保留在 PDF 底图，无法单独编辑$/);
+  if (overlappedInk) return overlappedInk[1]+' ink objects remain in the PDF background to preserve overlapping content. Individual editing is unavailable.';
   const companionText=value.match(/^([0-9]+) 个文本对象随配套 PDF 保留，转换器未重新绘制文字，页内文字无法单独编辑$/);
   if (companionText) return companionText[1]+' text objects were kept in the companion PDF without redrawing. The text cannot be edited individually.';
   const renderedText=value.match(/^([0-9]+) 个文本对象由转换器重新绘制到 PDF 底图，字体和排版可能与源文件不同$/);
