@@ -1,7 +1,7 @@
 import {tapePaths} from './starnote-ink.js';
 import {crc32} from './archive.js';
 import {jpeg2000Size} from './image-size.js';
-import {dashRuns,dashStyle,displayPaths,objectFailure} from './model.js';
+import {dashRuns,dashStyle,displayPaths,objectFailure,sampledEllipse} from './model.js';
 import {drawRichText} from './text-render.js';
 import {drawEllipsePath,moveTo,lineTo,stroke as strokePath,setLineCap,setLineJoin,LineJoinStyle,clip,endPath,rectangle,closePath,fillAndStroke,setFillingColor,setStrokingColor,setLineWidth,setGraphicsState,PDFContentStream} from './vendor/pdf-lib.mjs';
 import {PDFDocument, PDFPage, PDFObjectCopier, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFNumber, PDFNull, PDFOperator, PDFRawStream, PDFRef, rgb, LineCapStyle, degrees, StandardFonts, decodePDFRawStream, BlendMode, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject} from './vendor/pdf-lib.mjs';
@@ -1355,7 +1355,22 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
               output.pushOperators(inkPath(outline,point,()=>ink.width*scale/2,rgbHex(ink.color)));
               continue;
             }
-            const points=ink.points.map(point);
+            let outline=ink.points;
+            if (ink.notabilityShape && !ink.path && ink.closed && ['circle','ellipse'].includes(ink.shapeType)) {
+              const ellipse=sampledEllipse(outline);
+              if (ellipse && outline.length<128) {
+                // Use denser points only for PDF painting. Native converters
+                // still use the original object's geometry and point count.
+                const {center}=ellipse;
+                const u=outline[0].map((v,i)=>v-center[i]);
+                const v=outline[outline.length/4].map((value,i)=>value-center[i]);
+                outline=Array.from({length:128},(_,i)=>{
+                  const angle=2*Math.PI*i/128;
+                  return center.map((value,axis)=>value+u[axis]*Math.cos(angle)+v[axis]*Math.sin(angle));
+                });
+              }
+            }
+            const points=outline.map(point);
             const path=ink.path ? ink.path.map(command => command.code + ' ' + command.points.map(pos=>{const p=point(pos);return p.x+' '+(-p.y);}).join(' ')).join(' ')
               : points.map((p,i)=>(i?'L ':'M ')+p.x+' '+(-p.y)).join(' ')+(ink.closed?' Z':'');
             output.drawSvgPath(path,{x:0,y:0,color:ink.fillOpacity>0?rgbHex(ink.fill):undefined,opacity:ink.fillOpacity,borderColor:ink.width>0?rgbHex(ink.color):undefined,borderOpacity:ink.opacity,borderWidth:ink.width,...(ink.width>0?dashOptions(ink):{})});

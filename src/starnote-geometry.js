@@ -198,15 +198,16 @@ export function starPrimitive(ink,transform) {
         if(t>0 && t<1) bounds.push(a.map((v,k)=>v*(1-t)**2+2*control[k]*t*(1-t)+b[k]*t*t));
       }
     }
-  } else if((type==='circle'||type==='oval') && p.length===73 && dist(p[0],p[72])<1e-5) {
+  } else if((type==='circle'||type==='oval') && [73,129].includes(p.length) && dist(p[0],p.at(-1))<1e-5) {
     const ellipse=sampledEllipse(p.slice(0,-1));
     if(!ellipse) return;
     const {center,rx,ry}=ellipse;
+    const quarter=(p.length-1)/4;
     const corner=(a,b)=>p[a].map((v,i)=>v+p[b][i]-center[i]);
-    const corners=[corner(36,18),corner(0,18),corner(0,54),corner(36,54)];
+    const corners=[corner(2*quarter,quarter),corner(0,quarter),corner(0,3*quarter),corner(2*quarter,3*quarter)];
     kind=Math.abs(rx-ry)<1e-5?'circle':'ellipse';
     geometry={rotatedRect:{corners}};
-    const radius=center.map((v,i)=>Math.hypot(p[0][i]-v,p[18][i]-v));
+    const radius=center.map((v,i)=>Math.hypot(p[0][i]-v,p[quarter][i]-v));
     bounds=[-1,1].map(sign=>center.map((v,i)=>v+sign*radius[i]));
   } else if(starPolygons.has(type) && p.length>=4 && p.length<=32 && dist(p[0],p.at(-1))<1e-5) {
     const vertices=p.slice(0,-1);

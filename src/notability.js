@@ -344,21 +344,28 @@ export async function importNotability(files, name, {collectGroupFailures=false,
   const paperLayout=array(paperModel.pageLayoutArray);
   const pdfName=entry=>get(entry,'kPageLayoutPDFFileNameKey') ||
     get(get(entry,'kPageLayoutPDFFileKey'),'pdfFileName');
+  const pdfPage=entry=>get(entry,'kPageLayoutPDFPageNumberKey');
+  // Native blank pages use NSNotFound (Int64.max) as their PDF page number.
+  const refersToPdf=entry=>pdfName(entry) || get(entry,'kPageLayoutPDFFileKey') ||
+    (pdfPage(entry)>0 && pdfPage(entry)!==Number(9223372036854775807n));
   let layout=richLayout.length ? richLayout : paperLayout;
-  if (richLayout.length && paperLayout.length>richLayout.length && paperLayout.some(pdfName)) {
+  if (richLayout.length && paperLayout.some(pdfName) &&
+      (richLayout.some(pdfName) || paperLayout.length>richLayout.length)) {
     const pageNumber=entry=>get(entry,'kPageLayoutDocumentPageNumberKey');
-    const pdfPage=entry=>get(entry,'kPageLayoutPDFPageNumberKey');
     const mismatch=richLayout.findIndex((entry,index)=>{
       const other=paperLayout[index];
+      if (!other) return false;
+      const name=pdfName(entry), otherName=pdfName(other);
       return pageNumber(entry)!==index+1 || pageNumber(other)!==index+1 ||
-        pdfName(entry)!==pdfName(other) || (pdfName(entry) && pdfPage(entry)!==pdfPage(other));
+        Boolean(refersToPdf(entry))!==Boolean(refersToPdf(other)) ||
+        (name && otherName && (name!==otherName || pdfPage(entry)!==pdfPage(other)));
     });
     if (mismatch!==-1 || !paperLayout.every((entry,index)=>pageNumber(entry)===index+1)) {
       throw objectFailure(mismatch===-1 ? null : mismatch+1,'Notability 页面布局',
         '笔记的两套 PDF 页面布局不一致，无法确定底图页序');
     }
-    // The paper layout extends the same ordered prefix. Keep the richer rows for that prefix.
-    layout=[...richLayout,...paperLayout.slice(richLayout.length)];
+    // The longer layout extends the shared ordered prefix. Keep the richer rows there.
+    if (paperLayout.length>richLayout.length) layout=[...richLayout,...paperLayout.slice(richLayout.length)];
   }
   const pages=[], offsets=[0], papers=new Map();
   if (!layout.length && (array(rich.pdfFiles).length || [...files.keys()].some(path=>
@@ -370,10 +377,8 @@ export async function importNotability(files, name, {collectGroupFailures=false,
   const makeBlank=()=>sheet(pages.at(-1)?.size??blankSize);
   for(const entry of layout) {
     const file=pdfName(entry);
-    const pdfPageNumber=get(entry,'kPageLayoutPDFPageNumberKey');
-    // Native blank pages use NSNotFound (Int64.max) as their PDF page number.
-    const blankPdfPageNumber=pdfPageNumber===Number(9223372036854775807n);
-    if (!file && ((pdfPageNumber>0 && !blankPdfPageNumber) || get(entry,'kPageLayoutPDFFileKey'))) {
+    const pdfPageNumber=pdfPage(entry);
+    if (!file && refersToPdf(entry)) {
       throw objectFailure(pages.length+1,'Notability PDF 底图','页面引用了 PDF，但缺少可读取的底图文件名');
     }
     if(file) {
@@ -799,9 +804,21 @@ function keyedArchive(build,key) {
   objects[1]=build(add,type);
   return writePlist({$archiver:key==='$0'?'GLKeyedArchiver':'NSKeyedArchiver',$version:100000,$top:{[key]:new UID(1)},$objects:objects});
 }
+export function notabilityStrokePrimitive(ink,sourceFormat,transform) {
+  if (ink?.kind!=='stroke') return;
+  if (sourceFormat==='starnote') return starPrimitive(ink,transform);
+  if (sourceFormat!=='freenotes' || !ink.freeNotesSnappedGeometry || ink.freeNotesToolCode!==1 ||
+      ink.freeNotesMaskedInk || ink.erasedFromSourceObjectId || ink.displayWidth!==undefined ||
+      ink.highlighter || ink.brush || ink.dashPattern || ink.dashPhase ||
+      !(ink.width>0) || !Number.isFinite(ink.width) || !ink.points.every(p=>p.length===2 && p.every(Number.isFinite))) return;
+  const geometry=ink.freeNotesPolygon ?? {1002:'curve',2002:'oval',2003:'circle'}[ink.freeNotesCurveType] ??
+    (ink.freeNotesStraightGeometry && !ink.closed ? 'line' : undefined);
+  if (geometry) return starPrimitive({...ink,starGeometry:geometry},transform);
+}
+
 // Notability stores shape positions in the combined drawing order, but
 // tape indices and sensor arrays count only the remaining freehand curves.
-function nativeDrawingShape(ink,scale,top,pageWidth) {
+function nativeDrawingShape(ink,scale,top,pageWidth,sourceFormat) {
   const filled=ink.kind==='shape';
   const polygon=filled && (ink.oneNoteNativePolygon===true || ink.fillOpacity>0);
   if(filled && (!ink.closed || !polygon || ink.path || ink.blend || ink.shadow || ink.behindContent ||
@@ -810,7 +827,7 @@ function nativeDrawingShape(ink,scale,top,pageWidth) {
       !Number.isFinite(ink.opacity) || ink.opacity<0 || ink.opacity>1 ||
       (ink.fillOpacity>0 && (ink.fillOpacity>1 || !/^#[0-9a-f]{6}$/i.test(ink.fill))))) return;
   const transform=([x,y])=>[x/scale-pageWidth/38.4,y/scale+top];
-  let primitive=starPrimitive(filled?{...ink,opacity:1}:ink,transform);
+  let primitive=filled ? starPrimitive({...ink,opacity:1},transform) : notabilityStrokePrimitive(ink,sourceFormat,transform);
   if(!primitive && polygon && ink.points.length<=256 && !ink.widthFactors?.some(n=>n!==1) &&
       !ink.tapePattern && ink.points.every(p=>p.length===2 && p.every(Number.isFinite))) {
     const points=ink.points.map(transform).filter(([x,y],i,all)=>!i || Math.hypot(x-all[i-1][0],y-all[i-1][1])>1e-8);
@@ -950,9 +967,11 @@ function normalizeNotabilityFont(font) {
 }
 
 const notabilitySafeFont = /^(?:helvetica(?:neue)?|arial|georgia|times(?:newroman(?:ps)?)?|courier(?:new)?|menlo|monaco|avenir(?:next)?|futura|pingfang(?:sc|tc|hk)?|songti(?:sc|tc)?|stheiti|hiragino(?:sansgb|minchopron)|applecoloremoji|sf(?:pro(?:display|text)?|mono|compact|arabic|camera|ui)|noteworthy)$/;
+const appleChinesePostScriptFont = /^(?:STSongti-SC-(?:Black|Bold|Light|Regular)|STSongti-TC-(?:Bold|Light|Regular)|STKaiti(?:SC|TC)-(?:Black|Bold|Regular)|STHeiti(?:SC|TC)-(?:Light|Medium)|HiraginoSansGB-W[36]|PingFang(?:SC|TC|HK)-(?:Ultralight|Thin))$/i;
 
 export function isKnownNotabilityFont(font) {
-  return typeof font==='string' && notabilitySafeFont.test(normalizeNotabilityFont(font));
+  return typeof font==='string' && (appleChinesePostScriptFont.test(font) ||
+    notabilitySafeFont.test(normalizeNotabilityFont(font)));
 }
 
 function hasNotabilitySafeFont(item) {
@@ -1063,11 +1082,10 @@ export async function exportNotability(model, {editableText = false, includeReco
         original.signature===shapeAppearance(ink) ? relocateShape(original,top,scale) : null;
       const nativeShape=shapeRecord ? {kind:original.kind,record:shapeRecord} : null;
       const lift=nativeInk && model.sourceFormat==='goodnotes' && !ink.tapePattern && ink.opacity===1;
-      const filledShape=ink.kind==='shape' &&
-        ink.points.every(([x,y])=>x>=0 && x<=page.size[0] && y>=0 && y<page.size[1]) &&
-        nativeDrawingShape(ink,scale,top,width);
-      return {ink,objectIndex,text,textFallback,pixels,nativeInk,nativeDash,nativeShape,filledShape,lift,recognitionGlyph,patternedTapePdf,
-        canLift:text||pixels||nativeInk||!!nativeShape||!!filledShape};
+      const mappedShape=(ink.kind==='shape' && !ink.points.some(outsidePage) || nativeInk) &&
+        nativeDrawingShape(ink,scale,top,width,model.sourceFormat);
+      return {ink,objectIndex,text,textFallback,pixels,nativeInk,nativeDash,nativeShape,mappedShape,lift,recognitionGlyph,patternedTapePdf,
+        canLift:text||pixels||nativeInk||!!nativeShape||!!mappedShape};
     });
     if (model.sourceFormat==='note') for (const [i,entry] of planned.entries()) {
       const part=entry.ink.notabilityGroupPart;
@@ -1114,7 +1132,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       // Notability displays native ink above canvas media.
       if (foreground && !ink.behindContent) foreground.add(bounds);
       entry.pdf=!entry.canLift || pdfBounds.overlaps(bounds) || (starUnderlay(ink) && foreground.overlaps(bounds)) ||
-        ((entry.nativeInk||entry.nativeShape||entry.filledShape) && mediaBounds.overlaps(bounds));
+        ((entry.nativeInk||entry.nativeShape||entry.mappedShape) && mediaBounds.overlaps(bounds));
       if(entry.pdf) {
         pdfBounds.add(entry.lift || entry.text ? notabilityPaintBounds(ink,scale,false) : bounds);
         // PDF's default miter limit allows sharp joins to extend up to five
@@ -1130,7 +1148,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       base.pages[n-1].annotations=planned.filter(entry=>entry.pdf).map(entry=>entry.ink);
       preparedBackgrounds.add(n);
     }
-    for(const {ink,objectIndex,text,textFallback,pixels,pdf,canLift,lift,nativeDash,filledShape,recognitionGlyph,patternedTapePdf,
+    for(const {ink,objectIndex,text,textFallback,pixels,pdf,canLift,lift,nativeDash,mappedShape,recognitionGlyph,patternedTapePdf,
       nativeShape:originalShape,group} of planned) {
       const trace={page:pageIndex+1,sourcePage:n,modelObject:objectIndex+1,sourceObjectId:ink.sourceId,
         modelKind:ink.kind,method:pdf?'pdf-background':'native-layer',targetObjects:[],appVerification:'not-tested'};
@@ -1189,7 +1207,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         continue;
       }
       const nativeShape=originalShape ? {kind:originalShape.kind,shape:{...originalShape.record,uuid:uuidBytes()}} :
-        filledShape || (model.sourceFormat==='starnote' && ink.kind==='stroke' && nativeDrawingShape(ink,scale,top,width));
+        mappedShape;
       if(nativeShape) {
         shapeTable.indices.push(lengths.length+shapeTable.shapes.length+groupRecords.length);
         shapeTable.kinds.push(nativeShape.kind);
@@ -1507,7 +1525,7 @@ export async function exportNotability(model, {editableText = false, includeReco
   if(flattenedForOrder) warnings.push(flattenedForOrder+' 个对象为保留遮挡顺序写入 PDF，无法单独编辑');
   if(Object.keys(reviewPattern).length) warnings.push('原生胶带使用 Notability 的纹理和端点');
   if(nativeText) warnings.push('原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框');
-  warnings.push('在 Notability 中长按“新建”，选择“批量导入”并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件');
+  warnings.push('在 Notability 中长按“新建”可批量导入。若在 Mac 上打开单个 .note 后没有出现新笔记，请新建空白笔记，点页内“导入”并选取下载的 .note 文件。请核对页数和对象遮挡顺序');
   const flattenedObjects=objectEncoding.filter(entry=>entry.method==='pdf-background').length;
   const method=base.originalPdf && sameBytes(backgroundPdf,base.originalPdf) ? 'original-bytes' : 'rebuilt';
   const pdfBackgrounds=base.pageOrder.map((sourcePage,index)=>({

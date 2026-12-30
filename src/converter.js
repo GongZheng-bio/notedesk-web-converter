@@ -9,10 +9,10 @@ import {pdfPageBookmarkEntries} from './pdf.js';
 import {importFreeNotes, exportFreeNotes, matchesFreeFullPageText, restampMaskedInk} from './freenotes.js';
 
 import {importGoodNotes, exportGoodNotes, goodNotesTextReflows} from './goodnotes.js';
-import {importNotability, exportNotability, notabilityTextFallback, notabilityImageAtPageBoundary, isKnownNotabilityFont, sameNotabilityGroupMember, sameNotabilityGroup} from './notability.js';
+import {importNotability, exportNotability, notabilityTextFallback, notabilityImageAtPageBoundary, isKnownNotabilityFont, sameNotabilityGroupMember, sameNotabilityGroup, notabilityStrokePrimitive} from './notability.js';
 import {importMarginNote, exportMarginNote} from './marginnote.js';
 import {insertBlanks} from './margin-layout.js';
-import {starGeometryAppearance, starPrimitive} from './starnote-geometry.js';
+import {starGeometryAppearance} from './starnote-geometry.js';
 import {importStarNote} from './starnote.js';
 import {exportStarNote,starNoteTextAppearanceIssues} from './starnote-export.js';
 import {importOneNote,importOneNotePackage} from './onenote.js';
@@ -969,24 +969,23 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       const sourcePoints=normalizedPoints(original?.points);
       const targetPoints=normalizedPoints(actual.points);
       const sameVertices=samePoints(sourcePoints,targetPoints);
-      const nativeStarShape=target==='note' && model.sourceFormat==='starnote' && original?.kind==='stroke'
-        ? starPrimitive(original,p=>p) : undefined;
-      const quadratic=nativeStarShape?.geometry.controlPoint1;
+      const nativeStrokeShape=target==='note' ? notabilityStrokePrimitive(original,model.sourceFormat,p=>p) : undefined;
+      const quadratic=nativeStrokeShape?.geometry.controlPoint1;
       const sameCurve=quadratic && Array.isArray(actual.points) && samePoints([
-        nativeStarShape.geometry.startPt,quadratic,nativeStarShape.geometry.endPt,
+        nativeStrokeShape.geometry.startPt,quadratic,nativeStrokeShape.geometry.endPt,
       ],sampledQuadratic(actual.points));
       const starEllipse=target==='starnote' && actual.sourceType===40 && ['circle','oval'].includes(actual.starGeometry);
       const ellipseType=snappedShape ? {2002:'ellipse',2003:'circle'}[actual.freeNotesCurveType] :
         starEllipse ? (actual.starGeometry==='oval'?'ellipse':'circle') :
-          ['circle','ellipse'].includes(nativeStarShape?.kind) ? nativeStarShape.kind : undefined;
+          ['circle','ellipse'].includes(nativeStrokeShape?.kind) ? nativeStrokeShape.kind : undefined;
       const sourceEllipse=ellipseType && sourcePoints ? sampledEllipse(sourcePoints) : null;
       const targetEllipse=ellipseType && targetPoints ? sampledEllipse(targetPoints) : null;
       const sameEllipse=sourceEllipse && targetEllipse &&
         sourceEllipse.center.every((value,i)=>numericClose(value,targetEllipse.center[i])) &&
         sourceEllipse.axes.every((value,i)=>Math.abs(value-targetEllipse.axes[i])<1e-8*Math.max(1,Math.abs(value)));
-      const unpaintedFill=(starShapePath || snappedShape || nativeStarShape) &&
+      const unpaintedFill=(starShapePath || snappedShape || nativeStrokeShape) &&
         (original?.fillOpacity??(original?.fill?1:0))===0 && (actual.fillOpacity??(actual.fill?1:0))===0;
-      const expectedClosed=nativeStarShape ? nativeStarShape.kind!=='line' :
+      const expectedClosed=nativeStrokeShape ? nativeStrokeShape.kind!=='line' :
         original?.closed??Boolean(original?.starGeometry && original.starGeometry!=='line');
       const shapeProperties=[['closed',expectedClosed,actual.closed??false],
         ['color',original?.color??'#000000',actual.color??'#000000'],['opacity',original?.opacity??1,actual.opacity??1],
@@ -994,7 +993,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         ['line',original?.line??'solid',actual.line??'solid'],['blend',!!original?.blend,!!actual.blend],
         ['shadow',original?.shadow,actual.shadow],['behindContent',!!original?.behindContent,!!actual.behindContent],
         ['width',original?.width,actual.width]];
-      const mappedShapeType=nativeStarShape?.kind??original?.shapeType??original?.starGeometry;
+      const mappedShapeType=nativeStrokeShape?.kind??original?.shapeType??original?.starGeometry;
       if (mappedShapeType!==undefined && !original?.oneNoteNativePolygon)
         shapeProperties.push(['shapeType',mappedShapeType,starEllipse && sameEllipse && mappedShapeType==='ellipse' ? 'ellipse' :
           actual.shapeType??ellipseType??actual.starGeometry??actual.freeNotesPolygon??(actual.freeNotesStraightGeometry ? 'line' : undefined)]);
@@ -1002,7 +1001,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         const equal=typeof before==='number' && typeof after==='number'?numericClose(before,after):before===after;
         return equal?[]:[{property,before,after}];
       });
-      const geometryCompared=(original?.kind==='shape' || (starShapePath && original?.starGeometry) || nativeStarShape) &&
+      const geometryCompared=(original?.kind==='shape' || (starShapePath && original?.starGeometry) || nativeStrokeShape) &&
         (actual.kind==='shape' || starShapePath || snappedShape && Boolean(actual.freeNotesPolygon || actual.freeNotesStraightGeometry || sourceEllipse && targetEllipse)) &&
         Array.isArray(original.points) && Array.isArray(actual.points);
       if (geometryCompared) {
@@ -1014,7 +1013,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
           shapeComparison.attributeDifferences.push({page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,
             targetObjectId:record.targetObjectId,modelObject:record.modelObject,differences});
         }
-        if (nativeStarShape && (!sameGeometry || differences.length)) {
+        if (nativeStrokeShape && (!sameGeometry || differences.length)) {
           objectIssues.push({...record,sourcePage,geometryMatched:sameGeometry,attributeDifferences:differences,
             reason:'Notability 回读的原生图形路径或绘制属性与源图形不一致'});
         }

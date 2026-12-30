@@ -3670,6 +3670,13 @@ test('Notability to FreeNotes retains opaque straight lines and polygon outlines
   const repeated=await convert(new File([result.bytes],'Native outlines.freenotes'),'freenotes',{roundTrip:true});
   assert.equal(repeated.report.readbackVerification.status,'passed');
   assert.equal(repeated.report.nativeObjects.shape,3);
+  const returned=await convert(new File([result.bytes],'Native outlines.freenotes'),'note');
+  const returnedModel=await importNotability(await unzip(returned.bytes),model.name);
+  assert.deepEqual(returnedModel.pages[0].annotations.map(item=>item.shapeType),['line','triangle','rectangle']);
+  assert.equal(returned.report.nativeObjects.shape,3);
+  assert.equal(returned.report.readbackVerification.shapeComparison.comparedRecords,3);
+  assert.equal(returned.report.readbackVerification.shapeComparison.geometryMismatches,0);
+  assert.equal(returned.report.readbackVerification.shapeComparison.attributeMismatches,0);
 });
 
 test('Notability to FreeNotes retains circles and rotated ellipses across native sampling rates', async () => {
@@ -3699,6 +3706,13 @@ test('Notability to FreeNotes retains circles and rotated ellipses across native
   assert.equal(repeated.report.nativeObjects.shape,2);
   const repeatedModel=await importFreeNotes(await unzip(repeated.bytes),model.name);
   assert.deepEqual(repeatedModel.pages.map(p=>p.annotations[0].freeNotesCurveType),[2003,2002]);
+  const returned=await convert(new File([result.bytes],'Oval outlines.freenotes'),'note');
+  const returnedModel=await importNotability(await unzip(returned.bytes),model.name);
+  assert.deepEqual(returnedModel.pages.map(p=>p.annotations[0].shapeType),['circle','ellipse']);
+  assert.equal(returned.report.nativeObjects.shape,2);
+  assert.equal(returned.report.readbackVerification.shapeComparison.comparedRecords,2);
+  assert.equal(returned.report.readbackVerification.shapeComparison.geometryMismatches,0);
+  assert.equal(returned.report.readbackVerification.shapeComparison.attributeMismatches,0);
   for (const [i,page] of repeatedModel.pages.entries()) {
     const points=page.annotations[0].points;
     const expected=restored.pages[i].annotations[0].points;
@@ -5047,16 +5061,19 @@ test('Notability round trips preserve marker compositing without scaling widths 
 });
 
 test('Notability separates both rails of a FreeNotes double line',async()=>{
-  const ink={...stroke([[10,30],[80,30]],[3,3],'#ff0000',1),parallelSpacing:6};
-  const out=await exportNotability(documentModel('双线',[sheet([100,100],null,[ink])]));
+  const ink={...stroke([[10,30],[80,30]],[3,3],'#ff0000',1),parallelSpacing:6,
+    freeNotesSnappedGeometry:true,freeNotesStraightGeometry:true,freeNotesToolCode:1};
+  const source=documentModel('双线',[sheet([100,100],null,[ink])]);
+  source.sourceFormat='freenotes';
+  const out=await exportNotability(source);
   assert.equal(out.nativeStrokes,1);
   assert.equal(out.nativeCurves,2);
+  assert.equal(out.nativeShapes,0);
   const model=await importNotability(await unzip(out.bytes),'双线');
   assert.deepEqual(model.pages[0].annotations.map(item=>Math.round(item.points[0][1])),[27,33]);
   const ids=out.objectEncoding[0].targetObjects.map(item=>item.targetObjectId);
   assert.equal(new Set(ids).size,2);
   assert.deepEqual(model.pages[0].annotations.map(item=>item.targetObjectId),ids);
-  const source=documentModel('双线',[sheet([100,100],null,[ink])]);
   const readback=await verifyExportReadback(out.bytes,'note','双线',source,out.objectEncoding,out.pdfBackgrounds);
   assert.equal(readback.strokeComparison.uncomparedRecords,2);
   assert.equal(readback.strokeComparison.pressureDifferences.length,1);
@@ -5272,11 +5289,12 @@ test('FreeNotes Helvetica Neue remains eligible for Notability native text',asyn
   assert.deepEqual(result.report.fontVerification.fallbackReasons,[]);
 });
 
-test('FreeNotes common macOS font names with spaces remain eligible for Notability native text',async()=>{
-  const fonts=['PingFang SC','SF Pro Display Bold','Times New Roman','Apple Color Emoji','TimesNewRomanPS-BoldMT'];
-  const annotations=fonts.map((font,index)=>({kind:'text',text:'Font '+index,fontKey:font,fontSize:18,
+test('FreeNotes common macOS families and PostScript faces remain eligible for Notability native text',async()=>{
+  const fonts=['PingFang SC','SF Pro Display Bold','Times New Roman','Apple Color Emoji','TimesNewRomanPS-BoldMT',
+    'STSongti-SC-Black','STSongti-TC-Light','STKaitiSC-Bold','STHeitiTC-Medium','HiraginoSansGB-W6','PingFangSC-Ultralight'];
+  const annotations=fonts.map((font,index)=>({kind:'text',text:font==='Apple Color Emoji'?'🌙':'字体 ABC '+index,fontKey:font,fontSize:18,
     rect:[20,30+index*35,180,60+index*35]}));
-  const source=await exportFreeNotes(documentModel('Common macOS fonts',[sheet([300,240],null,annotations)]));
+  const source=await exportFreeNotes(documentModel('Common macOS fonts',[sheet([300,440],null,annotations)]));
   const result=await convert(new File([source.bytes],'Common macOS fonts.freenotes'),'note',{editableText:true});
   assert.equal(result.report.fontVerification.nativeTextObjects,fonts.length);
   assert.equal(result.report.fontVerification.pdfBackgroundTextObjects,0);
@@ -5531,6 +5549,7 @@ test('Notability recovers the paper layout when the rich-text layout is missing'
     error.objectIssue?.page===1 && /缺少可读取的底图文件名/.test(error.message));
   pdfFile.pdfFileName=originalName;
   const rows=ref(rich.pageLayoutArray)['NS.objects'];
+  const first=rows[0];
   const tail=rows.pop();
   files.set(path,writePlist(archive));
   const recovered=await convert(new File([zipStore([...files])],'truncated-layout.note'),'goodnotes');
@@ -5542,6 +5561,15 @@ test('Notability recovers the paper layout when the rich-text layout is missing'
   files.set(path,writePlist(archive));
   await assert.rejects(convert(new File([zipStore([...files])],'conflicting-layout.note'),'pdf'),error=>
     error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 页面布局'));
+  rows.splice(0,1,first,tail);
+  const firstRich=ref(first);
+  const pdfPageIndex=firstRich['NS.keys'].findIndex(key=>ref(key)==='kPageLayoutPDFPageNumberKey');
+  const originalPage=firstRich['NS.objects'][pdfPageIndex];
+  firstRich['NS.objects'][pdfPageIndex]=new UID(archive.$objects.push(2)-1);
+  files.set(path,writePlist(archive));
+  await assert.rejects(convert(new File([zipStore([...files])],'conflicting-equal-length-layout.note'),'pdf'),error=>
+    error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 页面布局'));
+  firstRich['NS.objects'][pdfPageIndex]=originalPage;
   delete rich.pageLayoutArray;
   files.set(path,writePlist(archive));
   const result=await convert(new File([zipStore([...files])],'paper-layout.note'),'goodnotes');

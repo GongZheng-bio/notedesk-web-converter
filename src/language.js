@@ -49,7 +49,7 @@ const phrases = new Map(Object.entries({
   '请在支持本地笔记导入的 StarNote 客户端中导入此文件。macOS StarNote 1.0.0 未提供本地导入入口':'Import this file in a StarNote client that supports local notebook import. StarNote 1.0.0 for macOS has no local import option.',
   '已提取部分 PDF 对象，其他内容保留在底图。字体、位置和遮挡顺序可能变化':'Some PDF objects were extracted. Other content remains in the background. Fonts, positions and layer order may change.',
   '原生文本框可能出现白底或文字截断，优先还原版面时请关闭原生文本框':'Text boxes may have a white background or clipped text. Turn off native text boxes to preserve the layout.',
-  '在 Notability 中长按“新建”，选择“批量导入”并选取仅含目标文件的文件夹。图片、笔迹和底图的遮挡顺序可能变化，请保留原件':'In Notability, press and hold New, choose Bulk Import and select a folder containing only the converted files. Layer order may change. Keep the originals.',
+  '在 Notability 中长按“新建”可批量导入。若在 Mac 上打开单个 .note 后没有出现新笔记，请新建空白笔记，点页内“导入”并选取下载的 .note 文件。请核对页数和对象遮挡顺序':'In Notability, press and hold New for Bulk Import. On a Mac, if opening a single .note file does not add a note, create a blank note, click Import on the page, and select the downloaded .note file. Check the page count and layer order.',
   '页面书签未随笔记导出':'Page bookmarks were omitted.', '尚未识别此纸张样式，线格可能缺失':'Unrecognized paper style. Grid lines may be missing.',
   '原生对象与底图内容重叠时，遮挡顺序可能改变':'Layer order may change where objects overlap the background.',
   '原字体需在目标设备可用，否则自由笔记可能替换字体':'FreeNotes may substitute fonts missing on the destination device.',

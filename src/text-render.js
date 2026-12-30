@@ -3,24 +3,36 @@ const flags = ['bold','italic','underline','strikethrough','fontKey','fontSize',
 export function hasCharacterHighlight(item) {
   return item.kind==='text' && Boolean(item.highlightColor || item.runs?.some(run=>run.highlightColor));
 }
-const pingFangWeights = {Ultralight:100,Thin:200,Light:300,Regular:400,Medium:500,Semibold:600};
+const appleWeights={Ultralight:100,Thin:200,Light:300,Regular:400,Medium:500,Semibold:600,Bold:700,Black:900};
+const fontFamilies={HelveticaNeue:'Helvetica Neue',TimesNewRomanPS:'Times New Roman',CourierNewPS:'Courier New',
+  AvenirNext:'Avenir Next',AppleColorEmoji:'Apple Color Emoji'};
+
+// PostScript names in note archives can differ from the CSS family and weight.
+function canvasFace(face) {
+  const chinese=/^(PingFang|STSongti|STKaiti|STHeiti)-?(SC|TC|HK)-(Ultralight|Thin|Light|Regular|Medium|Semibold|Bold|Black)$/.exec(face);
+  if (chinese) {
+    const [,name,region,variant]=chinese;
+    // Heiti SC/TC Light and Medium are the regular and bold faces on macOS.
+    const weight=name==='STHeiti' ? (variant==='Medium'?700:400) : appleWeights[variant];
+    return {family:name.replace(/^ST/,'')+' '+region,weight};
+  }
+  if (face==='HiraginoSansGB-W3' || face==='HiraginoSansGB-W6') {
+    return {family:'Hiragino Sans GB',weight:face.endsWith('W6')?700:400};
+  }
+  const named=/^(HelveticaNeue|Helvetica|Arial|TimesNewRomanPS|CourierNewPS|Georgia|Menlo|AvenirNext)(?:-(Regular|Medium|Bold|Italic|Oblique|BoldItalic|BoldOblique))?(?:MT)?$/.exec(face);
+  const family=named?.[1]??face;
+  const variant=named?.[2]??'';
+  return {family:Object.hasOwn(fontFamilies,family)?fontFamilies[family]:family,
+    weight:variant.startsWith('Bold')?700:appleWeights[variant]??400,italic:/Italic|Oblique/.test(variant)};
+}
+
 export function canvasTextFont(style,size) {
   const face=String(style.fontKey??'').replace(/[^\p{L}\p{N} _-]/gu,'');
-  // Apple archives use PostScript names, while CSS resolves font families.
-  const pingFang=/^PingFang(SC|TC|HK)-(Ultralight|Thin|Light|Regular|Medium|Semibold)$/.exec(face);
-  const named=/^(HelveticaNeue|Helvetica|Arial|TimesNewRomanPS|CourierNewPS|Georgia|Menlo|AvenirNext)(?:-(Regular|Medium|Bold|Italic|Oblique|BoldItalic|BoldOblique))?(?:MT)?$/.exec(face);
-  const family=pingFang ? 'PingFang '+pingFang[1] : named ? ({
-    HelveticaNeue:'Helvetica Neue',TimesNewRomanPS:'Times New Roman',CourierNewPS:'Courier New',
-    AvenirNext:'Avenir Next',
-  }[named[1]]??named[1]) : face==='AppleColorEmoji' ? 'Apple Color Emoji' : face;
-  const namedWeight=named?.[2]??'';
-  // Goodnotes records its bold PingFang text with both the Semibold face
-  // and an RTF bold flag. The named face already supplies that weight.
-  const weight=(style.bold || namedWeight.startsWith('Bold')) && pingFang?.[2]!=='Semibold' ? 'bold ' :
-    pingFang && pingFang[2]!=='Regular' ? pingFangWeights[pingFang[2]]+' ' :
-    namedWeight==='Medium' ? '500 ' : '';
-  const italic=style.italic || /Italic|Oblique/.test(namedWeight);
-  return (italic?'italic ':'')+weight+size+'px '+
+  const {family,weight,italic}=canvasFace(face);
+  // Semibold PingFang already includes the bold trait from the archived RTF.
+  const effectiveWeight=style.bold && weight<600 ? 700 : weight;
+  const prefix=effectiveWeight===700 ? 'bold ' : effectiveWeight===400 ? '' : effectiveWeight+' ';
+  return (style.italic || italic?'italic ':'')+prefix+size+'px '+
     (family?JSON.stringify(family)+', ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
 }
 
