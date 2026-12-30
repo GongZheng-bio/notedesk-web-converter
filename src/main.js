@@ -127,8 +127,8 @@ function labelRow(row) {
     ? 'Preserve all pages from the PDF. Page objects cannot be edited individually.'
     : '使用配套 PDF 保留整本外观，页内对象不可单独编辑。';
   if (row.erasureLabel) row.erasureLabel.textContent = en
-    ? 'Recover partially erased ink (experimental). Cut edges are approximate. A companion PDF takes priority.'
-    : '恢复局部擦除笔迹（实验）。擦除边缘为近似结果，优先使用配套手写 PDF。';
+    ? 'Recover partially erased ink (experimental). Cut edges are approximate. Pages that need the companion PDF retain its appearance.'
+    : '恢复局部擦除笔迹（实验）。擦除边缘为近似结果，需要配套 PDF 的页面会保留 PDF 外观。';
   row.status.textContent = localized(row.message);
 }
 function renderLanguage() {
@@ -214,7 +214,8 @@ function updateActions() {
     row.remove.disabled = batchBusy;
     if (row.appearancePdf) row.appearancePdf.disabled = batchBusy;
     if (row.preserveAllPdfPages) row.preserveAllPdfPages.disabled = batchBusy || !row.appearancePdf.files.length;
-    if (row.recoverErasedInk) row.recoverErasedInk.disabled = batchBusy || Boolean(row.appearancePdf.files.length);
+    if (row.recoverErasedInk) row.recoverErasedInk.disabled = batchBusy ||
+      Boolean(row.appearancePdf.files.length && row.preserveAllPdfPages?.checked);
   }
 }
 function renderErrors() {

@@ -124,21 +124,51 @@ function scan(bytes, resources, height) {
 }
 
 function candidateInk(item) {
-  return item.kind==='stroke' && item.sourceId && item.freeNotesSnappedGeometry &&
-    ((item.freeNotesStraightGeometry && item.points.length===2) ||
-      (item.freeNotesPolygon==='rectangle' && item.points.length===5)) &&
+  const geometry=item.freeNotesSnappedGeometry &&
+    ((item.freeNotesStraightGeometry && item.points?.length===2) ||
+      (item.freeNotesPolygon==='rectangle' && item.points?.length===5));
+  const freehand=!item.freeNotesSnappedGeometry && item.points?.length>0 && item.points.length<=32;
+  return item.kind==='stroke' && item.sourceId && (item.points.length===1 || geometry || freehand) &&
     item.line==='solid' && item.opacity===1 && !item.blend && !item.brush && !item.highlighter &&
     !item.tapePattern && !item.shadow && !item.displayWidth &&
     !item.originalPdfInkWidths && !item.erasureFragment && !item.freeNotesMaskedInk &&
-    (item.widthFactors?.every(factor=>factor===1)??true);
+    (freehand || (item.widthFactors?.every(factor=>factor===1)??true));
 }
 
 function measuredWidth(fill,ink) {
   if (fill.color!==ink.color || !fill.bounds) return;
   const center=paintBounds({...ink,width:0});
+  const maxRadius=Math.min(8,ink.width);
+  // Reject unrelated outlines before fitting pressure on long strokes.
   const radii=fill.bounds.map((edge,i)=>(edge-center[i])*(i<2?-1:1));
+  if (radii.some(radius=>radius<-.025 || radius>maxRadius+.025)) return;
+  if (maxRadius<.15) return;
+  if (ink.widthFactors?.some(factor=>factor!==1)) {
+    // The outer edges of a piecewise-linear pressure stroke occur at samples.
+    // Fit a single scale for the original pressure profile before comparing pixels.
+    const edges=radius=>{
+      const bounds=[Infinity,Infinity,-Infinity,-Infinity];
+      for (const [index,[x,y]] of ink.points.entries()) {
+        const r=radius*ink.widthFactors[index];
+        bounds[0]=Math.min(bounds[0],x-r); bounds[1]=Math.min(bounds[1],y-r);
+        bounds[2]=Math.max(bounds[2],x+r); bounds[3]=Math.max(bounds[3],y+r);
+      }
+      return bounds;
+    };
+    const span=([l,t,r,b])=>r-l+b-t;
+    const expected=span(fill.bounds);
+    let low=.15,high=maxRadius;
+    for (let i=0;i<16;i++) {
+      const mid=(low+high)/2;
+      if (span(edges(mid))<expected) low=mid;
+      else high=mid;
+    }
+    const radius=(low+high)/2;
+    if (edges(radius).every((value,i)=>Math.abs(value-fill.bounds[i])<=.025)) return radius*2;
+    return;
+  }
   const radius=radii.reduce((sum,value)=>sum+value,0)/4;
-  if (radius>=.15 && radius<=Math.min(8,ink.width) && radii.every(value=>Math.abs(value-radius)<=.025)) return radius*2;
+  if (radius>=.15 && radius<=maxRadius && radii.every(value=>Math.abs(value-radius)<=.025)) return radius*2;
 }
 
 function matchWidth(fill,ink) {
@@ -333,12 +363,14 @@ export async function restoreFreeNotesCompanionInk(model) {
     page.annotations=accepted.map(({native})=>native);
     entry.flattenedObjects-=accepted.length;
     entry.restoredInk=accepted.map(({ink,width,evidence})=>({modelObject:source.indexOf(ink)+1,
-      sourceObjectId:ink.sourceId,geometry:ink.freeNotesPolygon??'line',sourceWidth:ink.width,pdfWidth:width,
+      sourceObjectId:ink.sourceId,geometry:ink.points.length===1 ? 'dot' :
+        ink.freeNotesPolygon??(ink.freeNotesStraightGeometry ? 'line' : 'freehand'),
+      sourceWidth:ink.width,pdfWidth:width,
       ...(ink.parallelSpacing ? {splitNativeObjects:2,spacingPt:ink.parallelSpacing,approximation:'parallel-lines-split-into-independent-strokes'} : {}),
       ...evidence,appVerification:'not-tested'}));
   }
   const pairs=restored.reduce((sum,{accepted})=>sum+accepted.filter(({ink})=>ink.parallelSpacing).length,0);
   if (pairs) model.warnings.push(pairs+' 组双线已各拆为两条独立笔迹，未保留整体编辑关系');
   model.warnings.push(restored.reduce((sum,{accepted})=>sum+accepted.length,0)+
-    ' 条直线或矩形轮廓经配套 PDF 与导出回读渲染对照，已写入 Notability 笔迹层。选择与擦除尚未在客户端验证');
+    ' 个笔迹对象经配套 PDF 与导出回读渲染对照，已写入 Notability 笔迹层。选择与擦除尚未在客户端验证');
 }

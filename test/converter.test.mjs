@@ -4056,7 +4056,8 @@ test('FreeNotes experimental erasure clips between samples and preserves pressur
     targetObjectIds:trace.targetObjects.map(target=>target.targetObjectId)})));
   const reference=await PDFDocument.create();
   reference.addPage([791,900]).drawRectangle({x:15,y:30,width:37,height:9});
-  const fallback=await convert(file,'goodnotes',{recoverErasedInk:true,appearancePdf:new Blob([await reference.save()])});
+  const fallback=await convert(file,'goodnotes',{recoverErasedInk:true,preserveAllPdfPages:true,
+    appearancePdf:new Blob([await reference.save()])});
   assert.equal(fallback.report.erasureRecovery,undefined);
   assert.equal(fallback.report.appearancePages[0].page,1);
   const reopened=await importGoodNotes(await unzip(converted.bytes),source.name);
@@ -4068,6 +4069,29 @@ test('FreeNotes experimental erasure clips between samples and preserves pressur
       assert.ok(Math.abs(fragment.width*fragment.widthFactors[sample]-actual.width*actual.widthFactors[sample])<1e-5);
     }
   }
+});
+
+test('FreeNotes clips ink against a widening eraser without expanding the narrow end',async()=>{
+  const pen=stroke([[10,20],[90,20]],[2,2],'#345678',1);
+  const model=documentModel('Variable eraser',[sheet([791,900],null,[pen])]);
+  const files=await unzip((await exportFreeNotes(model)).bytes);
+  const layer=[...files.keys()].find(path=>path.includes('/FNPages/') && path.endsWith('.dat'));
+  const ink=new Wire(files.get(layer)).sub(3).sub(2).data(1);
+  const maskPath=concat([[50,10,2],[50,30,10]].map(([x,y,width])=>
+    field(2,concat([field(1,pairs(x,y)),field(3,pairs(width,width))]))));
+  const mask=field(5,concat([field(2,field(1,101)),field(4,maskPath)]));
+  files.set(layer,field(3,concat([field(1,'variable-eraser'),field(2,field(1,concat([ink,mask])))])));
+  const file=new File([zipStore([...files])],'Variable eraser.freenotes');
+  const {bytes,report}=await convert(file,'goodnotes',{recoverErasedInk:true});
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.equal(report.erasureRecovery.outputCounts.native,2);
+  const [page]=(await importGoodNotes(await unzip(bytes),model.name)).pages;
+  const [left,right]=page.annotations;
+  // The combined radius at y=20 is 4 and the eraser radius slope is 0.2.
+  const halfGap=4/Math.sqrt(1-.2**2);
+  assert.ok(Math.abs(left.points.at(-1)[0]-(50-halfGap))<1e-5);
+  assert.ok(Math.abs(right.points[0][0]-(50+halfGap))<1e-5);
+  assert.ok(page.annotations.every(fragment=>fragment.color===pen.color && Math.abs(fragment.width-2)<1e-6));
 });
 
 test('FreeNotes masked highlighters require source PDF appearance',async()=>{
@@ -4091,6 +4115,54 @@ test('FreeNotes masked highlighters require source PDF appearance',async()=>{
   const result=await convert(file,'goodnotes',{recoverErasedInk:true,appearancePdf:new Blob([await pdf.save()])});
   assert.equal(result.report.pdfBackgroundObjects,1);
   assert.equal(result.report.readbackVerification.status,'passed');
+});
+
+test('FreeNotes recovers erasure on independent pages while preserving a mixed page in the supplied PDF',async()=>{
+  const pen=stroke([[10,20],[90,20]],[2,2],'#345678',1);
+  const marker={...stroke([[10,40],[90,40]],[8,8],'#ffff00',0.5),highlighter:true};
+  const model=documentModel('Mixed erasure',[sheet([791,900],null,[pen]),sheet([791,900],null,[pen,marker])]);
+  const files=await unzip((await exportFreeNotes(model)).bytes);
+  const layers=[...files.keys()].filter(path=>path.includes('/FNPages/') && path.endsWith('.dat'));
+  const maskPoints=concat([[50,10],[50,50]].map(([x,y])=>
+    field(2,concat([field(1,pairs(x,y)),field(3,pairs(10,10))]))));
+  const mask=field(5,concat([field(2,field(1,101)),field(4,maskPoints)]));
+  for (const path of layers) {
+    const rows=new Wire(files.get(path)).all(3);
+    files.set(path,concat(rows.map((row,index)=>{
+      const original=new Wire(row).sub(2).data(1);
+      return field(3,concat([field(1,'masked-'+rows.length+'-'+index),
+        field(2,field(1,concat([original,mask])))]));
+    })));
+  }
+  const pdf=await PDFDocument.create();
+  for (let i=0;i<2;i++) {
+    const page=pdf.addPage([791,900]);
+    for (const [x,width] of [[10,34],[56,34]]) page.drawRectangle({x,y:879,width,height:2});
+    if (i===1) for (const [x,width] of [[10,31],[59,31]]) page.drawRectangle({x,y:856,width,height:8});
+  }
+  const file=new File([zipStore([...files])],'Mixed erasure.freenotes');
+  const appearancePdf=new Blob([await pdf.save()]);
+  const fallback=await convert(file,'goodnotes',{appearancePdf});
+  assert.deepEqual(fallback.report.appearancePages.map(page=>page.page),[1,2]);
+  assert.equal(fallback.report.erasureRecovery,undefined);
+  const result=await convert(file,'goodnotes',{recoverErasedInk:true,appearancePdf});
+  const {report}=result;
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.deepEqual(report.appearancePages.map(page=>page.page),[2]);
+  assert.equal(report.appearancePages[0].flattenedObjects,2);
+  assert.equal(report.pdfBackgroundObjects,2);
+  assert.equal(report.objectTraceCoverage.status,'complete');
+  assert.equal(report.erasureRecovery.maskedStrokes,1);
+  assert.deepEqual(report.erasureRecovery.outputFragments.map(({page,output})=>[page,output]),[[1,'native'],[1,'native']]);
+  const {pages}=await importGoodNotes(await unzip(result.bytes),model.name);
+  assert.deepEqual(pages.map(page=>page.annotations.length),[2,0]);
+  assert.ok(pages[1].paper);
+  assert.ok(pages[0].annotations[0].points.at(-1)[0]<45);
+  assert.ok(pages[0].annotations[1].points[0][0]>55);
+  for (const fragment of pages[0].annotations) {
+    assert.equal(fragment.color,pen.color);
+    assert.ok(Math.abs(fragment.width-pen.width)<1e-5);
+  }
 });
 
 test('FreeNotes erasure retains an untouched dot and rejects a partially clipped dot',async()=>{
@@ -7647,6 +7719,63 @@ test('FreeNotes companion restores only independently removable solid geometry t
   assert.equal(report.objectTraceCoverage.status,'complete');
   assert.equal(report.objectEncoding.find(item=>item.modelObject===restored.modelObject).visualComparison,
     'companion-pdf-render-compared');
+});
+
+test('FreeNotes companion restores a visible sub-point dot but leaves an obscured dot in the PDF',async t=>{
+  if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+  const size=[300,400];
+  const label={kind:'text',text:'Original caption',fontKey:'Unknown FreeNotes font',fontSize:14,rect:[20,20,160,48]};
+  const dot=x=>stroke([[x,100]],[2.3],'#fb3145',1);
+  const model=documentModel('Companion dots',[sheet(size,null,[label,dot(40),dot(80)])]);
+  const input=new File([(await exportFreeNotes(model)).bytes],'Companion dots.freenotes');
+  const pdf=await PDFDocument.create(),page=pdf.addPage(size);
+  page.drawText(label.text,{x:20,y:365,size:14});
+  page.drawCircle({x:40,y:300,size:.3,color:rgb(251/255,49/255,69/255)});
+  page.drawCircle({x:80,y:300,size:.3,color:rgb(251/255,49/255,69/255)});
+  page.drawRectangle({x:79,y:299,width:2,height:2,color:rgb(1,1,1)});
+  const {bytes,report}=await convert(input,'note',{appearancePdf:new Blob([await pdf.save()])});
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.equal(report.objectTraceCoverage.status,'complete');
+  const [{restoredInk,flattenedObjects}]=report.appearancePages;
+  assert.equal(flattenedObjects,2);
+  assert.equal(restoredInk.length,1);
+  assert.equal(restoredInk[0].geometry,'dot');
+  assert.equal(restoredInk[0].renderScale,24);
+  const [pageBack]=(await importNotability(await unzip(bytes),model.name)).pages;
+  assert.equal(pageBack.annotations.length,1);
+  const [ink]=pageBack.annotations;
+  assert.equal(ink.color,'#fb3145');
+  assert.ok(Math.hypot(ink.points[0][0]-40,ink.points[0][1]-100)<.001);
+  assert.ok(Math.abs(ink.width-.6)<.001);
+  assert.ok(Math.abs(ink.freeNotesCompanionSourceWidth-2.3)<.001);
+  assert.ok(pageBack.paper);
+});
+
+test('FreeNotes companion restores a short freehand stroke with its pressure profile',async t=>{
+  if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+  const size=[300,400];
+  const caption={kind:'text',text:'Original caption',fontKey:'Unknown FreeNotes font',fontSize:14,rect:[20,20,160,48]};
+  const pen=stroke([[30,100],[80,100],[130,100]],[2,3,2],'#000000',1);
+  const model=documentModel('Companion pressure',[sheet(size,null,[caption,pen])]);
+  const input=new File([(await exportFreeNotes(model)).bytes],'Companion pressure.freenotes');
+  const pdf=await PDFDocument.create(),page=pdf.addPage(size);
+  page.drawText(caption.text,{x:20,y:365,size:14});
+  const outline='0 g 30 300.4 m 80 300.6 l 130 300.4 l '+
+    '130.221 300.4 130.4 300.221 130.4 300 c 130.4 299.779 130.221 299.6 130 299.6 c '+
+    '80 299.4 l 30 299.6 l 29.779 299.6 29.6 299.779 29.6 300 c '+
+    '29.6 300.221 29.779 300.4 30 300.4 c h f';
+  page.node.addContentStream(pdf.context.register(pdf.context.flateStream(outline)));
+  const {bytes,report}=await convert(input,'note',{appearancePdf:new Blob([await pdf.save()])});
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.equal(report.appearancePages[0].restoredInk?.[0]?.geometry,'freehand');
+  assert.equal(report.fontVerification.companionPdfTextObjects,1);
+  const [back]=(await importNotability(await unzip(bytes),model.name)).pages;
+  assert.equal(back.annotations.length,1);
+  const [ink]=back.annotations;
+  assert.ok(Math.abs(ink.width-1.2)<.025);
+  assert.ok(Math.abs(ink.widthFactors[0]-2/3)<1e-6);
+  assert.ok(Math.abs(ink.widthFactors.at(-1)-2/3)<1e-6);
+  assert.ok(ink.widthFactors.includes(1));
 });
 
 test('FreeNotes parallel geometry survives resave with its original spacing',async()=>{

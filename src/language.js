@@ -197,7 +197,7 @@ function detail(value) {
   const erasure = value.match(/^FreeNotes 局部擦除：(\d+) 条源笔迹裁切后保留 (\d+) 个笔迹段，(\d+) 条完全擦除。边缘为几何近似，未完成客户端视觉对照$/);
   if (erasure) return 'FreeNotes partial erasure: '+erasure[1]+' source strokes yielded '+erasure[2]+
     ' remaining fragments. Fully erased: '+erasure[3]+'. Cut edges are approximate and await comparison in the apps.';
-  const appearance = value.match(/^第 (\d+(?:、\d+)*) 页因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含擦除后的笔迹$/);
+  const appearance = value.match(/^第 (\d+(?:、\d+)*) 页(?:因局部擦除蒙版改用提供的整页 PDF，页内对象不可单独编辑|的局部擦除笔迹使用配套 PDF 保留外观)，未验证 PDF 是否包含擦除后的笔迹$/);
   if (appearance) return 'The supplied PDF replaces the following pages because of partial erasure masks: ' + appearance[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check that the PDF shows the ink as it appeared after erasing.';
   const unresolved = value.match(/^第 (\d+(?:、\d+)*) 页有无法解析的对象，已改用提供的整页 PDF，页内对象不可单独编辑，未验证 PDF 是否包含这些对象$/);
   if (unresolved) return 'The supplied PDF replaces the following pages because some objects could not be read: ' + unresolved[1].replaceAll('、', ', ') + '. Page objects cannot be edited separately. Check that the PDF includes those objects.';

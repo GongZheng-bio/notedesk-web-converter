@@ -949,18 +949,33 @@ function mergeIntervals(intervals) {
   return merged;
 }
 
-function capsuleIntervals(start,end,startWidth,endWidth,eraserStart,eraserEnd,eraserWidth) {
+function capsuleIntervals(start,end,startWidth,endWidth,eraserStart,eraserEnd,eraserWidth,endEraserWidth=eraserWidth) {
   const dx=end[0]-start[0],dy=end[1]-start[1];
   const ex=eraserEnd[0]-eraserStart[0],ey=eraserEnd[1]-eraserStart[1];
   const lengthSquared=ex*ex+ey*ey;
   const qx=start[0]-eraserStart[0],qy=start[1]-eraserStart[1];
   const radius=(startWidth+eraserWidth)/2,slope=(endWidth-startWidth)/2;
-  const circle=(cx,cy)=>quadraticIntervals(
+  const rise=(endEraserWidth-eraserWidth)/2;
+  const circle=(cx,cy,r)=>quadraticIntervals(
     dx*dx+dy*dy-slope*slope,
-    2*((start[0]-cx)*dx+(start[1]-cy)*dy-radius*slope),
-    (start[0]-cx)**2+(start[1]-cy)**2-radius*radius,
+    2*((start[0]-cx)*dx+(start[1]-cy)*dy-r*slope),
+    (start[0]-cx)**2+(start[1]-cy)**2-r*r,
   );
-  const intervals=[...circle(eraserStart[0],eraserStart[1]),...circle(eraserEnd[0],eraserEnd[1])];
+  const intervals=[...circle(...eraserStart,radius),...circle(...eraserEnd,radius+rise)];
+  if (rise!==0) {
+    // Minimize squared center distance minus squared combined radius along
+    // the eraser segment. If concave, only the endpoint disks can minimize it.
+    const curvature=lengthSquared-rise*rise;
+    if (curvature<=1e-12) return intervals;
+    const projection=qx*ex+qy*ey+radius*rise;
+    const velocity=dx*ex+dy*ey+slope*rise;
+    intervals.push(...intersectIntervals(quadraticIntervals(
+      dx*dx+dy*dy-slope*slope-velocity*velocity/curvature,
+      2*(qx*dx+qy*dy-radius*slope-projection*velocity/curvature),
+      qx*qx+qy*qy-radius*radius-projection*projection/curvature,
+    ),linearRange(projection/curvature,velocity/curvature,0,1)));
+    return intervals;
+  }
   if(lengthSquared>1e-12) {
     const length=Math.sqrt(lengthSquared);
     const crossStart=(qx*ey-qy*ex)/length,crossSlope=(dx*ey-dy*ex)/length;
@@ -1006,7 +1021,11 @@ function eraseStrokeFragments(points,diameters,erasers) {
     let overlaps=false;
     for (const path of erasers) for (let index=1;index<path.length;index++) {
       const {point:end,diameter:eraserWidth}=path[index];
-      const start=path[index-1].point;
+      const {point:start,diameter:startWidth}=path[index-1];
+      if (startWidth!==eraserWidth) {
+        if (capsuleIntervals(center,center,diameter,diameter,start,end,startWidth,eraserWidth).length) overlaps=true;
+        continue;
+      }
       if (eraserWidth>=diameter && capsuleIntervals(center,center,0,0,start,end,eraserWidth-diameter).length) {
         return [];
       }
@@ -1020,7 +1039,7 @@ function eraseStrokeFragments(points,diameters,erasers) {
     const erased=[];
     for(const path of erasers) for(let at=1;at<path.length;at++) {
       erased.push(...capsuleIntervals(start,end,startWidth,endWidth,path[at-1].point,path[at].point,
-        Math.max(path[at-1].diameter,path[at].diameter)));
+        path[at-1].diameter,path[at].diameter));
     }
     const covered=mergeIntervals(erased),kept=[];
     let cursor=0;
@@ -1077,7 +1096,6 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   const erasureRecovery=[];
   let foldedAppearancePdf;
   let tapeCount = 0;
-  let maskedStrokeCount=0,erasedFragmentCount=0,fullyErasedStrokeCount=0;
   async function indexedPageSize(raw) {
     const entry=new Wire(raw), row=layout.get(entry.text(1)), link=entry.sub(4);
     const attachedPdf=link.text(2);
@@ -1133,6 +1151,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     const annotations = [];
     const pageNumber = pages.length + 1;
     const firstIssue = appearanceIssues.length;
+    const pageErasureRecovery=[];
     const readObject = (raw, fullPage) => {
       const record=new Wire(raw), obj=record.sub(2).sub(1), box=obj.sub(4), pos=box.sub(1), dims=box.sub(2), matrix=obj.sub(5);
       const x=pos.num(1)/scale,y=pos.num(2)/scale,w=dims.num(1)/scale,h=dims.num(2)/scale;
@@ -1232,7 +1251,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           if(maskFields.some(mask=>!(mask instanceof Uint8Array)))
             throw unsupportedMask('蒙版记录含无法识别的字段');
           const rawMasks=maskFields.filter(mask=>mask.length>0);
-          if(rawMasks.length && (!(recoverErasedInk || reuseErasure) || appearancePdf)) throw unsupportedMask();
+          if (rawMasks.length && (!(recoverErasedInk || reuseErasure) || preserveAllPdfPages)) throw unsupportedMask();
           const a=m.num(1,1), b=m.num(2), c=m.num(3), d=m.num(4,1), tx=m.num(5), ty=m.num(6);
           const transform = ([x,y]) => [(x*a+y*c+tx)/scale,(x*b+y*d+ty)/scale];
           const widthScale = Math.hypot(a,b)/scale;
@@ -1377,8 +1396,6 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
               }
               if(!eraseSamples.length||!eraseSamples.every(sample=>sample.point.every(value=>Math.abs(value)<1e7)))
                 throw unsupportedMask('擦除路径为空或超出有效坐标范围');
-              if(eraseSamples.some(sample=>sample.diameter!==eraseSamples[0].diameter))
-                throw unsupportedMask('暂未验证宽度变化的擦除路径');
               if(eraseSamples.length===1) eraseSamples.push({...eraseSamples[0],point:[...eraseSamples[0].point]});
               erasers.push(eraseSamples);
             }
@@ -1399,10 +1416,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
                 .map(fragment=>({...visible,...stroke(fragment.points,fragment.diameters,pen.color,pen.opacity,pen.blend),
                   displayWidth:undefined,parallelSpacing:undefined,sourceHighlighter:undefined,freeNotesSnappedGeometry:undefined}));
             });
-            maskedStrokeCount++;
-            erasedFragmentCount+=Math.max(0,fragments.length-1);
-            if(!fragments.length) fullyErasedStrokeCount++;
-            erasureRecovery.push({page:pageNumber,sourceObjectId,eraserPaths:erasers.length,
+            pageErasureRecovery.push({page:pageNumber,sourceObjectId,eraserPaths:erasers.length,
               pathSource:geometry?'snapped-geometry':'raw-samples',sourceSamples:points.length,
               remainingFragments:fragments.length,remainingSamples:fragments.reduce((count,fragment)=>count+fragment.points.length,0)});
             fragments.forEach((fragment,index)=>{
@@ -1519,9 +1533,24 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         throw objectFailure(pageNumber,'FreeNotes 手写 PDF','页面尺寸或方向与原笔记不一致');
       }
       // With no editable objects to retain, use the original export for styled paper.
-      const paperOnly=annotations.length===0 && (page.paperTemplate || page.paperBackgroundColor);
+      const paperOnly=annotations.length===0 && !pageErasureRecovery.length &&
+        (page.paperTemplate || page.paperBackgroundColor);
       if (preserveAllPdfPages || appearanceIssues.length>firstIssue || paperOnly) {
-        const objects=appearanceIssues.slice(firstIssue);
+        const recoveredMasks=pageErasureRecovery.map(({sourceObjectId})=>({
+          page:pageNumber,type:'FreeNotes 笔迹',sourceObjectId,status:'appearance-unsupported',
+          reason:'此页使用配套 PDF 保留局部擦除外观',
+        }));
+        // Count each masked source stroke once on a replacement page.
+        const parsedObjects=[];
+        const replacementIndices=new Map();
+        for (const [index,annotation] of annotations.entries()) {
+          if (annotation.item.erasureFragment) continue;
+          parsedObjects.push(annotation);
+          replacementIndices.set(index+1,parsedObjects.length);
+        }
+        const objects=appearanceIssues.slice(firstIssue).map(issue=>issue.alreadyCounted
+          ? {...issue,object:replacementIndices.get(issue.object)} : issue);
+        objects.push(...recoveredMasks);
         const objectCountKnown=objects.every(issue=>issue.objectCountKnown!==false);
         const needsObjectAppearance=objects.length>0 || annotations.length>0;
         if (paper && needsObjectAppearance) {
@@ -1575,20 +1604,21 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           }
         }
         appearanceIssues.splice(firstIssue);
-        appearanceSourceAnnotations.set(pageNumber,page.annotations);
+        appearanceSourceAnnotations.set(pageNumber,parsedObjects.map(({item})=>item));
         originalAppearancePapers.set(index,{size,paper});
         appearancePages.push({page:pageNumber,objects,foldedAnnotations:foldedAnnotationCount>0,
           reason:preserveAllPdfPages ? 'whole-document-pdf' : objects.length ? 'object-appearance' : 'styled-paper-only',
-          parsedObjects:annotations.map(({item},index)=>({object:index+1,kind:item.kind,
+          parsedObjects:parsedObjects.map(({item},index)=>({object:index+1,kind:item.kind,
             sourceObjectId:item.sourceId??null})),
           foldedAnnotationCount,flattenedObjects:objectCountKnown
-            ? annotations.length+objects.filter(issue=>!issue.alreadyCounted).length : null,objectCountKnown});
+            ? parsedObjects.length+objects.filter(issue=>!issue.alreadyCounted).length : null,objectCountKnown});
         const replacement=sheet(preserveAllPdfPages ? pdfSize : size,{pdf:appearancePdf,index});
         if (paper) replacement.linkSource=paper;
         pages.push(replacement);
         return;
       }
     }
+    erasureRecovery.push(...pageErasureRecovery);
     pages.push(page);
   }
   try {
@@ -1768,7 +1798,10 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   }
   readEmbeddedFiles(model,files,root,'自由笔记');
   model.warnings = [...warnings];
-  if(maskedStrokeCount) {
+  if (erasureRecovery.length) {
+    const maskedStrokeCount=erasureRecovery.length;
+    const erasedFragmentCount=erasureRecovery.reduce((count,item)=>count+Math.max(0,item.remainingFragments-1),0);
+    const fullyErasedStrokeCount=erasureRecovery.filter(item=>item.remainingFragments===0).length;
     model.erasureRecovery={maskedStrokes:maskedStrokeCount,additionalFragments:erasedFragmentCount,
       fullyErasedStrokes:fullyErasedStrokeCount,objects:erasureRecovery};
     const remainingFragments=erasureRecovery.reduce((count,item)=>count+item.remainingFragments,0);

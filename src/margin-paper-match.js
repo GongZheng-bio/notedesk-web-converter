@@ -501,21 +501,23 @@ class MarginCanvasFactory {
 }
 
 export async function compareCompanionInk(source, index, paper, recomposed, inkOnly, candidates) {
-  const scale=8;
-  const regions=candidates.map(({fill:{bounds}})=>{
+  const regions=candidates.map(({ink,fill:{bounds}})=>{
+    // A sub-point dot can have too few opaque pixels at the usual line scale.
+    const scale=ink.points.length===1 ? 24 : 8;
     const [left,top,right,bottom]=bounds;
     const x=Math.floor((left-1)*scale),y=Math.floor((top-1)*scale);
     const width=Math.ceil((right+1)*scale)-x,height=Math.ceil((bottom+1)*scale)-y;
-    return width*height<=4_000_000 ? {x,y,width,height} : null;
+    return width*height<=4_000_000 ? {x,y,width,height,scale} : null;
   });
   if (regions.reduce((sum,region)=>sum+(region?.width*region?.height||0),0)>8_000_000) return [];
   const render=(bytes,pageIndex,background)=>withPdf(bytes,async pdf=>{
-    const page=await pdf.getPage(pageIndex+1),viewport=page.getViewport({scale});
+    const page=await pdf.getPage(pageIndex+1);
     try {
       const pixels=[];
       for (const region of regions) {
         if (!region) { pixels.push(null); continue; }
-        const {x,y,width,height}=region;
+        const {x,y,width,height,scale}=region;
+        const viewport=page.getViewport({scale});
         const canvas=new OffscreenCanvas(width,height), context=canvas.getContext('2d');
         try {
           await page.render({canvas:context.canvas,canvasContext:context,viewport,background,
@@ -534,6 +536,7 @@ export async function compareCompanionInk(source, index, paper, recomposed, inkO
   const mask=await render(inkOnly,0,'rgba(0,0,0,0)');
   return regions.map((region,index)=>{
     if (!region) return null;
+    const {scale}=region;
     const a=original[index], b=removed[index], c=restored[index];
     const {ink}=candidates[index];
     const [start,end]=ink.points;
