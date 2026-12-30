@@ -1,7 +1,7 @@
 export const formats = {pdf: 'PDF', goodnotes: 'Goodnotes', note: 'Notability', freenotes: '自由笔记', marginpkg: 'MarginNote（实验）', hinote:'华为笔记（实验）', starnote:'StarNote（实验）'};
 export const experimentalFormats = {onenote:'OneNote（实验）'};
 export const inputFormats = {...formats, ...experimentalFormats};
-export const inputExtensions = [...Object.keys(formats),'one','onepkg','wellnote'];
+export const inputExtensions = [...Object.keys(formats),'one','onepkg','wellnote','zip'];
 const directionStatusCodes = Object.freeze({
   implementedUnverified: 'implemented-unverified',
   experimentalUnverified: 'experimental-unverified',

@@ -61,7 +61,7 @@
         <span class="add-icon" aria-hidden="true">+</span>
         <strong data-en="Choose files">选择笔记文件</strong>
         <span class="drop-hint" data-en="Select multiple files">支持多选<span class="drag-hint" data-en=" or drag them here">，也可拖到这里</span></span>
-        <small data-en="Import OneNote .one sections or .onepkg notebooks. StarNote and Notability .note files are identified by content.">支持导入 OneNote .one 分区和 .onepkg 笔记本。自动按内容区分 StarNote 和 Notability .note 文件。</small>
+        <small data-en="Import Goodnotes backups (.zip) and OneNote .one or .onepkg files. StarNote and Notability .note files are identified by content.">支持 Goodnotes 备份（.zip）和 OneNote .one 或 .onepkg 文件。自动按内容区分 StarNote 和 Notability .note 文件。</small>
       </label>
       <section id="queue" hidden aria-label="转换队列" data-en-label="Conversion queue">
         <label id="onenote-option" class="status" hidden>
@@ -125,7 +125,7 @@
       <h2 id="help-title" data-en="How to use NoteDesk">怎么使用</h2>
       <p data-en="Choose an output format, then add one or more files. Use the menu beside each file to choose a different format.">先选目标格式，再添加一个或多个来源文件。想混用不同目标时，改动文件右侧的格式选择即可。</p>
       <p data-en="NoteDesk can identify .wellnote files only. To convert, export a PDF with annotations from Wellnote. Keep the original for recordings and layers. Flattened handwriting may stay in the page background.">目前仅识别 .wellnote 文件。转换时请从 Wellnote 导出含批注的 PDF。合并到页面的手写内容可能只保留在底图中，请保留原件以使用录音和图层。</p>
-      <p data-en="For Goodnotes, export each notebook as a separate .goodnotes file. You can add several files at once.">从 Goodnotes 导出时，请将每本笔记单独保存为 .goodnotes 文件。可以一次添加多个文件批量转换。</p>
+      <p data-en="Add .goodnotes notebooks or a Goodnotes backup ZIP. Each .goodnotes notebook in the ZIP appears separately in the conversion queue.">可直接添加 .goodnotes 文件或 Goodnotes 备份 ZIP。压缩包里的每本 .goodnotes 笔记会分别加入转换队列。</p>
       <p data-en="Import .one sections or single-volume .onepkg files (stored or MSZIP CAB). Sections are sorted by path. Tables become text and lines, and formulas become text. To export, choose OneNote and provide a .one template from a newly created blank section. Open the result in Mac OneNote via File → Open Section. Copy pages to an editable section to make changes.">可导入 .one 分区和单卷 .onepkg（无压缩或 MSZIP 的 CAB 包）。分区按路径自然排序。表格拆为文字和线条，公式转为文字。导出时选择 OneNote 并提供新建空白分区的 .one 模板。在 Mac OneNote 用「文件 → 打开分区」查看，复制页面到可编辑分区后可尝试编辑。</p>
       <p data-en="Huawei Notes (.hinote) export is experimental and has not been verified on Huawei devices. Keep the original.">华为笔记（.hinote）导出为实验功能，尚未在华为设备上验证，请保留原件。</p>
       <p data-en="MarginNote (.marginpkg) import and export are experimental. Source PDFs become page backgrounds, mind maps are rebuilt visually, and the native MarginNote database is not preserved in full. Keep the original and check the result in the destination app.">MarginNote（.marginpkg）导入和导出为实验功能。源 PDF 会成为页面底图，脑图会按视觉节点和连线重建，MarginNote 原生数据库不会完整保留。请保留原件，并在目标软件中检查结果。</p>
@@ -134,6 +134,6 @@
       <ul id="details" class="details"></ul>
     </dialog>
   </main>
-  <script type="module" src="./src/main.js?v=14"></script>
+  <script type="module" src="./src/main.js?v=15"></script>
 </body>
 </html>

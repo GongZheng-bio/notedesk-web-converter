@@ -1,4 +1,5 @@
 import {wellnoteStatus} from './wellnote.js';
+import {unpackGoodNotesBackup} from './goodnotes-backup.js';
 import {identifyNoteArchive,shouldInspectNote} from './note-kind.js';
 import {english} from './language.js';
 import {inputFormats as formats, inputExtensions, supportsNoteAudio, supportsPdfObjectExtraction, defaultTarget, sourceKind, targets, outputName, supportMatrix, roundTripMatrix, directionReadbackEvidence} from './formats.js';
@@ -23,6 +24,8 @@ const queue = [];
 const errors = [];
 let active = null;
 let batchBusy = false;
+let pendingImports = 0;
+let importQueue = Promise.resolve();
 let generation = 0;
 let selectedTarget = null;
 
@@ -173,11 +176,11 @@ function updateActions() {
   const needsOneNoteTemplate=queue.some(row=>row.target==='onenote' && !row.result);
   $('onenote-option').hidden=!queue.some(row=>row.target==='onenote');
   oneNoteTemplate.disabled=batchBusy;
-  $('convert').disabled = batchBusy || (needsOneNoteTemplate && !oneNoteTemplate.files.length) ||
+  $('convert').disabled = batchBusy || pendingImports > 0 || (needsOneNoteTemplate && !oneNoteTemplate.files.length) ||
     !queue.some(row => row.target && !row.result);
   $('cancel').hidden = !batchBusy;
   $('download-all').hidden = completed().length < 2;
-  $('download-all').disabled = batchBusy;
+  $('download-all').disabled = batchBusy || pendingImports > 0;
   input.disabled = batchBusy;
   $('tape-option').hidden=!queue.some(row=>['goodnotes','note','freenotes'].includes(row.target) && row.kind==='starnote');
   $('audio-option').hidden=!queue.some(row=>supportsNoteAudio(row.kind,row.target));
@@ -239,85 +242,111 @@ function setRowTarget(row, target) {
   labelRow(row);
   updateRow(row, target ? formats[row.kind] + ' · 待转换' : '已是目标格式');
 }
-async function append(files) {
-  if (batchBusy) return;
-  const available = Math.max(0, 100 - queue.length);
-  const incoming = Array.from(files).slice(0, available);
-  for (const file of incoming) {
-    let kind=sourceKind(file.name), recognitionError='';
-    const notice = file.name.toLowerCase().endsWith('.wellnote') ? await wellnoteStatus(file) : '';
-    if (!notice && await shouldInspectNote(file, kind)) {
-      try {kind=await identifyNoteArchive(file);}
-      catch (error) {kind=null; recognitionError=error.message;}
-    }
-    const candidates=kind?targets(kind,targetOptions):[];
-    const node = element('li', '', 'file-row');
-    const details = element('div', '', 'file-meta');
-    const name = element('strong', file.name);
-    name.title = file.name;
-    const status = element('span', '');
-    details.append(name, status);
-    const select = element('select', '');
-    const outputCandidates = candidates;
-    select.replaceChildren(new Option(kind ? '无需转换' : '无可用目标', ''), ...outputCandidates.map(key => new Option(formats[key], key)));
-    select.options[0].disabled = Boolean(kind);
-    const remove = element('button', '移除');
-    remove.type = 'button';
-    const reportLink = element('a', '报告', 'download');
-    const download = element('a', '下载', 'download');
-    select.value = defaultTarget(kind, selectedTarget,targetOptions);
-    const companionLink = element('a', '配套 PDF', 'download');
-    const row = {file, kind, select, remove, download, companionLink, reportLink, status, target:select.value, result:null};
-    if (['freenotes','goodnotes','starnote','note','marginpkg'].includes(kind)) {
-      const label=element('label','');
-      row.appearanceInput=label;
-      row.appearanceLabel=element('small','');
-      row.appearancePdf=element('input','');
-      row.appearancePdf.type='file';
-      row.appearancePdf.accept='.pdf,application/pdf';
-      label.append(row.appearanceLabel,row.appearancePdf);
-      details.append(label);
-      if (kind==='freenotes') {
-        const appearanceMode=element('label','');
-        row.preserveAllPdfPages=element('input','');
-        row.preserveAllPdfPages.type='checkbox';
-        row.preserveAllPdfLabel=element('small','');
-        appearanceMode.append(row.preserveAllPdfPages,row.preserveAllPdfLabel);
-        details.append(appearanceMode);
-        const recovery=element('label','');
-        row.recoverErasedInk=element('input','');
-        row.recoverErasedInk.type='checkbox';
-        row.erasureLabel=element('small','');
-        recovery.append(row.recoverErasedInk,row.erasureLabel);
-        details.append(recovery);
+function append(files) {
+  if (batchBusy || !files.length) return;
+  const incoming = Array.from(files);
+  pendingImports++;
+  updateActions();
+  showStatus('正在读取文件…');
+  importQueue = importQueue.then(async () => {
+    let truncated = false;
+    for (const file of incoming) {
+      const available = 100 - queue.length;
+      if (!available) {
+        truncated = true;
+        break;
       }
-      const resetConversion=()=>{
-        release(row);
-        updateRow(row,formats[row.kind]+' · 待转换');
-        renderErrors();
-        updateActions();
-      };
-      row.appearancePdf.addEventListener('change',resetConversion);
-      row.recoverErasedInk?.addEventListener('change',resetConversion);
-      row.preserveAllPdfPages?.addEventListener('change',resetConversion);
+      if (!/\.zip$/i.test(file.name)) {
+        await appendFile(file);
+        continue;
+      }
+      let backup;
+      try { backup = await unpackGoodNotesBackup(file, available); }
+      catch (error) {
+        await appendFile(file, error.message);
+        continue;
+      }
+      for (const notebook of backup.files) await appendFile(notebook);
+      truncated ||= backup.truncated;
     }
-    labelRow(row);
-    queue.push(row);
-    select.addEventListener('change', () => { setRowTarget(row, select.value); updateActions(); });
-    remove.addEventListener('click', () => {
+    showStatus(truncated ? '每批最多添加 100 个文件。' : '');
+  }).catch(error => showStatus(error.message)).finally(() => {
+    pendingImports--;
+    updateActions();
+  });
+}
+async function appendFile(file, recognitionError='') {
+  let kind=sourceKind(file.name);
+  const notice = file.name.toLowerCase().endsWith('.wellnote') ? await wellnoteStatus(file) : '';
+  if (!notice && await shouldInspectNote(file, kind)) {
+    try {kind=await identifyNoteArchive(file);}
+    catch (error) {kind=null; recognitionError=error.message;}
+  }
+  const candidates=kind?targets(kind,targetOptions):[];
+  const node = element('li', '', 'file-row');
+  const details = element('div', '', 'file-meta');
+  const name = element('strong', file.name);
+  name.title = file.name;
+  const status = element('span', '');
+  details.append(name, status);
+  const select = element('select', '');
+  const outputCandidates = candidates;
+  select.replaceChildren(new Option(kind ? '无需转换' : '无可用目标', ''), ...outputCandidates.map(key => new Option(formats[key], key)));
+  select.options[0].disabled = Boolean(kind);
+  const remove = element('button', '移除');
+  remove.type = 'button';
+  const reportLink = element('a', '报告', 'download');
+  const download = element('a', '下载', 'download');
+  select.value = defaultTarget(kind, selectedTarget,targetOptions);
+  const companionLink = element('a', '配套 PDF', 'download');
+  const row = {file, kind, select, remove, download, companionLink, reportLink, status, target:select.value, result:null};
+  if (['freenotes','goodnotes','starnote','note','marginpkg'].includes(kind)) {
+    const label=element('label','');
+    row.appearanceInput=label;
+    row.appearanceLabel=element('small','');
+    row.appearancePdf=element('input','');
+    row.appearancePdf.type='file';
+    row.appearancePdf.accept='.pdf,application/pdf';
+    label.append(row.appearanceLabel,row.appearancePdf);
+    details.append(label);
+    if (kind==='freenotes') {
+      const appearanceMode=element('label','');
+      row.preserveAllPdfPages=element('input','');
+      row.preserveAllPdfPages.type='checkbox';
+      row.preserveAllPdfLabel=element('small','');
+      appearanceMode.append(row.preserveAllPdfPages,row.preserveAllPdfLabel);
+      details.append(appearanceMode);
+      const recovery=element('label','');
+      row.recoverErasedInk=element('input','');
+      row.recoverErasedInk.type='checkbox';
+      row.erasureLabel=element('small','');
+      recovery.append(row.recoverErasedInk,row.erasureLabel);
+      details.append(recovery);
+    }
+    const resetConversion=()=>{
       release(row);
-      queue.splice(queue.indexOf(row), 1);
-      node.remove();
+      updateRow(row,formats[row.kind]+' · 待转换');
       renderErrors();
       updateActions();
-      showStatus('');
-    });
-    node.append(details, select, download, companionLink, reportLink, remove);
-    items.append(node);
-    updateRow(row, notice || recognitionError || (kind ? (row.target ? formats[kind] + ' · 待转换' : '已是目标格式') : '格式暂不支持'));
+    };
+    row.appearancePdf.addEventListener('change',resetConversion);
+    row.recoverErasedInk?.addEventListener('change',resetConversion);
+    row.preserveAllPdfPages?.addEventListener('change',resetConversion);
   }
-  showStatus(files.length > available ? '每批最多添加 100 个文件。' : '');
-  updateActions();
+  labelRow(row);
+  queue.push(row);
+  select.addEventListener('change', () => { setRowTarget(row, select.value); updateActions(); });
+  remove.addEventListener('click', () => {
+    release(row);
+    queue.splice(queue.indexOf(row), 1);
+    node.remove();
+    renderErrors();
+    updateActions();
+    showStatus('');
+  });
+  node.append(details, select, download, companionLink, reportLink, remove);
+  items.append(node);
+  updateRow(row, notice || recognitionError || (kind ? (row.target ? formats[kind] + ' · 待转换' : '已是目标格式') : '格式暂不支持'));
 }
 function workerTask(payload) {
   const worker = new Worker(new URL('./worker.js?v=11', import.meta.url), {type:'module'});

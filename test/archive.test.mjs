@@ -43,6 +43,30 @@ test('batch ZIP reuses result blobs and matches stored ZIP across CRC chunk boun
   assert.deepEqual(new Uint8Array(await zip.arrayBuffer()),zipStore(entries));
 });
 
+test('Goodnotes backup yields individual notebooks and ignores unrelated members', async()=>{
+  const {unpackGoodNotesBackup}=await import('../src/goodnotes-backup.js');
+  const {zipCompact}=await import('../src/archive.js');
+  const notebook=new Uint8Array(1200).fill(12);
+  const zip=new File([await zipCompact([
+    ['folder/笔记.GOODNOTES',notebook],
+    ['folder/._笔记.GOODNOTES',Uint8Array.of(0)],
+    ['__MACOSX/metadata.goodnotes',Uint8Array.of(0)],
+    ['folder/archive.goodnotes/',new Uint8Array()],
+    ['notes.txt',Uint8Array.of(0)],
+    ['other/笔记.GOODNOTES',Uint8Array.of(1)],
+  ])],'backup.zip');
+  const {files,truncated}=await unpackGoodNotesBackup(zip,2);
+  assert.equal(truncated,false);
+  assert.deepEqual(files.map(file=>file.name),['笔记.GOODNOTES','笔记.GOODNOTES']);
+  assert.deepEqual(new Uint8Array(await files[0].arrayBuffer()),notebook);
+  assert.deepEqual(new Uint8Array(await files[1].arrayBuffer()),Uint8Array.of(1));
+  const limited=await unpackGoodNotesBackup(zip,1);
+  assert.equal(limited.truncated,true);
+  assert.equal(limited.files.length,1);
+  await assert.rejects(unpackGoodNotesBackup(new Blob([zipStore([['notes.txt',notebook]])]),2),/没有找到/);
+  await assert.rejects(unpackGoodNotesBackup(new Blob(['bad ZIP']),2),/ZIP 损坏/);
+});
+
 test('deferred keyed objects preserve shared references and reject invalid indices',async()=>{
   const {writePlist,readPlist,UID}=await import('../src/plist.js');
   const bytes=writePlist({$objects:['$null',{name:'文本',next:new UID(2)},[1,2,3]]});

@@ -12,7 +12,7 @@
 
 | 格式 | 文件扩展名 |
 | --- | --- |
-| Goodnotes | `.goodnotes` |
+| Goodnotes | `.goodnotes`、包含 `.goodnotes` 笔记的备份 `.zip`（导入） |
 | Notability | `.note` |
 | 自由笔记（FreeNotes） | `.freenotes` |
 | <img src="./src/icons/hinote.png" width="20" alt=""> 华为笔记（Huawei Notes） | `.hinote` |

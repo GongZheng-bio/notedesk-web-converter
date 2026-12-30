@@ -12,7 +12,7 @@ Each format can be used as input or output. OneNote, StarNote, Huawei Notes and 
 
 | Format | File extension |
 | --- | --- |
-| Goodnotes | `.goodnotes` |
+| Goodnotes | `.goodnotes`, backup `.zip` containing `.goodnotes` notebooks (import) |
 | Notability | `.note` |
 | <img src="./src/icons/starnote.png" width="20" alt=""> StarNote (experimental export) | `.note` |
 | FreeNotes (自由笔记) | `.freenotes` |
