@@ -1057,7 +1057,10 @@ export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,all
   if (!editableText) return;
   if (sourceFormat==='starnote' && !hasNotabilitySafeFont(item)) return 'font-unverified';
   if (item.backgroundColor) return 'text-background';
-  if (sourceFormat==='freenotes' && item.lineHeight>0 && item.text?.includes('\n')) return 'text-line-height';
+  // Fixed leading can affect the first baseline and both hard and soft wraps.
+  if (sourceFormat==='freenotes' && (item.lineHeight>0 || item.runs?.some(run=>run.lineHeight>0))) {
+    return 'text-line-height';
+  }
   if (!allowHighlight && (item.highlightColor || item.runs?.some(run=>run.highlightColor))) return 'character-highlight';
   // The native box origin is offset by a rotated five-unit inset.
   const angle=(item.rotation??0)*Math.PI/180;
@@ -1069,12 +1072,29 @@ export function notabilityImageAtPageBoundary(item,size,pageIndex,pageWidth=defa
   return pageIndex>0 && item.rect[1]>=0 && item.rect[1]<4*size[0]/pageWidth;
 }
 
+// These records can be read partially, but rebuilding them would lose appearance.
+export function notabilityAppearanceIssue(item,page) {
+  const identity=item.sourceId ? {sourceObjectId:item.sourceId} : {};
+  if (item.kind==='stroke' && item.notabilityUnknownStyle!==undefined) return {
+    page,type:'Notability 笔迹样式 '+item.notabilityUnknownStyle,
+    reason:'此样式尚无可靠语义映射，无法原生转换',...identity,
+  };
+  if (item.notabilityUnknownDashStyle) return {
+    page,type:item.kind==='shape' ? 'Notability 图形虚线样式' : 'Notability 笔迹虚线样式',
+    reason:'无法可靠读取虚线图案或间距',...identity,
+  };
+  if (item.kind==='text' && item.notabilityUnknownTextStyle) return {
+    ...item.notabilityUnknownTextStyle,page,...identity,
+  };
+}
+
 export async function exportNotability(model, {editableText = false, includeRecordings = false, nativeTape = false} = {}) {
   for (const pageNumber of model.pageOrder) {
-    const unsupportedDash=model.pages[pageNumber-1].annotations.find(item=>item.notabilityUnknownDashStyle);
-    if (unsupportedDash) {
-      const error=objectFailure(pageNumber,unsupportedDash.kind==='shape' ? 'Notability 图形虚线样式' : 'Notability 笔迹虚线样式','无法可靠读取虚线图案或间距。请使用同一本笔记导出的配套 PDF 保留外观');
-      if (unsupportedDash.sourceId) error.objectIssue.sourceObjectId=unsupportedDash.sourceId;
+    for (const item of model.pages[pageNumber-1].annotations) {
+      const issue=notabilityAppearanceIssue(item,pageNumber);
+      if (!issue) continue;
+      const error=objectFailure(issue.page,issue.type,issue.reason+'。请使用同一本笔记导出的配套 PDF 保留外观');
+      Object.assign(error.objectIssue,issue);
       throw error;
     }
   }
@@ -1131,7 +1151,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       const recognitionGlyph=model.sourceFormat==='starnote' && ink.kind==='text' && ink.sourceType===48 &&
         Array.from(ink.text??'').length===1;
       const textFallback=ink.kind==='text' && ink.text && notabilityTextFallback(ink,page.size,{pageWidth:width,
-        allowHighlight:model.sourceFormat==='onenote',sourceFormat:model.sourceFormat==='starnote' ? 'starnote' : undefined,editableText});
+        allowHighlight:model.sourceFormat==='onenote',sourceFormat:model.sourceFormat,editableText});
       const text=Boolean(editableText && !recognitionGlyph && ink.kind==='text' && ink.text && !textFallback);
       const pixels=ink.kind==='image' && (ink.opacity??1)===1 &&
         ink.rect[1]>=0 && ink.rect[1]<page.size[1] &&
@@ -1143,7 +1163,6 @@ export async function exportNotability(model, {editableText = false, includeReco
         ink.tapePattern && ink.tapePattern!=='TAPE_FILL_STYLE_PURE_COLOR';
       const nativeInk=ink.kind==='stroke' && (ink.line==='solid' || nativeDash) && !ink.airbrush &&
         (!ink.behindContent || starUnderlay(ink)) &&
-        ink.notabilityUnknownStyle===undefined &&
         (!ink.blend || ink.notabilityBlendedCurve===true || ink.highlighter===true) &&
         !patternedTapePdf &&
         (nativeTape || !ink.tapeRect || ink.tapePattern!=='TAPE_FILL_STYLE_PURE_COLOR') &&
@@ -1230,7 +1249,6 @@ export async function exportNotability(model, {editableText = false, includeReco
         if(canLift) trace.reason='保留与后续对象的遮挡顺序';
         else if(ink.airbrush) trace.reason='喷枪渐变边缘保留在 PDF 底图中';
         else if(ink.behindContent) trace.reason='底层笔迹保留在 PDF 底图中，避免覆盖正文';
-        else if(ink.notabilityUnknownStyle!==undefined) trace.reason='Notability 曲线样式 '+ink.notabilityUnknownStyle+' 尚无可靠语义映射，保留原视觉在 PDF 底图中';
         else if(patternedTapePdf) trace.reason='图案胶带按原页面位置绘入 PDF 底图，避免拆成轮廓和多条装饰笔迹，无法单独揭开或擦除';
         else if(ink.blend && !ink.notabilityBlendedCurve) trace.reason='源笔迹的混合方式未有对应的原生编码，外观保留在 PDF 底图中';
         else if(!nativeTape && ink.tapeRect && ink.tapePattern==='TAPE_FILL_STYLE_PURE_COLOR') trace.reason='以 PDF 保留纯色胶带的矩形边界，无法单独揭开或擦除';
@@ -1247,6 +1265,7 @@ export async function exportNotability(model, {editableText = false, includeReco
           else if (!editableText) trace.reason='未启用可编辑文字，文字保留在 PDF 底图中';
           else if (model.sourceFormat==='starnote' && ink.starFixedText) trace.reason='StarNote 固定布局文字按原文本框绘入 PDF 底图，无法单独编辑';
           else if (textFallback==='font-unverified') trace.reason='Notability 字体未验证，已按源文本框绘入 PDF 底图';
+          else if (textFallback==='text-line-height') trace.reason='Notability 原生文本框无法保留固定行高，已绘入 PDF 底图';
           else if (ink.backgroundColor) trace.reason='原生文本框无法保留源文字底色，已合入 PDF 底图';
           else if (ink.highlightColor || ink.runs?.some(run=>run.highlightColor))
             trace.reason='原生文本框无法保留源字符高亮，已合入 PDF 底图';

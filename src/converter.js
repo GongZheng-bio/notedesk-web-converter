@@ -3,13 +3,13 @@ import {importHiNote} from './hinote.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
 import {foldPdfAnnotationAppearances, isBlankPdfContent, matchesGoodNotesAppearanceSize, makePdf, makePdfWithLinkReport, matchesPdfPaperGeometry, readPdf, pageSize, pdfPageRecord, createCompanionPaperOrderCheck, reusableOriginalPdf, sameBytes, sameNotebookPaper} from './pdf.js';
-import {sheet, documentModel, objectFailure, sampledEllipse, sampledQuadratic} from './model.js';
+import {sheet, documentModel, objectFailure, mayOverlap, paintBounds, sampledEllipse, sampledQuadratic} from './model.js';
 import {matchesPdfAttachment,readPdfDocumentAttachments} from './pdf.js';
 import {pdfPageBookmarkEntries} from './pdf.js';
 import {importFreeNotes, exportFreeNotes, matchesFreeFullPageText, restampMaskedInk} from './freenotes.js';
 
 import {importGoodNotes, exportGoodNotes, goodNotesTextReflows} from './goodnotes.js';
-import {importNotability, exportNotability, notabilityTextFallback, notabilityImageAtPageBoundary, isKnownNotabilityFont, sameNotabilityGroupMember, sameNotabilityGroup, notabilityStrokePrimitive} from './notability.js';
+import {importNotability, exportNotability, notabilityTextFallback, notabilityImageAtPageBoundary, isKnownNotabilityFont, sameNotabilityGroupMember, sameNotabilityGroup, notabilityStrokePrimitive, notabilityAppearanceIssue} from './notability.js';
 import {importMarginNote, exportMarginNote} from './marginnote.js';
 import {insertBlanks} from './margin-layout.js';
 import {starGeometryAppearance} from './starnote-geometry.js';
@@ -1467,10 +1467,14 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
       marginPageErrors.push(error);
     }
   }
-  if (['goodnotes','starnote'].includes(model.sourceFormat) && referenceBytes &&
+  if (['goodnotes','starnote','note'].includes(model.sourceFormat) && referenceBytes &&
       orderChecks.some(entry=>entry.backgroundOrderCheck!=='unique-background-match')) {
     const {checkNotebookCompanionOrder}=await import('./margin-paper-match.js');
-    const checks=await checkNotebookCompanionOrder(model.pages,referenceBytes,
+    // Page order must be established by the original paper or readable objects.
+    const identityPages=model.sourceFormat==='note' ? model.pages.map((page,index)=>({...page,
+      annotations:page.annotations.filter(item=>!notabilityAppearanceIssue(item,index+1)),
+    })) : model.pages;
+    const checks=await checkNotebookCompanionOrder(identityPages,referenceBytes,
       orderChecks.map(entry=>entry.backgroundOrderCheck),orderChecks.map(entry=>entry.size),type);
     orderChecks.forEach((entry,index)=>{entry.backgroundOrderCheck=checks[index];});
   }
@@ -1586,13 +1590,14 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     let unchanged;
     const regionDifferences=new Map();
     for (const check of renderChecks) {
-      check.curveRegions=(byPage.get(check.number)??[]).flatMap(issue=>{
-        if (!issue.curveBoundsPt) return [];
-        const regions=[{curve:issue.curve,bounds:issue.curveBoundsPt,location:'所在区域'}];
-        if (issue.curveAnchorBoundsPt) regions.push({curve:issue.curve,bounds:issue.curveAnchorBoundsPt,location:'已知宽度的采样点附近'});
+      check.objectRegions=(byPage.get(check.number)??[]).flatMap(issue=>{
+        const bounds=issue.curveBoundsPt??issue.appearanceBoundsPt;
+        if (!bounds) return [];
+        const regions=[{issue,bounds,location:'所在区域'}];
+        if (issue.curveAnchorBoundsPt) regions.push({issue,bounds:issue.curveAnchorBoundsPt,location:'已知宽度的采样点附近'});
         return regions;
       });
-      check.regions=check.curveRegions.map(region=>region.bounds);
+      check.regions=check.objectRegions.map(region=>region.bounds);
     }
     try {
       const {unchangedCompanionPages}=await import('./margin-paper-match.js');
@@ -1607,15 +1612,31 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     for (const page of unchanged??[]) {
       marginPageErrors.push(objectFailure(page,type,'提供的 PDF 对应页渲染后与原底图相同，未发现可见标记'));
     }
-    if (unchanged) for (const {number,curveRegions} of renderChecks) {
+    if (unchanged) for (const {number,objectRegions} of renderChecks) {
       if (unchanged.has(number)) continue;
       const differences=regionDifferences.get(number);
       const reported=new Set();
-      for (const [index,{curve,location}] of curveRegions.entries()) {
-        if (differences?.[index]===false && !reported.has(curve)) {
-          reported.add(curve);
-          marginPageErrors.push(objectFailure(number,type,'第 '+curve+' 条笔迹'+location+'渲染后与原底图相同，未发现可见标记'));
+      const verifiedRegions=[];
+      for (const [index,{issue,location}] of objectRegions.entries()) {
+        if (issue.appearanceBoundsPt && differences?.[index]===true) {
+          verifiedRegions.push({object:issue.object,type:issue.type,sourceObjectId:issue.sourceObjectId??null,
+            result:'visible-change-from-base-paper'});
         }
+        if (differences?.[index]===false && !reported.has(issue)) {
+          reported.add(issue);
+          const label=issue.curve ? '第 '+issue.curve+' 条笔迹' : '第 '+issue.object+' 个对象';
+          const failure=objectFailure(number,type,label+location+'渲染后与原底图相同，未发现可见标记');
+          Object.assign(failure.objectIssue,{
+            ...(issue.object ? {object:issue.object} : {}),
+            ...(issue.curve ? {curve:issue.curve} : {}),
+            ...(issue.sourceObjectId ? {sourceObjectId:issue.sourceObjectId} : {}),
+          });
+          marginPageErrors.push(failure);
+        }
+      }
+      if (verifiedRegions.length) {
+        const replacement=replacements.find(entry=>entry.page===number);
+        replacement.objectRegionChecks=verifiedRegions;
       }
     }
   }
@@ -1897,23 +1918,18 @@ async function runConversion(file,target,options,state) {
     state.unconvertibleObjects=failures.length;
     model.warnings.push('Notability 笔迹组不完整，已使用整本配套 PDF，页内对象不可单独编辑');
   } else if(source==='note') {
-    const unresolvedStyles=target==='note' ? [] : model.pages.flatMap((page,index)=>page.annotations.flatMap(item=>{
-      if(item.kind==='stroke' && item.notabilityUnknownStyle!==undefined) return [{
-        page:index+1,type:'Notability 笔迹样式 '+item.notabilityUnknownStyle,
-        ...(item.sourceId?{sourceObjectId:item.sourceId}:{}),
-        reason:'此样式尚无可靠语义映射，无法原生转换',
-      }];
-      if(item.notabilityUnknownDashStyle) return [{
-        page:index+1,type:item.kind==='shape' ? 'Notability 图形虚线样式' : 'Notability 笔迹虚线样式',
-        ...(item.sourceId?{sourceObjectId:item.sourceId}:{}),
-        reason:'无法可靠读取虚线图案或间距',
-      }];
-      if(item.kind==='text' && item.notabilityUnknownTextStyle) return [{
-        ...item.notabilityUnknownTextStyle,...(item.sourceId?{sourceObjectId:item.sourceId}:{}),
-      }];
-      return [];
+    const unresolvedStyles=model.pages.flatMap((page,index)=>page.annotations.flatMap((item,objectIndex)=>{
+      const issue=notabilityAppearanceIssue(item,index+1);
+      if (!issue) return [];
+      const bounds=item.kind==='stroke' && item.opacity>0 ? paintBounds(item) : null;
+      const insidePage=bounds && bounds[0]>=0 && bounds[1]>=0 && bounds[2]<=page.size[0] && bounds[3]<=page.size[1];
+      // A foreground object may make the region indistinguishable from the original paper.
+      const foregroundOverlap=insidePage && page.annotations.slice(objectIndex+1)
+        .some(other=>mayOverlap(bounds,paintBounds(other)));
+      return [{...issue,object:objectIndex+1,alreadyCounted:true,
+        ...(insidePage && !foregroundOverlap ? {appearanceBoundsPt:bounds} : {})}];
     }));
-    const issues=[...notabilityCurveFailures,...unresolvedStyles.map(issue=>({...issue,alreadyCounted:true}))];
+    const issues=[...notabilityCurveFailures,...unresolvedStyles];
     if (issues.length) {
       state.unconvertibleObjects=issues.length;
       const {page,type,reason}=issues[0];
@@ -2462,7 +2478,7 @@ async function runConversion(file,target,options,state) {
       sourceObjectAppearance:restoredCompanionInk.size ? 'partial-render-comparison' : 'not-compared',
       ...(restoredCompanionInk.size ? {comparedObjects:restoredCompanionInk.size} : {}),
       replacementPages:appearancePages.map(({page})=>page),
-      ...(['marginpkg','freenotes','goodnotes'].includes(source) ? {
+      ...(['marginpkg','freenotes','goodnotes','note'].includes(source) ? {
         pageOrderEvidence,uncheckedPageOrder,
       } : {}),
       ...(source==='marginpkg' ? {verifiedBlankInkPages:verifiedMarginInkPages.map(

@@ -1501,7 +1501,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             'FreeNotes 字体未验证，无法确认 Notability 或浏览器能按原字体绘制' : detail==='text-page-origin' ?
             '原生文本框的定位点超出本页，使用配套 PDF 保留文字位置及排版' : detail==='text-background' ?
             'Notability 原生文本框无法保留此背景，使用配套 PDF 保留文字外观' : detail==='text-line-height' ?
-            'Notability 原生文本框无法保留此多行文本的行高，请使用配套 PDF 保留原排版' : '使用配套 PDF 保留源字体及文字排版'});
+            'Notability 原生文本框无法保留固定行高，请使用配套 PDF 保留原排版' : '使用配套 PDF 保留源字体及文字排版'});
       }
     }
     if (appearancePdf && (imageNeedsSourceAppearance || preserveHighDepthImageAppearance)) {

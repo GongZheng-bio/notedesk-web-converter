@@ -5269,6 +5269,37 @@ test('FreeNotes preserves custom multiline spacing in a companion PDF for Notabi
   assert.equal(restored.pages[1].annotations[0].rotation,17);
 });
 
+test('FreeNotes keeps fixed leading in the companion PDF for a soft-wrapped text box',async()=>{
+  const size=[300,400];
+  const text={kind:'text',text:'FreeNotes narrow text box with fixed leading',fontKey:'HelveticaNeue',
+    fontSize:18,lineHeight:34,rect:[25,30,125,240]};
+  const source=await exportFreeNotes(documentModel('Soft wrap',[
+    sheet(size,null,[text]),sheet(size,null,[{...text,lineHeight:undefined}]),
+  ]));
+  const file=new File([source.bytes],'Soft wrap.freenotes');
+  await assert.rejects(convert(file,'note',{editableText:true}),error=>{
+    assert.equal(error.objectIssue?.page,1);
+    assert.equal(error.objectIssue?.detail,'text-line-height');
+    assert.match(english('Conversion failed · '+error.message),/Notability text boxes cannot preserve fixed line height/);
+    return true;
+  });
+  const pdf=await PDFDocument.create();
+  pdf.addPage(size).drawText(text.text,{x:25,y:350,size:18,maxWidth:100,lineHeight:34});
+  pdf.addPage(size);
+  const pdfBytes=await pdf.save();
+  const appearancePdf=new Blob([pdfBytes]);
+  const {bytes,report}=await convert(file,'note',{editableText:true,appearancePdf});
+  const restored=await importNotability(await unzip(bytes),'Soft wrap');
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.deepEqual(report.appearancePages.map(page=>page.page),[1]);
+  assert.deepEqual(report.fontVerification.fallbackReasons,[
+    {reason:'text-line-height',objects:1,fonts:['HelveticaNeue']},
+  ]);
+  assert.ok(await samePdfPage({pdf:await readPdf(pdfBytes),index:0},restored.pages[0].paper.pdf,restored.pages[0].paper.index));
+  assert.equal(restored.pages[0].annotations.length,0);
+  assert.equal(restored.pages[1].annotations[0].text,text.text);
+});
+
 test('Arial bold and italic survive FreeNotes archive and Notability export',async()=>{
   const text={kind:'text',text:'plain slant bold both',fontKey:'Arial',fontSize:18,rect:[30,50,280,100],
     runs:[{start:6,end:11,italic:true},{start:12,end:16,bold:true},{start:17,end:21,bold:true,italic:true}]};
@@ -5331,8 +5362,10 @@ test('cross-format conversion reports unknown Notability rich-text attributes',a
   const pdf=await PDFDocument.create();
   pdf.addPage([220,350]).drawText('Source caption',{x:45,y:257,size:17});
   const appearancePdf=new Blob([await pdf.save()]);
-  for (const target of targets('note')) {
-    const result=await convert(file,target,{appearancePdf});
+  await assert.rejects(convert(file,'note',{roundTrip:true}),error=>
+    error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 富文本样式'));
+  for (const target of [...targets('note'),'note']) {
+    const result=await convert(file,target,{appearancePdf,roundTrip:target==='note'});
     const {report}=result;
     assert.equal(report.readbackVerification.status,'passed',target);
     assert.equal(report.pdfBackgroundObjects,1,target);
@@ -5780,7 +5813,7 @@ test('Notability imports curved control points and interpolates widths between s
   assert.equal(moved.objectEncoding[0].targetObjects[0].nativeCurveReused,undefined);
 });
 
-test('Notability preserves unknown native curve styles in the PDF background',async()=>{
+test('Notability export rejects curves whose original brush appearance cannot be rebuilt',async()=>{
   const source=await exportNotability(documentModel('Unknown curve style',[sheet([300,400],null,[
     stroke([[30,40],[130,80]],[2,4],'#356aab',0.7),
   ])]));
@@ -5794,12 +5827,8 @@ test('Notability preserves unknown native curve styles in the PDF background',as
 
   const imported=await importNotability(files,'Unknown curve style');
   assert.equal(imported.pages[0].annotations[0].notabilityUnknownStyle,5);
-  const output=await exportNotability(imported);
-  assert.equal(output.objectEncoding[0].method,'pdf-background');
-  assert.match(output.objectEncoding[0].reason,/样式 5 尚无可靠语义映射/);
-  assert.equal(output.nativeStrokes,0);
-  const restored=await importNotability(await unzip(output.bytes),'Unknown curve style');
-  assert.ok(restored.pages[0].paper?.pdf);
+  await assert.rejects(exportNotability(imported),error=>
+    error.objectIssue?.page===1 && error.objectIssue?.type==='Notability 笔迹样式 5');
 });
 
 test('Notability reports a truncated native curve-style table with its page',async()=>{
@@ -5921,8 +5950,8 @@ test('Notability preserves unknown curve appearance and keeps unaffected pages e
   ink.curvesstyles[0]=5;
   files.set(path,writePlist(archive));
   const file=new File([zipStore([...files])],'unknown-style.note');
-  for(const target of targets('note').filter(target=>target!=='note')) {
-    await assert.rejects(convert(file,target),error=>{
+  for(const target of [...targets('note'),'note']) {
+    await assert.rejects(convert(file,target,{roundTrip:target==='note'}),error=>{
       assert.equal(error.report.status,'failed',target);
       assert.equal(error.report.pages,2,target);
       assert.equal(error.report.unconvertibleObjects,1,target);
@@ -5940,28 +5969,64 @@ test('Notability preserves unknown curve appearance and keeps unaffected pages e
   const referenceSecond=pdf.addPage([300,360]);
   referenceSecond.drawRectangle({x:20,y:20,width:50,height:50});
   await assert.rejects(convert(file,'goodnotes',{appearancePdf:new Blob([await pdf.save()])}),/没有绘制内容/);
+  if (typeof OffscreenCanvas!=='undefined') {
+    const unrelated=await PDFDocument.create();
+    unrelated.addPage([300,400]).drawRectangle({x:210,y:40,width:30,height:30});
+    unrelated.addPage([300,360]);
+    const unrelatedPdf=new Blob([await unrelated.save()]);
+    await assert.rejects(convert(file,'note',{roundTrip:true,appearancePdf:unrelatedPdf}),error=>
+      error.report.failureObjects.some(issue=>issue.page===1 && issue.object===1 && issue.sourceObjectId && /对象所在区域.*未发现可见标记/.test(issue.reason)));
+  }
   page.drawLine({start:{x:30,y:360},end:{x:130,y:320},thickness:4});
   const appearancePdf=new Blob([await pdf.save()]);
-  for(const target of targets('note')) {
-    const output=await convert(file,target,{appearancePdf});
+  for(const target of [...targets('note'),'note']) {
+    const output=await convert(file,target,{appearancePdf,roundTrip:target==='note'});
     assert.equal(output.report.readbackVerification.status,'passed',target);
     assert.equal(output.report.pages,2,target);
     assert.equal(output.report.pdfBackgroundObjects,target==='pdf'||target==='marginpkg'?2:1,target);
     assert.deepEqual(output.report.appearancePages.map(entry=>entry.page),[1],target);
     assert.equal(output.report.appearancePages[0].objects[0].type,'Notability 笔迹样式 5',target);
+    if (typeof OffscreenCanvas!=='undefined') {
+      assert.deepEqual(output.report.appearancePages[0].objectRegionChecks.map(({object,result})=>[object,result]),
+        [[1,'visible-change-from-base-paper']],target);
+    }
   }
-  const goodnotes=await convert(file,'goodnotes',{appearancePdf});
-  const {pages}=await importGoodNotes(await unzip(goodnotes.bytes),'Mixed fallback');
-  assert.ok(pages[0].paper);
-  assert.equal(pages[0].annotations.length,0);
-  const secondPaper=pages[1].paper;
-  assert.ok(!secondPaper || isBlankPdfContent(secondPaper.pdf.getPage(secondPaper.index)));
-  assert.equal(pages[1].annotations.length,1);
-  const [actual]=pages[1].annotations;
-  assert.equal(actual.kind,'stroke');
-  assert.equal(actual.color,unaffected.color);
-  assert.ok(actual.points.every(([x,y],i)=>Math.hypot(x-unaffected.points[i][0],y-unaffected.points[i][1])<1e-4));
-  assert.ok(actual.widthFactors.every((factor,i)=>Math.abs(factor*actual.width-unaffected.widthFactors[i]*unaffected.width)<1e-5));
+  for (const target of ['goodnotes','note']) {
+    const output=await convert(file,target,{appearancePdf,roundTrip:target==='note'});
+    const {pages}=await readers[target](await unzip(output.bytes),'Mixed fallback');
+    assert.ok(pages[0].paper);
+    assert.equal(pages[0].annotations.length,0);
+    const secondPaper=pages[1].paper;
+    assert.ok(!secondPaper || isBlankPdfContent(secondPaper.pdf.getPage(secondPaper.index)));
+    assert.equal(pages[1].annotations.length,1);
+    const [actual]=pages[1].annotations;
+    assert.equal(actual.kind,'stroke');
+    assert.equal(actual.color,unaffected.color);
+    assert.ok(actual.points.every(([x,y],i)=>Math.hypot(x-unaffected.points[i][0],y-unaffected.points[i][1])<1e-4));
+    assert.ok(actual.widthFactors.every((factor,i)=>Math.abs(factor*actual.width-unaffected.widthFactors[i]*unaffected.width)<1e-5));
+  }
+});
+
+test('Notability rejects swapped same-size companion pages using independent ink',async t=>{
+  if (typeof OffscreenCanvas==='undefined') return t.skip('Canvas unavailable');
+  const size=[321,456];
+  const name='Notability Companion Order';
+  const model=documentModel(name,[35,175].map(x=>sheet(size,null,[40,85,130,165].map(y=>
+    stroke([[x,y],[x+38,y+11]],[2,2],'#123456',1)))));
+  const source=await exportNotability(model);
+  const files=await unzip(source.bytes);
+  const path=name+'/Session.plist';
+  const archive=readPlist(files.get(path));
+  const ink=archive.$objects.find(item=>item?.curvesstyles?.length===8);
+  ink.curvesstyles[0]=5;
+  files.set(path,writePlist(archive));
+  const file=new File([zipStore([...files])],name+'.note');
+  const run=async order=>convert(file,'note',{roundTrip:true,appearancePdf:new Blob([await makePdf(model,order)])});
+  const {report}=await run([1,2]);
+  assert.deepEqual(report.companionPdfVerification.pageOrderEvidence,
+    [{page:1,method:'unique-rendered-ink-paths'}]);
+  await assert.rejects(run([2,1]),error=>error.objectIssue?.page===1 &&
+    error.objectIssue?.matchedSourcePage===2 && error.objectIssue?.pageIdentityMethod==='unique-rendered-ink-paths');
 });
 
 test('empty files are rejected and large inputs reach the format reader', async () => {
@@ -8150,10 +8215,10 @@ test('unrecognized Notability dash records require source appearance and keep ot
       error.objectIssue?.page===1 && error.objectIssue?.type==='Notability 笔迹虚线样式' &&
       error.objectIssue?.sourceObjectId===imported.pages[0].annotations[0].sourceId);
     const affectedPages=record ? [1] : [1,2];
-    for (const target of targets('note')) {
-      await assert.rejects(convert(file,target),error=>
+    for (const target of [...targets('note'),'note']) {
+      await assert.rejects(convert(file,target,{roundTrip:target==='note'}),error=>
         error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 笔迹虚线样式'),target);
-      const output=await convert(file,target,{appearancePdf});
+      const output=await convert(file,target,{appearancePdf,roundTrip:target==='note'});
       assert.equal(output.report.readbackVerification.status,'passed',target);
       assert.deepEqual(output.report.appearancePages.map(entry=>entry.page),affectedPages,target);
     }

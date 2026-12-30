@@ -115,8 +115,8 @@ function labelRow(row) {
         ? ' Pages with unverified fonts also use the companion PDF when native text boxes are enabled. Matching ballpoint strokes may remain separately editable.'
         : '。开启原生文本框时，含未验证字体的页面也使用配套 PDF。通过外观核对的圆珠笔迹可以保留为独立对象。') : '')
     : row.kind==='freenotes' && row.target==='note'
-    ? (en ? 'Optional PDF from this FreeNotes notebook with all pages in order and original text, ink, highlights and tape visible. Pages taken from the PDF keep their appearance, and their objects cannot be edited individually. Separate font assets are used only for FreeNotes to Goodnotes.'
-      : '可选：同一本自由笔记导出的 PDF。请按原页序导出全部页面，保留原文字、笔迹、荧光笔和胶带。使用 PDF 保留外观的页面，页内对象不可单独编辑。单独的字体素材只用于自由笔记转 Goodnotes。')
+    ? (en ? 'PDF exported from the same FreeNotes notebook, with all pages in order and text, ink, highlights and tape visible. Add it when the notebook uses fixed line heights or fonts that Notability may not render. Text kept in the PDF cannot be edited as a Notability text box.'
+      : '请按原页序从同一本自由笔记导出 PDF，保留全部页面的文字、笔迹、荧光笔和胶带。使用固定行高或 Notability 可能无法显示的字体时，请添加这份 PDF 保留排版。留在 PDF 中的文字无法作为 Notability 文本框编辑。')
     : row.kind==='marginpkg'
     ? (en ? 'If the backup contains source markings the converter cannot restore, add the annotated PDF from the same MarginNote study set. Include every original document page with its annotations in document order. Affected pages use the PDF appearance and their markings cannot be edited individually.'
       : '如果备份含有无法直接恢复的原文标记，请添加同一 MarginNote 学习集导出的批注 PDF，按原文档顺序包含全部原文页面及批注。受影响页面使用 PDF 外观，标记无法单独编辑。')

@@ -102,6 +102,9 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  const freeNotesFixedLeading=value.match(/^第 (\d+) 页 · FreeNotes 文本 · Notability 原生文本框无法保留固定行高，请使用配套 PDF 保留原排版。错误页码 ([\d、]+)；请在自由笔记中将当前笔记导出为包含手写的 PDF，添加到当前文件行的手写 PDF 栏后重试(.*)$/s);
+  if (freeNotesFixedLeading) return 'Page '+freeNotesFixedLeading[1]+' · FreeNotes text · Notability text boxes cannot preserve fixed line height. Affected pages '+
+    freeNotesFixedLeading[2].replaceAll('、',', ')+'. Export a PDF from the same FreeNotes notebook with handwriting included, add it to this file row, and retry'+freeNotesFixedLeading[3];
   const partialStarAppearance=value.match(/^第 ([0-9、]+) 页使用配套 PDF 底图，留在底图中的对象无法单独编辑$/);
   if (partialStarAppearance) return 'Pages '+partialStarAppearance[1].replaceAll('、',', ')+' use the companion PDF as their background. Objects kept in the PDF cannot be edited individually.';
   const restoredCompanionInk=value.match(/^([0-9]+) 个笔迹对象经配套 PDF 与导出回读渲染对照，已写入 Notability 笔迹层。选择与擦除尚未在客户端验证$/);
