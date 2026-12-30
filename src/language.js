@@ -102,12 +102,20 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  const partialStarAppearance=value.match(/^第 ([0-9、]+) 页使用配套 PDF 底图，留在底图中的对象无法单独编辑$/);
+  if (partialStarAppearance) return 'Pages '+partialStarAppearance[1].replaceAll('、',', ')+' use the companion PDF as their background. Objects kept in the PDF cannot be edited individually.';
+  const restoredCompanionInk=value.match(/^([0-9]+) 个笔迹对象经配套 PDF 与导出回读渲染对照，已写入 Notability 笔迹层。选择与擦除尚未在客户端验证$/);
+  if (restoredCompanionInk) return 'Wrote '+restoredCompanionInk[1]+' strokes to the Notability ink layer after comparing the readback rendering with the companion PDF. App selection and erasure remain unverified.';
   const notabilityWidth=value.match(/^第 (\d+) 页 · Notability 笔迹宽度 · 第 (\d+) 条曲线缺少逐点宽度采样，无法恢复原始线宽。请在该文件下添加同一本 Notability 笔记导出的配套 PDF，包含全部页面和批注，再重试(.*)$/s);
   if (notabilityWidth) return 'Page '+notabilityWidth[1]+' · Notability stroke width · Stroke '+notabilityWidth[2]+
     ' has missing width samples. Add a companion PDF exported from the same Notability notebook with all pages and annotations, then retry.'+notabilityWidth[3];
   const companionDifferences=value.match(/^导出回读的 PDF 预览与配套 PDF 存在像素差异，输出页码 ([\d、]+)$/);
   if (companionDifferences) return 'The PDF preview reconstructed from the export differs from the companion PDF on output pages '+
     companionDifferences[1].replaceAll('、',', ')+'.';
+  const companionGlyphs=value.match(/^(\d+) 个手写识别文字对象随配套 PDF 页面保留，无法单独编辑$/);
+  if (companionGlyphs) return companionGlyphs[1]+' recognized handwriting objects retained on companion PDF pages. Individual editing is unavailable.';
+  const renderedGlyphs=value.match(/^(\d+) 个手写识别文字对象已重绘到 PDF 底图，字形可能有差异。可添加源笔记导出的配套 PDF$/);
+  if (renderedGlyphs) return renderedGlyphs[1]+' recognized handwriting objects redrawn in the PDF background. Glyph shapes may differ. Add a PDF exported from the source notebook to preserve its appearance.';
   const textFrames=value.match(/^([0-9]+) 个 FreeNotes 文本框的边界变化与导出计划一致，实际换行尚未验证$/);
   if (textFrames) return 'Readback matched the planned frame changes for '+textFrames[1]+
     ' FreeNotes text boxes. App line wrapping has yet to be verified.';
@@ -217,6 +225,9 @@ function detail(value) {
   if (fontUnverified) return 'Pages '+fontUnverified[1].replaceAll('、', ', ')+' contain unverified FreeNotes fonts. The supplied PDF preserves their appearance. The text is not editable as native Notability text.';
   const pageHeaderImage=value.match(/^第 ([0-9]+(?:、[0-9]+)*) 页使用配套 PDF 保留页首图片外观，页内对象不可单独编辑$/);
   if (pageHeaderImage) return 'Pages '+pageHeaderImage[1].replaceAll('、', ', ')+' use the supplied PDF to preserve images at the top of the page. Page objects cannot be edited individually.';
+  const brushMismatch=value.match(/^(\d+) 个对象存在已知笔刷映射差异，详见报告$/);
+  if (brushMismatch) return brushMismatch[1]+(brushMismatch[1]==='1' ? ' object has' : ' objects have')+
+    ' known brush mapping differences. See the report.';
   const n = value.match(/^(\d+) (.+)$/);
   if (n && counts.has(n[2])) return n[1] + ' ' + counts.get(n[2]);
   return phrases.get(value) ?? value;

@@ -1976,6 +1976,11 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       entries.push(f(isInk?3:4,serialize(targetObjectId)));
       trace.method='native-layer';
       trace.targetObjects.push({page:i+1,targetObjectId,kind});
+      if (kind==='stroke') nativeStrokes++;
+      if (kind==='shape') nativeShapes++;
+      if (kind==='tape') nativeTapes++;
+      if (kind==='text') nativeText++;
+      if (kind==='image') nativeImages++;
     }
     const objectIndex=new Map(page.annotations.map((item,index)=>[item,index+1]));
     function prepareStroke(ink, nativeGeometry=false) {
@@ -2064,11 +2069,14 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       const from=sourceItem.tapePattern ? 'tape' : sourceItem.brush ??
         (model.sourceFormat==='starnote' ? starBrushNames[sourceItem.sourceType] : undefined) ??
         (sourceItem.goodnotesBrushCode ? 'brush-'+sourceItem.goodnotesBrushCode : undefined);
+      const to=freeBrushNames[tool];
+      const toolChanged=from!==to && !(from==='ballpoint' && tool===1);
+      const foreignAppearance=model.sourceFormat!=='freenotes' && (tool===2 || tool===3);
+      const knownMismatch=from==='tape' ? !ink.freeNotesTapeStyle : toolChanged || foreignAppearance;
       if (from) brushChanges.push({page:i+1,sourcePage:physical,object:trace.modelObject,sourceObjectId:sourceItem.sourceId,
-        from,to:freeBrushNames[tool],targetBrushCode:tool,
+        from,to,targetBrushCode:tool,knownMismatch,
         ...(from==='tape' ? {texturePreserved:ink.freeNotesTapeStyle ? null : false,
           revealInteractionPreserved:ink.freeNotesTapeStyle ? null : false} : {})});
-      if(snap && (sourceItem.kind==='stroke' || nativeGeometry)) nativeShapes++;
       const previousWidthChanges=widthChanges.length;
       const pressureFloor=2.1/scale;
       recordInkChange(widthChanges,i+1,objectIndex.get(sourceItem),original,encoded,
@@ -2084,7 +2092,6 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       }
       // Report width changes at source points before inserting interpolated corner samples.
       if(ink.goodnotesStraight || (!snap && model.sourceFormat==='onenote' && ink.points.length<=16) || (!snap && model.sourceFormat==='starnote' && ink.sourceType===40)) ink=preserveStarCorners(ink,scale);
-      if (targetKind==='tape') nativeTapes++;
       if (ink.freeNotesTapeStyle) reusedTapeStyles++;
       const compareDashSegment=sourceItem.kind==='stroke' && ['dashed','dotted'].includes(sourceItem.line);
       addNative(targetKind,key=>{
@@ -2347,10 +2354,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         });
         trace.targetObjects.at(-1).nativeErasureReused=true;
         trace.targetObjects.at(-1).brushCode=item.freeNotesToolCode;
-        if (item.freeNotesSnappedGeometry) nativeShapes++;
-        if (item.brush==='tape') nativeTapes++;
         strokeCount++;
-        nativeStrokes++;
         continue;
       }
       if (pdf) {
@@ -2393,7 +2397,6 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           outlineShapes++;
           trace.reason='图形轮廓已写为独立笔迹，无法按原生图形调整顶点';
         }
-        else nativeStrokes+=nativeShapes-count;
         continue;
       }
       if (item.kind === 'text' && item.text?.length) {
@@ -2424,7 +2427,6 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           return encoded.bytes;
         });
         trace.targetObjects.at(-1).textFrame=textFrame;
-        nativeText++;
         boxCount++;
       } else if (item.kind === 'stroke' && item.line === 'solid') {
         if (markerCandidate(item)) {
@@ -2434,10 +2436,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
         for (const candidate of strokeCandidates(item)) {
           addStroke(candidate);
         }
-        nativeStrokes++;
       } else if (dimensions) {
         addNative('image',key=>freeImageObject(item,dimensions,scale,id,seconds,order,imageAssets,key));
-        nativeImages++;
         boxCount++;
       } else if (customGrid && item.kind === 'stroke' && ['dashed','dotted'].includes(item.line)) {
         let parts = 0;
@@ -2446,7 +2446,6 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           addStroke(segment);
         }
         if (!parts) throw Error('自由笔记虚线无法转换');
-        nativeStrokes++;
         splitStrokes++;
       } else if (customGrid && item.kind === 'shape') {
         const image = await shapeImage(item);
@@ -2520,5 +2519,5 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (inkFillShapes) warnings.push(inkFillShapes + ' 个填色已转为独立笔迹，轮廓与透明叠色可能有差异');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
   return {pdfInkWidthPlans:pdfInkWidths.widthPlans,
-    ...audio,embeddedFileEncoding,bytes:await zipCompact(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources:new Map([[resource,paperPdf]]),pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,widthChanges,brushChanges,objectEncoding,pathPlans,approximateObjects:liftedMarkers+splitStrokes+outlineShapes+inkFillShapes+imageShapes};
+    ...audio,embeddedFileEncoding,bytes:await zipCompact(files),nativeTapes,nativeShapes,nativeStrokes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources:new Map([[resource,paperPdf]]),pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,widthChanges,brushChanges,objectEncoding,pathPlans,approximateObjects:liftedMarkers+splitStrokes+outlineShapes+inkFillShapes+imageShapes};
 }

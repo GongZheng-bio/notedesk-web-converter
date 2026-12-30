@@ -1988,7 +1988,8 @@ for (const [target,write] of [['goodnotes',exportGoodNotes],['freenotes',exportF
   });
 });
 
-test('PDF to Goodnotes readback rejects changes to crop, rotation or page units',async()=>{
+for (const [target,write] of [['goodnotes',exportGoodNotes],['freenotes',exportFreeNotes],
+  ['note',exportNotability]]) test(target+' readback rejects changes to crop, rotation or page units',async()=>{
   const pdf=await PDFDocument.create();
   const page=pdf.addPage([220,320]);
   page.setMediaBox(10,20,220,320);
@@ -1997,17 +1998,17 @@ test('PDF to Goodnotes readback rejects changes to crop, rotation or page units'
   page.drawRectangle({x:32,y:65,width:48,height:18});
   const bytes=await pdf.save();
   const input=new File([bytes],'Geometry.pdf');
-  const {report}=await convert(input,'goodnotes');
+  const {report}=await convert(input,target);
   assert.equal(report.readbackVerification.status,'passed');
   assert.deepEqual(report.readbackVerification.pdfPageGeometryVerifiedPages,[1]);
   const model=documentModel('Geometry',[sheet([220,320],{pdf,index:0})]);
-  model.sourceFormat='pdf';
+  model.sourceFormat='starnote';
   for (const change of [p=>p.setRotation(degrees(180)),p=>p.setCropBox(31,36,190,283),
     p=>p.node.delete(PDFName.of('UserUnit'))]) {
     const changed=await readPdf(bytes);
     change(changed.getPage(0));
-    const output=await exportGoodNotes({...model,pages:[sheet([220,320],{pdf:changed,index:0})]});
-    await assert.rejects(verifyExportReadback(output.bytes,'goodnotes',model.name,model,
+    const output=await write({...model,pages:[sheet([220,320],{pdf:changed,index:0})]});
+    await assert.rejects(verifyExportReadback(output.bytes,target,model.name,model,
       output.objectEncoding,output.pdfBackgrounds,[],[],[],output.pdfResources),
     error=>error.objectIssue?.page===1 && error.objectIssue.sourcePage===1 && /裁切框或旋转/.test(error.message));
   }
@@ -7132,9 +7133,25 @@ test('FreeNotes keeps distinct StarNote highlighter and pencil tool mappings',as
   assert.deepEqual(reopened.pages[0].annotations.map(item=>item.highlighter===true),[false,false,true,false,false]);
   assert.deepEqual(output.brushChanges.map(change=>records.find(row=>row.text(1)===change.targetObjectId)
     .sub(2).sub(1).sub(2).num(1)),[1,1,2,1,1]);
+  assert.deepEqual(output.brushChanges.map(change=>change.knownMismatch),[false,true,true,true,true]);
   const marker=reopened.pages[0].annotations[2];
   assert.equal(marker.sourceHighlighter,'freenotes');
   assert.ok(marker.width>items[2].width);
+});
+
+test('StarNote to FreeNotes counts brush differences separately from ordinary pen mappings',async()=>{
+  const pen=stroke([[15,20],[60,20]],[3,3],'#123456',1);
+  const pencil={...pen,brush:'pencil',points:[[15,50],[60,50]]};
+  const model=documentModel('Brush report',[sheet([791,900],null,[pen,pencil])]);
+  const star=await exportStarNote(model);
+  const output=await convert(new File([star.bytes],'Brush report.note'),'freenotes');
+  assert.equal(output.report.readbackVerification.status,'passed');
+  assert.equal(output.report.brushMappingObjects,2);
+  assert.equal(output.report.brushMismatchObjects,1);
+  assert.match(output.note,/1 个对象存在已知笔刷映射差异/);
+  assert.match(english(output.pages+' 页 · '+output.note),/1 object has known brush mapping differences/);
+  const reopened=await importFreeNotes(await unzip(output.bytes),model.name);
+  assert.deepEqual(reopened.pages[0].annotations.map(item=>item.freeNotesToolCode),[1,3]);
 });
 
 test('FreeNotes reports native tape texture and reveal interaction differences',async()=>{
@@ -7528,6 +7545,11 @@ test('StarNote patterned tape readback checks each target stroke locally',async(
     assert.ok(matchedRecords>1,target);
     assert.equal(matchedRecords,output.objectEncoding[0].targetObjects.length,target);
     assert.equal(comparedColorRecords,matchedRecords,target);
+    if (target==='freenotes') {
+      const restored=await importFreeNotes(await unzip(output.bytes),model.name);
+      assert.equal(output.nativeStrokes,matchedRecords);
+      assert.equal(output.nativeStrokes,restored.pages[1].annotations.length);
+    }
     const mark=strokeComparison.attributeDifferences.find(change=>change.property==='color');
     assert.ok(mark,target);
     assert.equal(mark.after,mark.planned,target);

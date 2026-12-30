@@ -32,10 +32,10 @@ async function pageContent(page) {
   return concat(parts);
 }
 
-function scan(bytes, resources, height) {
+function scan(bytes, resources, height, allowCompound) {
   const fills=[],forms=[],stack=[];
   let g={identity:true,normal:true,opaque:true,components:1,color:'#000000'};
-  let args=[],points=[],moves=0,secondStart=0,clip=false,pathTransformed=false;
+  let args=[],points=[],starts=[],rect=false,clip=false,pathTransformed=false;
   for (const token of pdfContentTokens(decoder.decode(bytes))) {
     const {value:op}=token;
     if (typeof op!=='string' || op.startsWith('/') || op.startsWith('[')) {
@@ -92,26 +92,28 @@ function scan(bytes, resources, height) {
       case 'm': case 'l': case 'c': case 'v': case 'y': {
         const count=op==='c'?6:op==='v'||op==='y'?4:2;
         if (!numeric(count)) return;
-        if (op==='m' && ++moves===2) secondStart=points.length;
+        if (op==='m' && starts.length<65) starts.push(points.length);
         pathTransformed ||= !g.identity;
         for (let i=0;i<count;i+=2) points.push([values[i],height-values[i+1]]);
         break;
       }
-      case 're': moves+=3; break;
+      case 're': rect=true; break;
       case 'h': break;
       case 'W': case 'W*': clip=true; break;
       case 'f': case 'F': case 'f*': case 'n': case 'S': case 's': case 'B': case 'B*': case 'b': case 'b*':
-        if (op==='f' && !clip && !pathTransformed && (moves===1 || moves===2) && points.length>=8 && points.length<=320 &&
+        if (op==='f' && !rect && !clip && !pathTransformed && starts.length>0 &&
+            starts.length<=(allowCompound ? 63 : 2) && points.length>=8 && points.length<=(allowCompound ? 550 : 320) &&
             g.identity && g.normal && g.opaque && g.color) {
-          const parts=moves===2 ? [points.slice(0,secondStart),points.slice(secondStart)] : [points];
-          if (parts.every(part=>part.length>=8 && part.length<=160)) {
+          const parts=starts.map((start,i)=>points.slice(start,starts[i+1]??points.length));
+          if (starts[0]===0 && parts.every(part=>part.length>=(allowCompound && parts.length>1 ? 4 : 8) && part.length<=160)) {
             fills.push({bounds:paintBounds({points,width:0}),color:g.color,operator:token,
               parts:parts.map(part=>paintBounds({points:part,width:0}))});
           }
           if (fills.length>2000) return;
         }
         points=[];
-        moves=0;
+        starts=[];
+        rect=false;
         clip=false;
         pathTransformed=false;
         break;
@@ -123,7 +125,8 @@ function scan(bytes, resources, height) {
   return {fills,forms};
 }
 
-function candidateInk(item) {
+function candidateInk(item, sourceFormat) {
+  if (sourceFormat==='starnote' && (item.sourceType!==2 || item.sourceGroup || item.behindContent)) return false;
   const geometry=item.freeNotesSnappedGeometry &&
     ((item.freeNotesStraightGeometry && item.points?.length===2) ||
       (item.freeNotesPolygon==='rectangle' && item.points?.length===5));
@@ -186,13 +189,12 @@ function matchWidth(fill,ink) {
   }
 }
 
-async function findCandidates(page,source) {
-  const inks=source.filter(candidateInk);
+async function findCandidates(page,inks,allowCompound) {
   if (!inks.length || inks.length>250) return;
   const bytes=await pageContent(page);
   if (!bytes) return;
   const resources=page.node.Resources(), height=page.getHeight();
-  const root=scan(bytes,resources,height);
+  const root=scan(bytes,resources,height,allowCompound);
   if (!root || root.forms.length>64) return;
   const locations=[{bytes,fills:root.fills}];
   let remaining=2*streamLimit;
@@ -206,13 +208,13 @@ async function findCandidates(page,source) {
     const commands=await unpackPdfContent(stream,Math.min(streamLimit,remaining));
     remaining-=commands.length;
     if (remaining<=0) return;
-    const parsed=scan(commands,get(stream.dict,'Resources')??resources,height);
+    const parsed=scan(commands,get(stream.dict,'Resources')??resources,height,allowCompound);
     if (parsed) locations.push({bytes:commands,fills:parsed.fills,form,stream});
   }
   const matches=[];
   const matchedInks=new Map(), matchedFills=new Map();
   for (const location of locations) for (const fill of location.fills) for (const ink of inks) {
-    const width=matchWidth(fill,ink);
+    const width=allowCompound ? measuredWidth(fill,ink) : matchWidth(fill,ink);
     if (!width) continue;
     matches.push({location,fill,ink,width});
     matchedInks.set(ink.sourceId,(matchedInks.get(ink.sourceId)??0)+1);
@@ -279,6 +281,14 @@ function editPaper(page,plan,candidates) {
 }
 
 export async function restoreFreeNotesCompanionInk(model) {
+  return restoreCompanionInkForNotability(model,'freenotes');
+}
+
+export async function restoreStarNoteCompanionInk(model) {
+  return restoreCompanionInkForNotability(model,'starnote');
+}
+
+async function restoreCompanionInkForNotability(model,sourceFormat) {
   if (typeof OffscreenCanvas==='undefined' || !model.appearancePages?.length) return;
   let sourcePdf,sourceBytes,workingPdf;
   const restored=[];
@@ -295,17 +305,17 @@ export async function restoreFreeNotesCompanionInk(model) {
     try {
       const blocked=new Set(entry.objects.map(issue=>issue.sourceObjectId));
       const source=model.appearanceSourceAnnotations.get(entry.page);
-      const eligible=source.filter(item=>!blocked.has(item.sourceId));
-      if (!eligible.some(candidateInk)) continue;
+      const eligible=source.filter(item=>!blocked.has(item.sourceId) && candidateInk(item,sourceFormat));
+      if (!eligible.length) continue;
       sourcePdf??=page.paper.pdf;
       sourceBytes??=page.paper.originalBytes??await sourcePdf.save();
       workingPdf??=await readPdf(sourceBytes);
       const paper=workingPdf.getPage(page.paper.index);
-      const plan=await findCandidates(paper,eligible);
+      const plan=await findCandidates(paper,eligible,sourceFormat==='starnote');
       if (!plan?.candidates.length) continue;
       const candidates=plan.candidates.map(candidate=>({...candidate,native:{...candidate.ink,
         ...(candidate.ink.parallelSpacing ? {parallelStrokeWidth:candidate.width} : {displayWidth:candidate.width}),
-        freeNotesCompanionSourceWidth:candidate.ink.width}}));
+        ...(sourceFormat==='freenotes' ? {freeNotesCompanionSourceWidth:candidate.ink.width} : {})}}));
       const accepted=[];
       // Isolate render work by batch. The candidate regions do not intersect.
       for (let offset=0;offset<candidates.length;offset+=candidatesPerTrial) {
@@ -314,7 +324,7 @@ export async function restoreFreeNotesCompanionInk(model) {
         try {
           const trial={...page,paper:{pdf:workingPdf,index:page.paper.index},linkSource:undefined,
             annotations:batch.map(candidate=>candidate.native)};
-          const encoded=await exportNotability({...documentModel(model.name,[trial]),sourceFormat:'freenotes'});
+          const encoded=await exportNotability({...documentModel(model.name,[trial]),sourceFormat});
           const back=await importNotability(await unzip(encoded.bytes),model.name);
           const edited=back.pages[0];
           const expectedNativeStrokes=batch.reduce((count,candidate)=>count+

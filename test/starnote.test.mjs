@@ -191,6 +191,13 @@ test('StarNote uses a supplied full-page PDF for an unresolved object and keeps 
       return true;
     });
   }
+  if (typeof OffscreenCanvas!=='undefined') {
+    const invisible=await PDFDocument.load(sourcePaper);
+    invisible.getPage(1).drawRectangle({x:500,y:500,width:20,height:20});
+    const invisibleBytes=await invisible.save();
+    await assert.rejects(convert(source,'freenotes',{appearancePdf:new Blob([invisibleBytes])}),error=>
+      error.report.failureObjects.some(issue=>issue.page===2 && /渲染后与原底图相同/.test(issue.reason)));
+  }
   const result=await convert(source,'freenotes',{appearancePdf:new File([await background({overlay:true})],'reference.pdf')});
   assert.equal(result.report.unidentifiedObjects,1);
   assert.equal(result.report.pdfBackgroundObjects,2);
@@ -942,6 +949,8 @@ test('Goodnotes → StarNote maps a fine pen and pencil without widening the fin
   assert.equal(result.report.adjustedStrokeObjects,0);
   assert.equal(result.report.approximateObjects,3);
   assert.equal(result.report.brushMappingObjects,3);
+  assert.equal(result.report.brushMismatchObjects,3);
+  assert.match(result.note,/3 个对象存在已知笔刷映射差异/);
   assert.deepEqual(result.report.brushChanges.map(change=>
     [change.page,change.object,change.sourceBrushCode,change.from,change.to,change.targetBrushCode]),[
     [1,1,1,'goodnotes-brush-1','ballpoint',2],
@@ -2040,6 +2049,20 @@ test('StarNote recognition uses glyph color and strips device paths from font na
   assert.equal(output.report.readbackVerification.verifiedNativeRecognitionRecords,3);
   assert.deepEqual(output.report.recognitionText.items.map(item=>item.method),Array(3).fill('native-recognition'));
   assert.ok(!output.report.warnings.some(message=>message.includes('转为普通文本')));
+  const {PDFDocument}=await import('../src/vendor/pdf-lib.mjs');
+  const companion=await PDFDocument.create();
+  companion.addPage(model.pages[0].size).drawRectangle({x:3,y:model.pages[0].size[1]-10,width:14,height:1});
+  const appearancePdf=new Blob([await companion.save()]);
+  for (const target of ['note','freenotes','goodnotes']) {
+    const {report}=await convert(source,target,{editableText:true,appearancePdf});
+    assert.equal(report.readbackVerification.status,'passed');
+    assert.deepEqual(report.appearancePages[0].objects.map(item=>item.detail),Array(3).fill('recognition-glyph'));
+    assert.equal(report.recognitionText.companionPdfObjects,3);
+    assert.equal(report.recognitionText.renderedPdfObjects,0);
+    assert.equal(report.nativeObjects.text,0);
+    assert.equal(report.readbackVerification.companionPageRendering[0].result,
+      typeof OffscreenCanvas==='undefined' ? 'not-compared' : 'pixel-match');
+  }
   if (typeof OffscreenCanvas!=='undefined') {
     for (const target of ['note','freenotes','goodnotes']) {
       const {report}=await convert(source,target,{editableText:true});
@@ -2048,12 +2071,57 @@ test('StarNote recognition uses glyph color and strips device paths from font na
       assert.deepEqual(report.readbackVerification.pdfBackgroundReferencePages,[1]);
       assert.deepEqual(report.recognitionText.items.map(item=>item.method),Array(3).fill('pdf-appearance'));
       assert.ok(report.objectEncoding.every(item=>/字形边界/.test(item.reason)));
+      assert.equal(report.recognitionText.renderedPdfObjects,3);
+      assert.equal(report.recognitionText.companionPdfObjects,0);
+      assert.ok(report.recognitionText.items.every(item=>item.sourceFont==='测试楷体'));
+      assert.ok(report.warnings.some(message=>message.includes('字形可能有差异')));
     }
   } else {
     const notes=await convert(source,'goodnotes');
     assert.equal(notes.report.recognitionText.ordinaryText,3);
     assert.ok(notes.report.warnings.some(message=>message.includes('3 个手写识别文字对象转为普通文本')));
   }
+});
+
+test('StarNote companion lifts a matching Notability ballpoint and keeps an obscured one in the PDF',async t=>{
+  if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+  const {stroke}=await import('../src/model.js');
+  const {exportStarNote}=await import('../src/starnote-export.js');
+  const {importNotability}=await import('../src/notability.js');
+  const {PDFDocument}=await import('../src/vendor/pdf-lib.mjs');
+  const size=[300,400];
+  const pen=y=>stroke([[30,y],[130,y]],[1.6,1.6],'#000000',1);
+  const caption={kind:'text',text:'Original caption',fontKey:'Helvetica',fontSize:14,rect:[20,20,160,48]};
+  const model=documentModel('StarNote companion ink',[sheet(size,null,[caption,pen(100),pen(140)])]);
+  const source=await exportStarNote(model);
+  const input=new File([source.bytes],'Companion ink.note');
+  const pdf=await PDFDocument.create();
+  const page=pdf.addPage(size);
+  page.drawText(caption.text,{x:20,y:365,size:14});
+  const capsule=y=>
+    ` 30 ${y+.8} m 130 ${y+.8} l 130.442 ${y+.8} 130.8 ${y+.442} 130.8 ${y} c
+    130.8 ${y-.442} 130.442 ${y-.8} 130 ${y-.8} c 30 ${y-.8} l
+    29.558 ${y-.8} 29.2 ${y-.442} 29.2 ${y} c 29.2 ${y+.442} 29.558 ${y+.8} 30 ${y+.8} c h f `;
+  const circle=(x,y)=>`${x+.8} ${y} m
+    ${x+.8} ${y+.442} ${x+.442} ${y+.8} ${x} ${y+.8} c
+    ${x-.442} ${y+.8} ${x-.8} ${y+.442} ${x-.8} ${y} c
+    ${x-.8} ${y-.442} ${x-.442} ${y-.8} ${x} ${y-.8} c
+    ${x+.442} ${y-.8} ${x+.8} ${y-.442} ${x+.8} ${y} c h `;
+  const compound=circle(30,300)+'30 300.8 m 30 299.2 l 130 299.2 l 130 300.8 l h '+circle(130,300)+'f ';
+  page.node.addContentStream(pdf.context.register(pdf.context.flateStream(
+    '0 g '+compound+capsule(260)+'1 g 60 258 30 4 re f')));
+  const appearancePdf=new Blob([await pdf.save()]);
+  const {bytes,report}=await convert(input,'note',{appearancePdf,editableText:false});
+  const [appearance]=report.appearancePages;
+  assert.equal(appearance.restoredInk?.length,1);
+  assert.equal(appearance.flattenedObjects,2);
+  assert.equal(appearance.retainedInk?.[0]?.reason,'foreground-overlap');
+  assert.equal(report.objectTraceCoverage.status,'complete');
+  const [back]=(await importNotability(await unzip(bytes),'Companion ink')).pages;
+  assert.equal(back.annotations.length,1);
+  assert.ok(Math.abs(back.annotations[0].points[0][1]-100)<.01);
+  assert.ok(Math.abs(back.annotations[0].width-1.6)<.01);
+  assert.ok(back.paper);
 });
 
 test('StarNote scaled text decodes spaces and uses the local font scale only once',async()=>{
@@ -2239,6 +2307,10 @@ test('StarNote fixed text uses the source box and keeps independent ink in Notab
     assert.equal(companion.report.readbackVerification.status,'passed');
     assert.deepEqual(companion.report.appearancePages.map(page=>page.page),[1]);
     assert.equal(companion.report.appearancePages[0].objects[0].detail,'text-fixed-layout');
+    const [rendering]=companion.report.readbackVerification.companionPageRendering;
+    assert.equal(rendering.page,1);
+    assert.equal(rendering.sourcePage,1);
+    assert.equal(rendering.result,typeof OffscreenCanvas==='undefined' ? 'not-compared' : 'pixel-match',target);
     assert.equal(back.pages[0].annotations.length,0);
     const reference=await readPdf(pdfBytes);
     const paper=target==='goodnotes'

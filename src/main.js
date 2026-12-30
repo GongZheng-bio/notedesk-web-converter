@@ -108,12 +108,12 @@ function labelRow(row) {
     : row.kind==='starnote'
     ? (en ? 'Optional PDF exported from this StarNote notebook with all objects visible and all pages in order'
       : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序') + (['freenotes','note'].includes(row.target) ? (en
-        ? '. With native text boxes off, pages containing text use this PDF and their objects cannot be edited individually.'
-        : '。关闭原生文本框时，含文字的页面使用配套 PDF，页内对象不可单独编辑。') : '') + (['freenotes','note','goodnotes'].includes(row.target) ? (en
-        ? ' Pages with fixed-layout text also use the companion PDF.'
-        : '。含固定布局文字的页面也使用配套 PDF。') : '') + (row.target==='note' ? (en
-        ? ' Pages with unverified fonts also use the companion PDF when native text boxes are enabled.'
-        : '。开启原生文本框时，含未验证字体的页面也使用配套 PDF。') : '')
+        ? '. With native text boxes off, pages containing text use the companion PDF. Objects kept in the PDF cannot be edited individually.'
+        : '。关闭原生文本框时，含文字的页面使用配套 PDF。留在底图中的对象无法单独编辑。') : '') + (['freenotes','note','goodnotes'].includes(row.target) ? (en
+        ? ' Pages with fixed-layout text or recognized handwriting also use the companion PDF.'
+        : '。含固定排版文字或手写识别字形的页面也使用配套 PDF。') : '') + (row.target==='note' ? (en
+        ? ' Pages with unverified fonts also use the companion PDF when native text boxes are enabled. Matching ballpoint strokes may remain separately editable.'
+        : '。开启原生文本框时，含未验证字体的页面也使用配套 PDF。通过外观核对的圆珠笔迹可以保留为独立对象。') : '')
     : row.kind==='freenotes' && row.target==='note'
     ? (en ? 'Optional PDF from this FreeNotes notebook with all pages in order and original text, ink, highlights and tape visible. Pages taken from the PDF keep their appearance, and their objects cannot be edited individually. Separate font assets are used only for FreeNotes to Goodnotes.'
       : '可选：同一本自由笔记导出的 PDF。请按原页序导出全部页面，保留原文字、笔迹、荧光笔和胶带。使用 PDF 保留外观的页面，页内对象不可单独编辑。单独的字体素材只用于自由笔记转 Goodnotes。')
