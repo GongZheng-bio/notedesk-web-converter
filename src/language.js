@@ -102,6 +102,23 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  const media=value.match(/^第 (\d+) 页 · Notability 图片或媒体 · (.+)$/s);
+  if (media) {
+    const reason=media[2].startsWith('缺少可读取的快照')
+      ? 'The snapshot is missing. Add a PDF exported from the same notebook to preserve its appearance.'
+      : 'The missing snapshot could not be verified at its original location. Export the complete note again.';
+    return 'Page '+media[1]+' · Notability image or media · '+reason;
+  }
+  const bodyText=value.match(/^(页码未知|第 (\d+) 页) · Notability 正文 · (.+)$/s);
+  if (bodyText) {
+    const reasons={
+      '无法可靠确定正文的分页和原始排版。请添加同一本 Notability 笔记导出的配套 PDF':'Add a PDF from the same Notability notebook to preserve page breaks and text layout.',
+      '无法读取配套 PDF 中的正文，请检查 PDF 文件':'Could not read body text from the companion PDF. Check the PDF file.',
+      '无法可靠确定正文的原始排版。请添加同一本 Notability 笔记导出的配套 PDF':'The original text layout could not be determined. Add a PDF exported from the same Notability notebook.',
+      '无法在配套 PDF 中核对正文。请从同一本笔记导出包含可提取正文的 PDF':'The body text could not be matched in the companion PDF. Export a PDF with extractable text from the same notebook.',
+    };
+    return (bodyText[2] ? 'Page '+bodyText[2] : 'Page unknown')+' · Notability body text · '+(reasons[bodyText[3]]??bodyText[3]);
+  }
   const freeNotesFixedLeading=value.match(/^第 (\d+) 页 · FreeNotes 文本 · Notability 原生文本框无法保留固定行高，请使用配套 PDF 保留原排版。错误页码 ([\d、]+)；请在自由笔记中将当前笔记导出为包含手写的 PDF，添加到当前文件行的手写 PDF 栏后重试(.*)$/s);
   if (freeNotesFixedLeading) return 'Page '+freeNotesFixedLeading[1]+' · FreeNotes text · Notability text boxes cannot preserve fixed line height. Affected pages '+
     freeNotesFixedLeading[2].replaceAll('、',', ')+'. Export a PDF from the same FreeNotes notebook with handwriting included, add it to this file row, and retry'+freeNotesFixedLeading[3];
@@ -209,7 +226,7 @@ function detail(value) {
   const goodnotesLinks=value.match(/^Goodnotes 第 ([\d、]+) 页有 (\d+) 条页面跳转链接无法保留。每页使用独立的 PDF 底图，详细位置见转换报告$/);
   if (goodnotesLinks) return 'Goodnotes omitted '+goodnotesLinks[2]+' navigation links on pages '+
     goodnotesLinks[1].replaceAll('、',', ')+'. Each page uses a separate PDF background. See the conversion report for details.';
-  const sourceAppearance=value.match(/^第 ([\d、]+) 页改用提供的 (StarNote|Goodnotes) 整页 PDF，页内对象不可单独编辑，尚未逐对象核对外观$/);
+  const sourceAppearance=value.match(/^第 ([\d、]+) 页(?:改用|使用)提供的 (StarNote|Goodnotes|Notability) 整页 PDF，页内对象不可单独编辑，尚未逐对象核对外观$/);
   if (sourceAppearance) return 'Pages '+sourceAppearance[1].replaceAll('、',', ')+' use the supplied '+sourceAppearance[2]+' PDF. Individual editing is unavailable on those pages and their appearance has yet to be compared.';
   const uncompared = value.match(/^([0-9]+) 条已回读的笔迹未逐点对照$/);
   if (uncompared) return uncompared[1] + ' matched stroke records were left out of the point-by-point comparison.';

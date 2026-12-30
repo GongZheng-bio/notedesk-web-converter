@@ -29,13 +29,17 @@ async function withPdf(bytes, read, render=false) {
   }
 }
 
-async function readPageTexts(bytes) {
+async function readPageTexts(bytes, {bodyOnly=false}={}) {
   return withPdf(bytes,async pdf=>{
     const result=[];
     for (let number=1;number<=pdf.numPages;number++) {
       const page=await pdf.getPage(number);
       const viewport=page.getViewport({scale:1});
       const {items}=await page.getTextContent();
+      if (bodyOnly) {
+        result.push(bodyCharacters(items.map(item=>item.str??'').join('')));
+        continue;
+      }
       const runs=items.flatMap(item=>{
         const value=normalizeText(item.str??'');
         if (!value) return [];
@@ -46,6 +50,44 @@ async function readPageTexts(bytes) {
     }
     return result;
   });
+}
+
+const bodyCharacters=text=>text.normalize('NFC').replace(/\s/gu,'');
+
+// Notability stores one flowing string. Only use page boundaries from the
+// companion PDF when the complete string can be attributed unambiguously.
+export async function matchNotabilityBodyPages(pages,bytes,text) {
+  const reference=await readPageTexts(bytes,{bodyOnly:true});
+  if (reference.length!==pages.length) return [];
+  const expected=bodyCharacters(text);
+  const originals=new Map();
+  const matches=[];
+  let offset=0;
+  for (const [index,{paper,annotations}] of pages.entries()) {
+    let content=reference[index];
+    if (!content) continue;
+    const otherText=[];
+    if (paper?.originalBytes) {
+      if (!originals.has(paper.originalBytes)) {
+        originals.set(paper.originalBytes,await readPageTexts(paper.originalBytes,{bodyOnly:true}));
+      }
+      otherText.push(originals.get(paper.originalBytes)[paper.index]);
+    }
+    for (const item of annotations) {
+      if (item.kind==='text' && item.text) otherText.push(bodyCharacters(item.text));
+    }
+    for (const other of otherText) {
+      if (!other) continue;
+      const start=content.indexOf(other);
+      if (start<0 || content.indexOf(other,start+1)>=0) return [];
+      content=content.slice(0,start)+content.slice(start+other.length);
+    }
+    if (!content) continue;
+    if (!expected.startsWith(content,offset)) return [];
+    matches.push(index+1);
+    offset+=content.length;
+  }
+  return offset===expected.length ? matches : [];
 }
 
 export function createCompanionTextMatcher(bytes) {
@@ -369,6 +411,19 @@ export async function matchCompanionVisualPages(sourcePages,bytes,indices) {
   },true);
 }
 
+// PDF.js records three corners of each image in normalized canvas coordinates.
+// Compare the rotated bounding box in page points, allowing for Float16 rounding.
+function hasImageAt(coordinates,bounds,width,height) {
+  if (!coordinates) return false;
+  for (let i=0;i+5<coordinates.length;i+=6) {
+    const [x,y,u,v,r,b]=coordinates.subarray(i,i+6);
+    const xs=[x,u,r,u+r-x], ys=[y,v,b,v+b-y];
+    const box=[Math.min(...xs)*width,Math.min(...ys)*height,Math.max(...xs)*width,Math.max(...ys)*height];
+    if (box.every((value,axis)=>Math.abs(value/inkRenderScale-bounds[axis])<=1)) return true;
+  }
+  return false;
+}
+
 export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScale=false, pixelDifferences, regionDifferences}={}) {
   if (typeof OffscreenCanvas==='undefined' || !papers.length) return new Set();
   const unchanged=new Set();
@@ -381,7 +436,7 @@ export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScal
   return withPdf(bytes,async reference=>{
     for (const [originalBytes,entries] of groups) {
       await withPdf(originalBytes,async original=>{
-        for (const {number,paper,outputPage=number,regions=[]} of entries) {
+        for (const {number,paper,outputPage=number,regions=[],imageRegions} of entries) {
           const source=await original.getPage(paper.index+1);
           const target=await reference.getPage(outputPage);
           const sourceView=source.getViewport({scale:inkRenderScale});
@@ -397,14 +452,17 @@ export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScal
           if (width*height>4_000_000) continue;
           const canvas=new OffscreenCanvas(width,height), context=canvas.getContext('2d');
           try {
-            await source.render({canvas,canvasContext:context,viewport:sourceView,annotationMode:0}).promise;
+            const recordImages=Boolean(imageRegions?.size);
+            await source.render({canvas,canvasContext:context,viewport:sourceView,annotationMode:0,recordImages}).promise;
             const before=context.getImageData(0,0,width,height).data;
             const transform=compatibleScale ? [sourceView.width/targetView.width,0,0,
               sourceView.height/targetView.height,0,0] : undefined;
-            await target.render({canvas,canvasContext:context,viewport:targetView,transform,annotationMode:0}).promise;
+            await target.render({canvas,canvasContext:context,viewport:targetView,transform,annotationMode:0,recordImages}).promise;
             const after=context.getImageData(0,0,width,height).data;
             if (regionDifferences && regions.length) {
               regionDifferences.set(number,regions.map(bounds=>{
+                if (imageRegions?.has(bounds) && (!hasImageAt(target.imageCoordinates,bounds,width,height) ||
+                    hasImageAt(source.imageCoordinates,bounds,width,height))) return null;
                 const [x0,y0,x1,y1]=bounds.map(value=>value*inkRenderScale);
                 const startX=Math.max(0,Math.floor(x0)), endX=Math.min(width,Math.ceil(x1));
                 const startY=Math.max(0,Math.floor(y0)), endY=Math.min(height,Math.ceil(y1));

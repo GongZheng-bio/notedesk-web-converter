@@ -205,7 +205,7 @@ function appendCurve(samples,diameters,a,b,c,d,leftWidth,rightWidth,depth=0) {
   appendCurve(samples,diameters,center,right,cd,d,diameter,rightWidth,depth+1);
 }
 
-export async function importNotability(files, name, {collectGroupFailures=false,collectCurveFailures=false,keepCurveControls=false}={}) {
+export async function importNotability(files, name, {collectGroupFailures=false,collectCurveFailures=false,collectAppearanceFailures=false,keepCurveControls=false}={}) {
   const keys = [...files.keys()].filter(path => !path.startsWith('__MACOSX/') && /(^|\/)session\.plist$/i.test(path));
   if(keys.length!==1) throw Error('Notability 会话文件缺失或重复');
   const key=keys[0], root=key.slice(0,-'session.plist'.length);
@@ -234,13 +234,13 @@ export async function importNotability(files, name, {collectGroupFailures=false,
   };
   const session=dict(archive.$top?.$0??archive.$top?.root), rich=dict(session.richText);
   if(!session.richText) throw Error('Notability 会话缺少笔记内容');
-  function attributed(store) {
+  function attributed(store, {visibleOnly=false}={}) {
     const backing=dict(store.NBAttributedBackingString);
     for(const item of [backing.NBAttributedBackingStringCodingKey,store.attributedString,backing.NBAttributedLayoutStringCodingKey]) {
       const text=get(item,'stringKey');
       const bytes=value(text?.['NS.bytes']);
       const content=typeof text==='string'?text:value(text?.['NS.string'])??(bytes instanceof Uint8Array?new TextDecoder().decode(bytes):'');
-      if(content) return {text:content, runs:array(get(item,'subRangesKey'))};
+      if(content && (!visibleOnly || content.trim())) return {text:content, runs:array(get(item,'subRangesKey'))};
     }
     return {text:'', runs:[]};
   }
@@ -454,15 +454,23 @@ export async function importNotability(files, name, {collectGroupFailures=false,
     } else {
       const figure=dict(item.figure), image=dict(figure.FigureBackgroundObjectKey), snapshot=dict(image.kImageObjectSnapshotKey);
       const path=value(snapshot.relativePath), raw=files.get(root+path);
-      if(!raw?.length) throw objectFailure(page+1,'Notability 图片或媒体','缺少可读取的快照，无法确认 PDF 底图含有该对象');
-      pages[page].annotations.push({kind:'image',...ids,bytes:raw,rect:frame(x,y,w*scale,h*scale),rotation});
+      const media={kind:'image',...ids,rect:frame(x,y,w*scale,h*scale),rotation};
+      if (!raw?.length) {
+        const reason='缺少可读取的快照，需要配套 PDF 保留原始外观';
+        const error=objectFailure(page+1,'Notability 图片或媒体',reason);
+        if (ids.sourceId) error.objectIssue.sourceObjectId=ids.sourceId;
+        if (!collectAppearanceFailures) {
+          error.pageCount=pages.length;
+          throw error;
+        }
+        media.notabilityMissingSnapshot=error.objectIssue;
+      } else {
+        media.bytes=raw;
+      }
+      pages[page].annotations.push(media);
     }
   }
-  const lines=attributed(rich).text.split('\n');
-  for(const [i,text] of lines.entries()) if(text.trim()) {
-    const y=i*height/36,{page,scale,top}=metrics(y);
-    pages[page].annotations.push({...textLayout,text,fontSize:16*scale,rect:frame(24*scale,(y-top)*scale,(width-48)*scale,height/36*scale)});
-  }
+  const bodyText=attributed(rich,{visibleOnly:true}).text;
   const inkGroups=[], activeGroups=[], groupFailures=[], curveFailures=[];
   const curveAnchors=[];
   let inkCount=0;
@@ -798,6 +806,19 @@ export async function importNotability(files, name, {collectGroupFailures=false,
   }
   const model=documentModel(name,pages,originalPdfForPages(pages));
   model.sourceFormat='note';
+  if (bodyText) {
+    const page=layout.length===1 && pages.length===1 ? 1 : null;
+    const reason=page===null
+      ? '无法可靠确定正文的分页和原始排版'
+      : '无法可靠确定正文的原始排版';
+    const failure=objectFailure(page,'Notability 正文',reason);
+    if (!collectAppearanceFailures) {
+      failure.message+='。请添加同一本 Notability 笔记导出的配套 PDF';
+      failure.pageCount=pages.length;
+      throw failure;
+    }
+    model.notabilityBodyText={text:bodyText,issue:failure.objectIssue};
+  }
   if (curveFailures.length) model.notabilityCurveFailures=curveFailures;
   model.notabilityPageWidth=width;
   model.warnings=[];
@@ -1074,6 +1095,7 @@ export function notabilityImageAtPageBoundary(item,size,pageIndex,pageWidth=defa
 
 // These records can be read partially, but rebuilding them would lose appearance.
 export function notabilityAppearanceIssue(item,page) {
+  if (item.notabilityMissingSnapshot) return {...item.notabilityMissingSnapshot,page};
   const identity=item.sourceId ? {sourceObjectId:item.sourceId} : {};
   if (item.kind==='stroke' && item.notabilityUnknownStyle!==undefined) return {
     page,type:'Notability 笔迹样式 '+item.notabilityUnknownStyle,
@@ -1089,6 +1111,8 @@ export function notabilityAppearanceIssue(item,page) {
 }
 
 export async function exportNotability(model, {editableText = false, includeRecordings = false, nativeTape = false} = {}) {
+  const bodyIssue=model.notabilityBodyText?.issue;
+  if (bodyIssue) throw objectFailure(bodyIssue.page,bodyIssue.type,bodyIssue.reason);
   for (const pageNumber of model.pageOrder) {
     for (const item of model.pages[pageNumber-1].annotations) {
       const issue=notabilityAppearanceIssue(item,pageNumber);

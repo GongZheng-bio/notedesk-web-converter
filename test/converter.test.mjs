@@ -5338,6 +5338,141 @@ test('FreeNotes common macOS families and PostScript faces remain eligible for N
     annotations.map(({text,fontKey})=>[text,fontKey]));
 });
 
+test('Notability missing snapshots require visible evidence at the source location',async()=>{
+  const size=[300,400];
+  const png=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAABHNCSVQICAgIfAhkiAAAAAFzUkdCAK7OHOkAAAAVSURBVAiZY1xhqPyfAQkwMaABwgIAgpECA5Aav7EAAAAASUVORK5CYII=','base64'));
+  const ink=stroke([[30,60],[105,90]],[2,3],'#425f88',1);
+  const model=documentModel('Missing snapshot',[
+    sheet(size,null,[{kind:'image',rect:[40,50,120,130],bytes:png}]),sheet(size,null,[ink]),
+  ]);
+  const files=await unzip((await exportNotability(model)).bytes);
+  const path=[...files.keys()].find(key=>key.endsWith('/Images/Image 1.png'));
+  assert.ok(files.delete(path));
+  const file=new File([zipStore([...files])],'Missing snapshot.note');
+  await assert.rejects(convert(file,'pdf'),error=>error.objectIssue?.type==='Notability 图片或媒体' &&
+    error.objectIssue.page===1 && Boolean(error.objectIssue.sourceObjectId));
+  async function companion(x) {
+    const pdf=await PDFDocument.create();
+    const page=pdf.addPage(size);
+    const pixels=await pdf.embedPng(png);
+    page.drawImage(pixels,{x,y:270,width:80,height:80});
+    pdf.addPage(size).drawLine({start:{x:30,y:340},end:{x:105,y:310},thickness:2});
+    return new Blob([await pdf.save()]);
+  }
+  const wrong=await companion(175);
+  await assert.rejects(convert(file,'pdf',{appearancePdf:wrong}),error=>
+    error.report.failureObjects.some(issue=>issue.type==='Notability 图片或媒体' && issue.page===1));
+  const unrelated=await PDFDocument.create();
+  unrelated.addPage(size).drawRectangle({x:40,y:270,width:80,height:80});
+  unrelated.addPage(size);
+  await assert.rejects(convert(file,'pdf',{appearancePdf:new Blob([await unrelated.save()])}),/无法独立核对/);
+  const appearancePdf=await companion(40);
+  if (typeof OffscreenCanvas==='undefined') {
+    await assert.rejects(convert(file,'pdf',{appearancePdf}),/无法独立核对/);
+    return;
+  }
+  for (const target of [...targets('note'),'note']) {
+    const {report}=await convert(file,target,{roundTrip:target==='note',appearancePdf});
+    assert.equal(report.readbackVerification.status,'passed',target);
+    assert.deepEqual(report.appearancePages.map(entry=>entry.page),[1],target);
+    assert.equal(report.appearancePages[0].objectRegionChecks[0].object,1,target);
+    assert.equal(report.appearancePages[0].objectRegionChecks[0].imagePlacement,'new-image-at-source-bounds',target);
+    assert.equal(report.failureObjects[0].type,'Notability 图片或媒体',target);
+    assert.equal(report.modelObjects.image,1,target);
+    assert.equal(report.nativeObjects.image,0,target);
+  }
+});
+
+async function notabilityBodyFile(body,pages) {
+  const name='Body Text';
+  const source=await exportNotability(documentModel(name,pages));
+  const files=await unzip(source.bytes);
+  const path=name+'/Session.plist';
+  const archive=readPlist(files.get(path));
+  const ref=id=>archive.$objects[id.index];
+  const rich=ref(ref(archive.$top.$0??archive.$top.root).richText);
+  const store=ref(rich.attributedString);
+  const stringIndex=store['NS.keys'].findIndex(key=>ref(key)==='stringKey');
+  assert.ok(stringIndex>=0);
+  store['NS.objects'][stringIndex]=new UID(archive.$objects.push(body)-1);
+  files.set(path,writePlist(archive));
+  return new File([zipStore([...files])],name+'.note');
+}
+
+test('Notability body text is preserved through companion PDF instead of guessed text boxes',async()=>{
+  const size=[300,400];
+  const body='Typed body with original layout';
+  const file=await notabilityBodyFile(body,[sheet(size)]);
+  const unrelatedPdf=await PDFDocument.create();
+  unrelatedPdf.addPage(size).drawText('Unrelated text',{x:38,y:310});
+  const unrelated=new Blob([await unrelatedPdf.save()]);
+  await assert.rejects(convert(file,'note',{roundTrip:true,appearancePdf:unrelated}),error=>
+    error.report.failureObjects.some(issue=>issue.page===1 && /无法在配套 PDF 中核对正文/.test(issue.reason)));
+  const pdf=await PDFDocument.create();
+  pdf.addPage(size).drawText(body,{x:53,y:223,size:15});
+  const pdfBytes=await pdf.save();
+  const reference=await readPdf(pdfBytes);
+  for (const target of [...targets('note'),'note']) {
+    const roundTrip=target==='note';
+    await assert.rejects(convert(file,target,{roundTrip}),error=>
+      error.report.pages===1 && error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 正文'),target);
+    const {bytes,report}=await convert(file,target,{roundTrip,appearancePdf:new Blob([pdfBytes])});
+    assert.equal(report.readbackVerification.status,'passed',target);
+    assert.equal(report.pdfBackgroundObjects,1,target);
+    assert.equal(report.nativeObjects.text,0,target);
+    assert.equal(report.appearancePages[0].objects[0].type,'Notability 正文',target);
+    if (roundTrip) {
+      const {pages}=await importNotability(await unzip(bytes),'Body Text');
+      assert.equal(pages[0].annotations.length,0);
+      assert.ok(await samePdfPage({pdf:reference,index:0},pages[0].paper.pdf,pages[0].paper.index));
+    }
+  }
+});
+
+test('Notability body text across pages preserves intervening independent ink',async()=>{
+  const size=[300,400];
+  const ink=stroke([[28,30],[140,75]],[1,3],'#356aab',1);
+  const first='First paragraph.',last='Last paragraph!';
+  const file=await notabilityBodyFile(first+'\n'+last,[sheet(size),sheet(size,null,[ink]),sheet(size)]);
+  await assert.rejects(convert(file,'pdf'),error=>
+    error.report.pages===3 && error.objectIssue?.page===null && error.objectIssue?.type==='Notability 正文');
+  async function companion(lines) {
+    const pdf=await PDFDocument.create();
+    for (const line of lines) {
+      const page=pdf.addPage(size);
+      if (line) page.drawText(line,{x:50,y:250,size:15});
+      else page.drawLine({start:{x:28,y:370},end:{x:140,y:325},thickness:2});
+    }
+    return new Blob([await pdf.save()]);
+  }
+  for (const lines of [[last,null,first],[first,null,'Last paragraph'],[first,null,first]]) {
+    await assert.rejects(convert(file,'pdf',{appearancePdf:await companion(lines)}),/无法在配套 PDF 中核对正文/);
+  }
+  const appearancePdf=await companion([first,null,last]);
+  for (const target of [...targets('note'),'note']) {
+    const {bytes,report}=await convert(file,target,{roundTrip:target==='note',appearancePdf});
+    assert.equal(report.readbackVerification.status,'passed',target);
+    assert.deepEqual(report.appearancePages.map(item=>item.page),[1,3],target);
+    assert.deepEqual(report.failureObjects.map(item=>item.page),[1,3],target);
+    assert.equal(report.modelObjects.text,2,target);
+    assert.equal(report.modelObjects.total,3,target);
+    assert.equal(report.pdfBackgroundObjects,['pdf','marginpkg'].includes(target) ? 3 : 2,target);
+    assert.deepEqual(report.objectEncoding.filter(item=>item.sourceObjectId==='notability-body')
+      .map(item=>[item.page,item.method]),[[1,'pdf-background'],[3,'pdf-background']],target);
+    if (target==='note') assert.equal(report.fontVerification.companionPdfTextObjects,2);
+    if (target==='note' || target==='goodnotes') {
+      const {pages}=await readers[target](await unzip(bytes),'Body Text');
+      assert.deepEqual(pages.map(page=>page.annotations.length),[0,1,0]);
+      const [actual]=pages[1].annotations;
+      assert.equal(actual.color,ink.color);
+      for (const [i,point] of actual.points.entries()) {
+        assert.ok(Math.hypot(point[0]-ink.points[i][0],point[1]-ink.points[i][1])<1e-4);
+        assert.ok(Math.abs(actual.width*actual.widthFactors[i]-ink.width*ink.widthFactors[i])<1e-4);
+      }
+    }
+  }
+});
+
 test('cross-format conversion reports unknown Notability rich-text attributes',async()=>{
   const output=await exportNotability(documentModel('Unknown rich text',[sheet([220,350],null,[
     {kind:'text',text:'Source caption',fontSize:17,rect:[45,70,194,130]},
