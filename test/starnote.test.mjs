@@ -2259,13 +2259,16 @@ test('Goodnotes keeps disjoint StarNote ink, geometry and images below a fixed l
   const result=await exportGoodNotes(model);
   const reopened=await importGoodNotes(await unzip(result.bytes),model.name);
   const trace=Object.fromEntries(result.objectEncoding.map(row=>[row.sourceObjectId,row.method]));
-  assert.deepEqual(trace,{before:'native-layer',rectangle:'native-layer',image:'native-layer',
+  // The Helvetica PDF fallback does not clip text to its source rectangle.
+  const independent=typeof OffscreenCanvas==='undefined' ? 'pdf-background' : 'native-layer';
+  assert.deepEqual(trace,{before:independent,rectangle:independent,image:independent,
     overlap:'pdf-background',tape:'pdf-background',fixed:'pdf-background',after:'native-layer'});
   const page=reopened.pages[0];
   assert.ok(page.paper);
-  assert.deepEqual(page.annotations.map(item=>item.kind).sort(),['image','shape','stroke','stroke']);
+  const lifted=independent==='native-layer';
+  assert.deepEqual(page.annotations.map(item=>item.kind).sort(),lifted?['image','shape','stroke','stroke']:['stroke']);
   const pens=page.annotations.filter(item=>item.kind==='stroke');
-  for(const [i,source] of [before,after].entries()) {
+  for(const [i,source] of (lifted?[before,after]:[after]).entries()) {
     assert.deepEqual(pens[i].points,source.points);
     assert.equal(pens[i].width,source.width);
   }
