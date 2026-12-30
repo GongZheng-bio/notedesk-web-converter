@@ -165,6 +165,7 @@ test('Goodnotes unknown objects can use a companion PDF across output formats',a
     Type:'Annot',Subtype:'Link',Rect:[25,40,90,53],Dest:[first.ref,'Fit'],
   })));
   secondTape.drawRectangle({x:25,y:40,width:65,height:13});
+  await pdf.attach(payload,'companion.txt',{mimeType:'text/plain'});
   const appearancePdf=new Blob([await pdf.save()]);
   for(const target of targets('goodnotes')) {
     const {bytes,report}=await convert(source,target,{appearancePdf});
@@ -194,13 +195,24 @@ test('Goodnotes unknown objects can use a companion PDF across output formats',a
     assert.deepEqual(report.readbackVerification.verifiedCompanionPageAttachments,
       [{page:2,companionPage:2,name:'source.txt',size:3,companionRect:[12,130,48,166],
         outputPdfRect:[12,130,48,166],clientOpen:'not-tested'}],target);
+    assert.deepEqual(report.readbackVerification.verifiedCompanionDocumentAttachments,
+      [{page:2,name:'companion.txt',mimeType:'text/plain',size:3,clientOpen:'not-tested'}],target);
+    const backgroundPdfs=new Set(model ? model.pages.flatMap(({paper})=>paper ? [paper.pdf] : []) : [page.doc]);
+    const documentFiles=[...backgroundPdfs].flatMap(pdf=>readPdfDocumentAttachments(pdf));
+    assert.deepEqual(documentFiles.map(({name,bytes})=>[name,bytes]),[['companion.txt',payload]],target);
     if (target==='pdf') {
       const damaged=await readPdf(bytes);
       const expected=documentModel('Attachment readback',damaged.getPages().map(page=>sheet(pageSize(page))));
+      const documentExpectation={page:2,files:documentFiles};
       const check=async()=>verifyExportReadback(await damaged.save(),'pdf',expected.name,expected,
         undefined,undefined,[],[],[],undefined,expected,undefined,undefined,
-        [{page:2,sourcePage:2,file:filesOnPage[0],sourceSize:[300,200]}]);
+        [{page:2,sourcePage:2,file:filesOnPage[0],sourceSize:[300,200]}],[],documentExpectation);
       const [annot]=readPdfDocumentAttachments(damaged,{pageAnnotations:true,includeAnnotation:true});
+      const names=damaged.catalog.get(PDFName.of('Names'));
+      damaged.catalog.delete(PDFName.of('Names'));
+      await assert.rejects(check(),error=>error.objectIssue?.type==='配套 PDF 文档附件' &&
+        /回读未找到内容一致的附件 companion.txt/.test(error.message));
+      damaged.catalog.set(PDFName.of('Names'),names);
       annot.annotation.set(PDFName.of('Rect'),damaged.context.obj([17,34,53,70]));
       const missing=error=>error.objectIssue?.page===2 && /未在对应底图页找到附件/.test(error.message);
       await assert.rejects(check(),error=>{
@@ -1460,6 +1472,20 @@ test('PDF document and page attachments survive a rebuild and notebook archive c
       assert.equal(restoredPages[0].page,2,target);
       assert.ok(restoredPages[0].rect.every((value,axis)=>Math.abs(value-[34,12,70,48][axis])<0.02),target);
       assert.equal(roundTrip.report.embeddedFileCounts.exported,2,target);
+      if (!editablePdf) {
+        const notebook=new File([bytes],'attachments.'+suffix);
+        for (const next of [...targets(target).filter(format=>format!=='pdf'),target]) {
+          const direction=target+' → '+next;
+          const converted=await convert(notebook,next,{roundTrip:target===next});
+          assert.deepEqual(converted.report.readbackVerification.verifiedBackgroundDocumentAttachments,
+            [{page:1,name:'资料.txt',mimeType:'text/plain',size:3,clientOpen:'not-tested'}],direction);
+          const roundTrip=await convert(new File([converted.bytes],outputName(notebook.name,next,new Set())),'pdf');
+          const reopened=await readPdf(roundTrip.bytes);
+          assert.deepEqual(readPdfDocumentAttachments(reopened).map(file=>file.bytes),[payload],direction);
+          assert.deepEqual(readPdfDocumentAttachments(reopened,{pageAnnotations:true}).map(file=>[file.page,file.bytes]),
+            [[2,pagePayload]],direction);
+        }
+      }
     }
   }
   for(const target of ['note','freenotes']) {
@@ -1497,11 +1523,6 @@ test('PDF document and page attachments survive a rebuild and notebook archive c
 
 test('FreeNotes PDF appearance fallback keeps attachments through Notability round trip',async()=>{
   const size=[200,300];
-  const sourcePdf=await PDFDocument.create();
-  sourcePdf.addPage(size).drawText('Page with unsupported patterned tape');
-  sourcePdf.addPage(size).drawText('Page with editable ink');
-  await sourcePdf.attach(Uint8Array.of(1,3,5,7),'source.txt',{mimeType:'text/plain'});
-  const sourceBytes=await sourcePdf.save();
   const pen=stroke([[20,25],[70,45]],[2,2],'#123456',1);
   const sourceModel=documentModel('Fallback attachments',[
     sheet(size,null,[{...stroke([[15,20],[60,30]],[2,3],'#345678',1),brush:'tape'}]),
@@ -1520,11 +1541,13 @@ test('FreeNotes PDF appearance fallback keeps attachments through Notability rou
     (id===key?[bytes]:values).map(value=>field(id,value))));
   files.set(layer,replace(page,3,replace(row,2,replace(object,1,replace(ink,2,
     concat([ink.data(2),field(5,'fixture-pattern')]))))));
-  const embedded=Uint8Array.of(2,4,6,8);
   const input=new File([zipStore([...files])],'fallback-attachments.freenotes');
   const companion=await PDFDocument.create();
   companion.addPage(size).drawText('Unsupported patterned tape appearance',{x:15,y:250});
   companion.addPage(size).drawText('Page with editable ink',{x:15,y:250});
+  await companion.attach(Uint8Array.of(1,3,5,7),'source.txt',{mimeType:'text/plain'});
+  await companion.attach(Uint8Array.of(9,8,7),'source.txt',{mimeType:'text/plain'});
+  await companion.attach(Uint8Array.of(6,5),'companion.bin',{mimeType:'application/octet-stream'});
   const {bytes,report}=await convert(input,'note',{appearancePdf:new Blob([await companion.save()])});
   assert.equal(report.readbackVerification.status,'passed');
   assert.equal(report.readbackVerification.verifiedAttachments,2);
@@ -1536,10 +1559,16 @@ test('FreeNotes PDF appearance fallback keeps attachments through Notability rou
     [1,'source.txt',[0,0,36,36]],[2,'page.txt',[12,18,48,54]],
   ]);
   assert.deepEqual(restored.embeddedFiles.map(item=>[...item.bytes]),[[1,3,5,7],[2,4,6,8]]);
+  const attachments=pdf=>readPdfDocumentAttachments(pdf).map(({name,mimeType,bytes})=>[name,mimeType,[...bytes]]).sort();
+  const expected=[['companion.bin','application/octet-stream',[6,5]],
+    ['source.txt','text/plain',[1,3,5,7]],['source.txt','text/plain',[9,8,7]]];
+  assert.deepEqual(attachments(restored.pages[0].paper.pdf),expected);
+  assert.deepEqual(report.readbackVerification.verifiedCompanionDocumentAttachments.map(({name,clientOpen})=>
+    [name,clientOpen]).sort(),expected.map(([name])=>[name,'not-tested']));
   const roundTrip=await convert(new File([bytes],'fallback-attachments.note'),'pdf');
   assert.equal(roundTrip.report.readbackVerification.verifiedAttachments,2);
   const pdf=await readPdf(roundTrip.bytes);
-  assert.equal(readPdfDocumentAttachments(pdf).length,1);
+  assert.deepEqual(attachments(pdf),expected);
   assert.equal(pdf.getPage(1).node.Annots().size(),1);
 });
 
@@ -2530,12 +2559,16 @@ test('FreeNotes whole-notebook PDF preserves populated and blank pages without n
   const pdf=await PDFDocument.create();
   pdf.addPage(size).drawText('Original appearance',{x:15,y:420});
   pdf.addPage(size);
+  const documentPayload=Uint8Array.of(2,7,1,8);
+  await pdf.attach(documentPayload,'whole-document.txt',{mimeType:'text/plain'});
   const original=await pdf.save();
   const appearancePdf=new Blob([original]);
   const direct=await convert(input,'pdf',{appearancePdf,preserveAllPdfPages:true});
   assert.deepEqual(direct.bytes,original);
   assert.equal(direct.report.readbackVerification.status,'passed');
   assert.deepEqual(direct.report.pdfByteVerification,{reference:'companion-pdf',status:'identical'});
+  const expectedAttachment=[{page:1,name:'whole-document.txt',mimeType:'text/plain',size:4,clientOpen:'not-tested'}];
+  assert.deepEqual(direct.report.readbackVerification.verifiedCompanionDocumentAttachments,expectedAttachment);
   assert.deepEqual(direct.report.companionPdfVerification,{
     sourcePageOrder:'not-confirmed',sourceObjectAppearance:'not-compared',replacementPages:[1,2],
     pageOrderEvidence:[],uncheckedPageOrder:[1,2],
@@ -2556,6 +2589,8 @@ test('FreeNotes whole-notebook PDF preserves populated and blank pages without n
   assert.deepEqual(report.appearancePages.map(({page,flattenedObjects})=>[page,flattenedObjects]),[[1,1],[2,0]]);
   const reopened=await importNotability(await unzip(bytes),'visual');
   assert.deepEqual(reopened.pages.map(page=>page.annotations.length),[0,0]);
+  assert.deepEqual(reopened.pages[0].paper.originalBytes,original);
+  assert.deepEqual(report.readbackVerification.verifiedCompanionDocumentAttachments,expectedAttachment);
   const payload=Uint8Array.of(3,5,8);
   const stream=pdf.context.register(pdf.context.flateStream(payload,{Type:'EmbeddedFile'}));
   const spec=pdf.context.register(pdf.context.obj({Type:'Filespec',F:PDFString.of('scaled.txt'),EF:{F:stream}}));
@@ -2569,6 +2604,7 @@ test('FreeNotes whole-notebook PDF preserves populated and blank pages without n
   const paper=reopenedGoodnotes.pages[0].paper;
   assert.ok(pageSize(paper.pdf.getPage(paper.index)).every((value,index)=>Math.abs(value-size[index]*6/11)<1e-8));
   assert.deepEqual(readPdfDocumentAttachments(paper.pdf,{pageAnnotations:true})[0].bytes,payload);
+  assert.deepEqual(readPdfDocumentAttachments(paper.pdf).map(file=>file.bytes),[documentPayload]);
   const blank=await PDFDocument.create();
   blank.addPage(size);
   blank.addPage(size);
@@ -3188,20 +3224,21 @@ test('Notability restores original PDF ink widths only while native curve data m
   assert.equal(edited.report.restoredPdfInkWidths,undefined);
 });
 
-test('Original thin-ink widths survive both FreeNotes and Notability conversion orders', async () => {
+test('Original thin-ink widths survive FreeNotes, Notability and Goodnotes conversion chains', async () => {
   const pens=[
     stroke([[20,30],[60,35],[100,30]],[.15,0,.21],'#123456',1),
     stroke([[20,70],[60,75],[100,70]],[3,4,3],'#963541',1),
   ];
   const {bytes}=await exportGoodNotes(documentModel('Thin ink across formats',[sheet([300,200],null,pens)]));
-  for (const chain of [['freenotes','note'],['note','freenotes'],['note','note'],['freenotes','freenotes']]) {
+  for (const chain of [['freenotes','note'],['note','freenotes'],['note','note'],['freenotes','freenotes'],
+    ['note','goodnotes'],['freenotes','goodnotes'],['note','goodnotes','freenotes']]) {
     let file=new File([bytes],'Thin ink across formats.goodnotes');
     for (const target of chain) {
       const out=await convert(file,target,{roundTrip:file.name.endsWith('.'+target)});
       assert.equal(out.report.readbackVerification.status,'passed',chain.join(' → '));
       file=new File([out.bytes],'Thin ink across formats.'+target);
     }
-    const read=chain.at(-1)==='note' ? importNotability : importFreeNotes;
+    const read=readers[chain.at(-1)];
     const {pages:[page]}=await read(await unzip(file),'Thin ink across formats');
     assert.equal(page.annotations.length,pens.length);
     for (const [i,ink] of page.annotations.entries()) {
@@ -3217,6 +3254,19 @@ test('Original thin-ink widths survive both FreeNotes and Notability conversion 
     assert.ok(Math.abs(restored.after[0]-.15)<1e-7);
     assert.ok(Math.abs(restored.after[2]-.21)<1e-7);
     assert.equal((await readPdf(pdf.bytes)).getPageCount(),1);
+    if (chain.at(-1)==='goodnotes') {
+      const archive=await unzip(file);
+      const path=[...archive.keys()].find(path=>path.startsWith('notes/'));
+      const [header,body,...other]=records(archive.get(path));
+      const ink=new Wire(body).data(7);
+      const moved=field(7,concat([field(6,pairs(3,0)),ink]));
+      archive.set(path,concat([header,moved,...other].map(packet)));
+      const changed=new File([zipStore([...archive])],'Edited.goodnotes');
+      const reopened=await importGoodNotes(await unzip(changed),'Edited');
+      assert.equal(reopened.pages[0].annotations[0].originalPdfInkWidths,undefined);
+      assert.ok(Math.abs(reopened.pages[0].annotations[0].points[0][0]-23)<1e-4);
+      assert.equal((await convert(changed,'pdf')).report.restoredPdfInkWidths,undefined);
+    }
   }
 });
 

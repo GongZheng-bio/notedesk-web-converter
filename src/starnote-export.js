@@ -3,7 +3,7 @@ import {field,uuid} from './wire.js';
 import {freeNotesInkIndexPath,hasFreeNotesStandardWidth,styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sampledEllipse,sheet} from './model.js';
 import {hasCompletePictureData,imageSize,jpeg2000Size} from './image-size.js';
 import {hasCharacterHighlight} from './text-render.js';
-import {foldPdfAnnotationAppearances,isBlankPdfContent,matchesGoodNotesAppearanceSize,makePdf,pageSize,pdfLinkTargetPages,readPdf,createCompanionPaperOrderCheck,sameNotebookPaper} from './pdf.js';
+import {foldPdfAnnotationAppearances,isBlankPdfContent,matchesGoodNotesAppearanceSize,makePdf,pageSize,pdfLinkTargetPages,readPdf,readPdfDocumentAttachments,createCompanionPaperOrderCheck,sameNotebookPaper} from './pdf.js';
 
 const units=254/72;
 const json=(key,value)=>field(key,jsonBytes(value));
@@ -578,8 +578,14 @@ async function goodNotesAppearance(model, appearancePdf) {
         renderChecks.push({number:currentPage,paper:page.paper});
       }
       outputPages[index]={...sheet(page.size,{pdf,index}),links:page.links,
+        pdfBackgroundDocumentAttachments:page.pdfBackgroundDocumentAttachments,
         ...(page.paper ? {linkSource:page.paper} : {})};
       appearancePages.push({page:currentPage,objects,backgroundOrderCheck,foldedAnnotationCount,flattenedObjects:page.annotations.length});
+    }
+    const documentFiles=readPdfDocumentAttachments(pdf);
+    if (documentFiles.length) {
+      const first=outputPages[rows[0].index];
+      first.pdfBackgroundDocumentAttachments=[...(first.pdfBackgroundDocumentAttachments??[]),...documentFiles];
     }
     let unchanged;
     if (renderChecks.length && typeof OffscreenCanvas!=='undefined') {
