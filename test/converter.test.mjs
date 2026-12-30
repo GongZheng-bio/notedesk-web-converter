@@ -3741,6 +3741,46 @@ test('Notability keeps overlapping predecessors in the PDF and independent ink e
   assert.ok(output.warnings.some(warning=>warning.startsWith('2 个对象为保留遮挡顺序')));
 });
 
+test('Notability checks original PDF ink widths before moving an overlapping stroke above the background',async()=>{
+  const pen=(y,width,color)=>stroke([[20,y],[45,y],[70,y]],[width,width,width],color,1);
+  const earlier=pen(45,.2,'#1647a0');
+  const wide={...pen(50,.2,'#991122'),originalPdfInkWidths:[2,14,2]};
+  const cover={kind:'shape',points:[[64,49],[74,49],[74,60],[64,60]],closed:true,line:'dashed',
+    width:1,color:'#000000',opacity:1,fill:'#ffffff',fillOpacity:1};
+  const independent=pen(85,1,'#167040');
+  const model=documentModel('Original PDF ink width',[sheet([120,120],null,[earlier,wide,cover,independent])]);
+  const output=await exportNotability(model);
+  assert.deepEqual(output.objectEncoding.map(({method})=>method),
+    ['pdf-background','pdf-background','pdf-background','native-layer']);
+  const reopened=await importNotability(await unzip(output.bytes),model.name);
+  const [page]=reopened.pages;
+  assert.deepEqual(page.annotations.map(item=>item.targetObjectId),
+    [output.objectEncoding[3].targetObjects[0].targetObjectId]);
+  const expected=await readPdf(await makePdf({...model,pages:[{...model.pages[0],
+    annotations:[earlier,wide,cover]}]}));
+  assert.ok(await samePdfPage(page.paper,expected,0));
+  const readback=await verifyExportReadback(output.bytes,'note',model.name,model,output.objectEncoding,output.pdfBackgrounds);
+  assert.equal(readback.status,'passed');
+  assert.equal(readback.strokeComparison.comparedPoints,3);
+  assert.ok(readback.strokeComparison.maxPositionDeltaPt<.0001);
+  assert.ok(readback.strokeComparison.maxWidthDeltaPt<.0001);
+});
+
+test('Notability keeps earlier ink below the sharp corner of a PDF shape',async()=>{
+  const covered=stroke([[59,50],[65,50]],[1,1],'#1647a0',1);
+  const corner={kind:'shape',points:[[20,44],[50,50],[20,56]],width:4,color:'#000000',opacity:1};
+  const independent=stroke([[59,85],[65,85]],[1,1],'#1647a0',1);
+  const model=documentModel('Sharp PDF corner',[sheet([120,120],null,[covered,corner,independent])]);
+  const output=await exportNotability(model);
+  assert.deepEqual(output.objectEncoding.map(({method})=>method),
+    ['pdf-background','pdf-background','native-layer']);
+  const {pages:[page]}=await importNotability(await unzip(output.bytes),model.name);
+  assert.equal(page.annotations.length,1);
+  assert.equal(page.annotations[0].targetObjectId,output.objectEncoding[2].targetObjects[0].targetObjectId);
+  const expected=await readPdf(await makePdf({...model,pages:[{...model.pages[0],annotations:[covered,corner]}]}));
+  assert.ok(await samePdfPage(page.paper,expected,0));
+});
+
 test('Notability keeps independent ink native on pages with many PDF objects', async()=>{
   const pens=Array.from({length:400},(_,i)=>stroke([[20,30+i],[40,30+i]],[1,1],'#1647a0',1));
   const dashed=Array.from({length:300},(_,i)=>({
@@ -4055,6 +4095,40 @@ test('FreeNotes erasure retains an untouched dot and rejects a partially clipped
   });
 });
 
+test('FreeNotes rejects companion changes that do not paint on the notebook page',async t=>{
+  if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+  const size=[321,456];
+  const paper=await PDFDocument.create();
+  paper.addPage(size).drawRectangle({x:25,y:350,width:100,height:20,color:rgb(.1,.4,.7)});
+  const paperBytes=await paper.save();
+  const ink={...stroke([[20,80],[90,80]],[2,2],'#000000',1),sourceId:'ink-original'};
+  const source=await exportFreeNotes(documentModel('Visible companion',[
+    sheet(size,{pdf:paper,index:0,originalBytes:paperBytes},[ink]),
+  ]));
+  const files=await unzip(source.bytes);
+  const layer=[...files.keys()].find(path=>path.includes('/FNPages/') && path.endsWith('.dat'));
+  files.set(layer,concat([files.get(layer),field(3,field(1,'missing-path'))]));
+  const input=new File([zipStore([...files])],'Visible companion.freenotes');
+  const companion=await readPdf(paperBytes);
+  companion.getPage(0).drawRectangle({x:400,y:500,width:20,height:20});
+  const invisible=await companion.save();
+  await assert.rejects(convert(input,'note',{appearancePdf:new Blob([invisible])}),error=>{
+    assert.equal(error.report.visualPreservation,'failed');
+    assert.equal(error.report.failureObjects[0].sourceObjectId,'missing-path');
+    assert.equal(error.report.failureObjects.at(-1).page,1);
+    assert.match(error.message,/渲染后与原底图相同/);
+    return true;
+  });
+  const visible=await readPdf(invisible);
+  visible.getPage(0).drawRectangle({x:20,y:375,width:70,height:2});
+  const reference=await visible.save();
+  const result=await convert(input,'note',{appearancePdf:new Blob([reference])});
+  assert.equal(result.report.readbackVerification.status,'passed');
+  assert.equal(result.report.pdfBackgroundObjects,2);
+  const reopened=await importNotability(await unzip(result.bytes),'Visible companion');
+  assert.ok(await samePdfPage(reopened.pages[0].paper,await readPdf(reference),0));
+});
+
 test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
   const ink=stroke([[10,10],[40,20]],[2,2],'#000000',1);
   const archive=await exportFreeNotes(documentModel('Masked ink',[
@@ -4334,7 +4408,7 @@ test('FreeNotes conversion stops before reintroducing masked ink', async()=>{
 });
 
 test('A failed export reports the unrecognized source object on the companion PDF page',async()=>{
-  const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
+  const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQzdgHAAIBAUxaRT2pAAAAAElFTkSuQmCC','base64'));
   const ink=stroke([[10,10],[40,20]],[2,2],'#000000',1);
   const image={kind:'image',bytes,rect:[25,25,75,75]};
   const model=documentModel('Mixed failure',[sheet([321,456],null,[ink]),sheet([321,456],null,[image])]);
@@ -4401,7 +4475,7 @@ test('A failed export reports the unrecognized source object on the companion PD
 });
 
 test('FreeNotes reports a missing image and can retain its page from a companion PDF', async()=>{
-  const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/SccAAAAASUVORK5CYII=','base64'));
+  const bytes=Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQzdgHAAIBAUxaRT2pAAAAAElFTkSuQmCC','base64'));
   const image={kind:'image',bytes,rect:[25,25,75,75]};
   const model=documentModel('Missing image',[
     sheet([321,456],null,[stroke([[12,20],[40,35]],[2,2],'#1740a0',1)]),

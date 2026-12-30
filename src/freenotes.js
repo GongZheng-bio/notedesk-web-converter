@@ -1065,6 +1065,8 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   const appearancePages = [];
   const appearanceSourceAnnotations = new Map();
   const originalAppearancePapers = new Map();
+  const appearanceRenderChecks=[];
+  const renderAvailable=appearanceBytes && typeof OffscreenCanvas!=='undefined';
   const warnings = new Set();
   const erasureRecovery=[];
   let foldedAppearancePdf;
@@ -1528,10 +1530,12 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
         }
         if (!paper && needsObjectAppearance && (page.paperTemplate || page.paperBackgroundColor)) {
           const blankPage={...page,annotations:[]};
-          const blankPaper=await readPdf((await makePdfWithLinkReport(documentModel(name,[blankPage]))).bytes);
+          const blankBytes=(await makePdfWithLinkReport(documentModel(name,[blankPage]))).bytes;
+          const blankPaper=await readPdf(blankBytes);
           if (await samePdfPage({pdf:blankPaper,index:0},appearancePdf,index,{ignoreLinkAnnotations:true,ignoreFileAttachments:true})) {
             throw objectFailure(pageNumber,'FreeNotes 手写 PDF','提供的 PDF 对应页与原底图相同，请选择包含该页对象外观的导出 PDF');
           }
+          if (renderAvailable) appearanceRenderChecks.push({number:pageNumber,paper:{originalBytes:blankBytes,index:0}});
         }
         let foldedAnnotationCount=0;
         try {
@@ -1548,6 +1552,16 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
           }
         } catch (error) {
           throw objectFailure(pageNumber,'FreeNotes 手写 PDF',error.message);
+        }
+        if (renderAvailable && needsObjectAppearance) {
+          const nativeSize=paper && pageSize(paper.pdf.getPage(paper.index));
+          if (paper?.originalBytes && nativeSize.every((value,axis)=>Math.abs(value-pdfSize[axis])<=.01)) {
+            appearanceRenderChecks.push({number:pageNumber,paper});
+          } else if (paper || !(page.paperTemplate || page.paperBackgroundColor)) {
+            const blankPage={...page,size:pdfSize,annotations:[]};
+            const blankBytes=(await makePdfWithLinkReport(documentModel(name,[blankPage]))).bytes;
+            appearanceRenderChecks.push({number:pageNumber,paper:{originalBytes:blankBytes,index:0}});
+          }
         }
         appearanceIssues.splice(firstIssue);
         appearanceSourceAnnotations.set(pageNumber,page.annotations);
@@ -1568,6 +1582,23 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
   }
   try {
     for (const raw of entries) await readPage(raw);
+    if (appearanceRenderChecks.length) {
+      // A changed content stream can still paint exactly the same page.
+      // Compare the displayed paper before relying on the replacement PDF.
+      let unchanged;
+      try {
+        const {unchangedCompanionPages}=await import('./margin-paper-match.js');
+        const reference=foldedAppearancePdf ? await foldedAppearancePdf.save() : appearanceBytes;
+        unchanged=await unchangedCompanionPages(reference,appearanceRenderChecks);
+      } catch {
+        // Structural checks still apply when a PDF cannot be rendered.
+      }
+      if (unchanged?.size) {
+        const failures=[...unchanged].map(page=>objectFailure(page,'FreeNotes 手写 PDF',
+          '提供的 PDF 对应页渲染后与原底图相同，请选择包含该页对象外观的导出 PDF'));
+        throw Object.assign(failures[0],{objectIssues:failures.map(error=>error.objectIssue)});
+      }
+    }
     if (appearancePages.length) {
       const replacements=new Map(appearancePages.map(entry=>[entry.page-1,entry]));
       const checkPaperOrder=createCompanionPaperOrderCheck(appearancePdf,pages.length,index=>
@@ -1670,7 +1701,7 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
     }
   } catch (error) {
     const issues = [...appearancePages.flatMap(page => page.objects), ...appearanceIssues];
-    if (issues.length) error.objectIssues = error.objectIssue ? [...issues, error.objectIssue] : issues;
+    if (issues.length) error.objectIssues = [...issues,...(error.objectIssues??(error.objectIssue ? [error.objectIssue] : []))];
     if (issues.length || error.objectIssue?.type === 'FreeNotes 手写 PDF') error.pageCount = entries.length;
     throw error;
   }

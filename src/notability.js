@@ -786,8 +786,12 @@ function notabilityPaintBounds(ink,scale,lift) {
   }
   return displayPaths(ink).map(path=>{
     const factor=path.widthFactors?.reduce((max,value)=>Math.max(max,value),1)??1;
-    const diameter=(path.width??0)*factor/scale;
-    return paintBounds({...path,width:notabilityDiameter(diameter,lift)*scale});
+    const width=(path.width??0)*factor;
+    const nativeWidth=notabilityDiameter(width/scale,lift)*scale;
+    // A stroke moved to the PDF can paint at its original widths instead of
+    // the widths stored in the editable curve. Cover both representations.
+    const pdfWidth=path.originalPdfInkWidths?.reduce((max,value)=>Math.max(max,value),width)??width;
+    return paintBounds({...path,width:Math.max(nativeWidth,pdfWidth)});
   });
 }
 
@@ -921,6 +925,11 @@ export async function exportNotability(model, {editableText = false, includeReco
         ((entry.nativeInk||entry.nativeShape||entry.filledShape) && mediaBounds.overlaps(bounds));
       if(entry.pdf) {
         pdfBounds.add(entry.lift ? notabilityPaintBounds(ink,scale,false) : bounds);
+        // PDF's default miter limit allows sharp joins to extend up to five
+        // stroke widths past the path. Native shape bounds alone miss them.
+        if(ink.kind==='shape' && ink.width>0 && (ink.path || ink.points.length>2)) {
+          pdfBounds.add([paintBounds({...ink,width:5*ink.width})]);
+        }
         if(entry.canLift) flattenedForOrder++;
       } else if(entry.text || entry.pixels) mediaBounds.add(bounds);
     }
