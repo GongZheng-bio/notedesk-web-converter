@@ -1038,8 +1038,16 @@ function eraseStrokeFragments(points,diameters,erasers) {
     const start=points[index-1],end=points[index],startWidth=diameters[index-1],endWidth=diameters[index];
     const erased=[];
     for(const path of erasers) for(let at=1;at<path.length;at++) {
-      erased.push(...capsuleIntervals(start,end,startWidth,endWidth,path[at-1].point,path[at].point,
-        path[at-1].diameter,path[at].diameter));
+      const left=path[at-1],right=path[at];
+      const overlaps=capsuleIntervals(start,end,startWidth,endWidth,left.point,right.point,left.diameter,right.diameter);
+      const maxEraserWidth=Math.max(left.diameter,right.diameter);
+      // Removing an interval cuts through the entire stroke. An eraser narrower
+      // than the ink at the overlap can leave both sides of the stroke intact.
+      if (overlaps.some(([from,to])=>to-from>1e-9 && maxEraserWidth+1e-8<
+          Math.min(interpolate(startWidth,endWidth,from),interpolate(startWidth,endWidth,to)))) {
+        throw Error('橡皮宽度不足以擦穿笔迹，无法用分段笔迹保留剩余轮廓');
+      }
+      erased.push(...overlaps);
     }
     const covered=mergeIntervals(erased),kept=[];
     let cursor=0;
@@ -1882,6 +1890,34 @@ function writeRecordings(model,enabled,include,warnings) {
   return {nativeRecordings:rows.length,...(recordingEncoding.length?{recordingEncoding}:{})};
 }
 
+function notabilityPdfInkBounds(item, bounds) {
+  const plainStroke=item.kind==='stroke' && item.line==='solid' && !item.tapePattern && !item.tapeRect && !item.parallelSpacing;
+  const straightShape=item.kind==='shape' && item.shapeType==='line' && item.points?.length===2 &&
+    !item.fillOpacity && !item.closed && !item.path;
+  if (!bounds || (!plainStroke && !straightShape) || item.shadow) return [bounds];
+  const [ink]=displayPaths(item);
+  const {points,width}=ink;
+  const factor=ink.widthFactors?.reduce((peak,value)=>Math.max(peak,value),1)??1;
+  // The PDF paints these paths as line segments and caps. Keep padding for
+  // both recorded widths and vector coordinate rounding.
+  const pad=(ink.originalPdfInkWidths?.reduce((peak,value)=>Math.max(peak,value),width*factor)??width*factor)+.002;
+  if (points.length===2) {
+    const [[x,y],[endX,endY]]=points;
+    const dx=endX-x,dy=endY-y;
+    const count=Math.max(1,Math.min(16,Math.ceil(Math.min(Math.abs(dx),Math.abs(dy))/Math.max(2*pad,4))));
+    return Array.from({length:count},(_,i)=>paintBounds({kind:'stroke',width:pad,
+      points:[i===0 ? points[0] : [x+dx*i/count,y+dy*i/count],
+        i===count-1 ? points[1] : [x+dx*(i+1)/count,y+dy*(i+1)/count]],
+    }));
+  }
+  const boxes=[];
+  const span=Math.max(1,Math.ceil((points.length-1)/16));
+  for (let start=0;start<points.length;start+=span) {
+    boxes.push(paintBounds({kind:'stroke',width:pad,points:points.slice(start,start+span+1)}));
+  }
+  return boxes;
+}
+
 export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=false,includeRecordings=false,editableText=true} = {}) {
   // The 2.0-unit standard pen sample was visible at 119% on macOS, and
   // whole-stroke erasure persisted after reopening the sample.
@@ -2271,7 +2307,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       }
       entry.pdf=!entry.canLift || laterBounds.overlaps(coverage) || (marker && foreground.overlaps(coverage));
       if(entry.pdf) {
-        pdfBounds.add([bounds]);
+        pdfBounds.add(model.sourceFormat==='note' ? notabilityPdfInkBounds(entry.item,bounds) : [bounds]);
         if (imagePdfBounds!==pdfBounds) {
           // Solid rectangular tape is filled without stroke padding in the PDF.
           imagePdfBounds.add([solidTapeRect(entry.item) || bounds]);
@@ -2483,5 +2519,6 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (inkFillShapes) warnings.push(inkFillShapes + ' 个填色已转为独立笔迹，轮廓与透明叠色可能有差异');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
-  return {...audio,embeddedFileEncoding,bytes:await zipCompact(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources:new Map([[resource,paperPdf]]),pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,widthChanges,brushChanges,objectEncoding,pathPlans,approximateObjects:liftedMarkers+splitStrokes+outlineShapes+inkFillShapes+imageShapes};
+  return {pdfInkWidthPlans:pdfInkWidths.widthPlans,
+    ...audio,embeddedFileEncoding,bytes:await zipCompact(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources:new Map([[resource,paperPdf]]),pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,widthChanges,brushChanges,objectEncoding,pathPlans,approximateObjects:liftedMarkers+splitStrokes+outlineShapes+inkFillShapes+imageShapes};
 }

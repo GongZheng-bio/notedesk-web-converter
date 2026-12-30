@@ -181,6 +181,8 @@ function detail(value) {
   if (tapeColors) return tapeColors[1]+' tape strokes use the planned pattern colors. See the conversion report.';
   const widthMismatches=value.match(/^回读发现 ([0-9]+) 条笔迹的实际线宽与导出计划不同，详见报告$/);
   if (widthMismatches) return 'Readback found '+widthMismatches[1]+' strokes with widths that differ from the export plan. See the report.';
+  const originalWidths=value.match(/^回读核对 ([0-9]+) 条笔迹的原始逐点线宽$/);
+  if (originalWidths) return 'Readback verified the original per-point widths for '+originalWidths[1]+' stroke(s).';
   const widthOutput=value.match(/^线宽调整对象去向：原生 (\d+) 个，PDF 底图 (\d+) 个，原生与底图混合 (\d+) 个，无法分类 (\d+) 个$/);
   if (widthOutput) return 'Width change output. Native '+widthOutput[1]+' objects, PDF background '+widthOutput[2]+
     ' objects, mixed native and PDF background '+widthOutput[3]+' objects, unclassified '+widthOutput[4]+' objects.';

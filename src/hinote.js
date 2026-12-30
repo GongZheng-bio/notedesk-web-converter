@@ -68,7 +68,8 @@ function addInk(bytes, page, ratio, warnings, budget, pdfInkWidths) {
     const opacity = pen===4 ? 1-(1-alpha)**8 : pen===11 ? alpha*darkness/n : alpha;
     const ink = stroke(points,diameters,color,opacity);
     const saved=pdfInkWidths.get(sourceId);
-    if (saved?.scale===sx && Math.abs(sx-sy)<=sx*1e-9 && Array.isArray(saved.widths) &&
+    if (Number.isFinite(saved?.scale) && Math.abs(saved.scale-sx)<=2*Number.EPSILON*sx &&
+        Math.abs(sx-sy)<=sx*1e-9 && Array.isArray(saved.widths) &&
         saved.widths.length===n && saved.widths.every(value=>Number.isFinite(value) && value>=0 && value<100000) &&
         saved.widths.some(value=>value>0) && saved.record===crc32(bytes.subarray(pos,end))) {
       ink.originalPdfInkWidths=saved.widths;

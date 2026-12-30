@@ -21,6 +21,7 @@ export function readPdfInkWidths(files, root) {
 
 export function writePdfInkWidths(include) {
   const encoder=new TextEncoder();
+  const widthPlans=new Map();
   let chunk=[], size=2, index=0;
   function flush() {
     if (!chunk.length) return;
@@ -31,7 +32,9 @@ export function writePdfInkWidths(include) {
     size=2;
   }
   return {
+    widthPlans,
     add(key, row) {
+      if (row.widths) widthPlans.set(key,row.widths);
       // Generated stroke IDs and serialized numeric values are ASCII.
       const entry=JSON.stringify(key)+':'+JSON.stringify(row);
       if (size+entry.length+(chunk.length ? 1 : 0)>pdfInkWidthsChunkSize) flush();

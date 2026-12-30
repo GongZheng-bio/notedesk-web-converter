@@ -38,7 +38,7 @@ function canWriteText(item,rich=false) {
 
 // Some Huawei renderers stamp the individual samples. Keep adjacent stamps
 // overlapping within each freehand stroke, including at pressure transitions.
-function sampleHandwriting(ink, budget) {
+function sampleHandwriting(ink, originalWidths, budget) {
   const {points,width,widthFactors}=ink;
   const steps=new Uint32Array(points.length);
   let count=points.length;
@@ -47,12 +47,13 @@ function sampleHandwriting(ink, budget) {
     const diameter=width*Math.min(widthFactors?.[i-1]??1,widthFactors?.[i]??1);
     const n=Math.max(1,Math.ceil(Math.hypot(u-x,v-y)/Math.max(.05,.65*diameter)));
     count+=n-1;
-    if (count>100000 || count-points.length>budget.extra) return ink;
+    if (count>100000 || count-points.length>budget.extra) return {ink,originalWidths};
     steps[i]=n;
   }
-  if (count===points.length) return ink;
+  if (count===points.length) return {ink,originalWidths};
   budget.extra-=count-points.length;
   const dense=[points[0]], factors=[widthFactors?.[0]??1];
+  const denseOriginalWidths=originalWidths && [originalWidths[0]];
   for (let i=1;i<points.length;i++) {
     const [x,y]=points[i-1], [u,v]=points[i];
     const a=widthFactors?.[i-1]??1, b=widthFactors?.[i]??1;
@@ -60,11 +61,16 @@ function sampleHandwriting(ink, budget) {
       const t=j/steps[i];
       dense.push([x+(u-x)*t,y+(v-y)*t]);
       factors.push(a+(b-a)*t);
+      if (denseOriginalWidths) {
+        const from=originalWidths[i-1], to=originalWidths[i];
+        denseOriginalWidths.push(from+(to-from)*t);
+      }
     }
     dense.push(points[i]);
     factors.push(b);
+    if (denseOriginalWidths) denseOriginalWidths.push(originalWidths[i]);
   }
-  return {...ink,points:dense,widthFactors:factors};
+  return {ink:{...ink,points:dense,widthFactors:factors},originalWidths:denseOriginalWidths};
 }
 
 function pencil(paths,width,now,pdfInkWidths) {
@@ -264,8 +270,12 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
           brushChanges.push({page:i+1,object:traces.get(source).modelObject,sourceObjectId:source.sourceId,
             targetObjectId,from:sourceBrush,to:brush,penCode:pen});
         }
+        const sourceWidths=source.originalPdfInkWidths;
+        const keepWidths=source.kind==='stroke' && source.line==='solid' && ink.points===source.points &&
+          sourceWidths?.length===ink.points.length;
+        let originalWidths=keepWidths ? sourceWidths : undefined;
         if (model.sourceFormat==='starnote' && [2,5,15,46,47,49].includes(source.sourceType) && source.line==='solid') {
-          ink=sampleHandwriting(ink,budget);
+          ({ink,originalWidths}=sampleHandwriting(ink,originalWidths,budget));
         }
         if (ink.points.length!==source.points.length) {
           const samples=new Float64Array(ink.points.length*3);
@@ -275,10 +285,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
           }
           pathPlans.set(targetObjectId,{samples});
         }
-        const originalWidths=source.originalPdfInkWidths;
-        const keepWidths=source.kind==='stroke' && source.line==='solid' && ink.points===source.points &&
-          originalWidths?.length===ink.points.length;
-        return {ink,targetObjectId,pen,originalWidths:keepWidths ? originalWidths : undefined};
+        return {ink,targetObjectId,pen,originalWidths};
       });
       page.attachment.push({...base,id:id(),notesId,notePageId,attachType:0,data1:'{"synDataTpye":"memopage"}',
         filePath:await asset(list,'hwFile',notePageId+'_'+now+'.bin',pencil(records,w,now,pdfInkWidths))});
@@ -337,7 +344,8 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
     page:index+1,resource:'files/'+pdfName,resourcePage:index+1,method,
     flattenedObjects:background.annotations.length,
   }));
-  return {bytes:await zipCompact(files),pdfBackgrounds,pdfResources:new Map([['files/'+pdfName,pdf]]),pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,pathPlans,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,
+  return {pdfInkWidthPlans:pdfInkWidths.widthPlans,
+    bytes:await zipCompact(files),pdfBackgrounds,pdfResources:new Map([['files/'+pdfName,pdf]]),pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,pathPlans,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,
     fontSubstitutions,approximateObjects:objectEncoding.filter(t=>t.approximate).length,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
     warnings:[...warnings,...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
       ...(editableMarkers?[editableMarkers+' 条底层荧光笔以华为原生笔画写入，宽度可能变化，可能覆盖文字和图片']:[]),

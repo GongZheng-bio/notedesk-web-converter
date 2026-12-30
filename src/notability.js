@@ -10,6 +10,7 @@ import {readNotabilitySession} from './note-kind.js';
 import {makePdfWithLinkReport, readPdf, pageSize, originalPdfForPages, sameBytes} from './pdf.js';
 import {uuid, empty} from './wire.js';
 import {tapePaths,reviewTape} from './starnote-ink.js';
+import {StandardFontEmbedder,StandardFonts} from './vendor/pdf-lib.mjs';
 
 const xmlEscape = value => String(value).replace(/[&<>"']/g, character => ({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&apos;'
@@ -690,7 +691,9 @@ export async function importNotability(files, name, {collectGroupFailures=false,
       const saved=pdfInkWidths.get(item.sourceId);
       if (saved && depth===0 && a===1 && b===0 && c===0 && d===1 && tx===0 && ty===0 &&
           styles[i]===3 && item.line==='solid' && !item.notabilityUnknownDashStyle && item.reviewPattern===undefined &&
-          saved.scale===scale && pressure*4<=weights.byteLength &&
+          // PDF page dimensions can round by one unit in the last place.
+          Number.isFinite(saved.scale) && Math.abs(saved.scale-scale)<=2*Number.EPSILON*scale &&
+          pressure*4<=weights.byteLength &&
           samples.length===pressure-firstPressure) {
         const record=crc32(bytes('curvespoints').subarray(firstPoint*8,at*8));
         const widthRecord=crc32(bytes('curveswidth').subarray(i*4,i*4+4),record);
@@ -863,6 +866,41 @@ function notabilityBrushChange(ink, trace, format) {
     reason:'使用最接近的已知 Notability 曲线样式，笔尖或纹理未按源笔刷编码'};
 }
 
+let fallbackHelvetica;
+function pdfTextBounds(ink) {
+  const frame=paintBounds(ink);
+  if (!frame || !ink.text || typeof OffscreenCanvas!=='undefined') return frame;
+  // The PDF fallback draws unclipped Helvetica at each baseline. Its advance
+  // ignores kerning, and the final glyph can extend beyond the frame.
+  const [left,top,frameRight,frameBottom]=ink.glyphBounds??ink.rect;
+  const size=Math.min(10000,Math.max(1,ink.fontSize || 16));
+  fallbackHelvetica??=StandardFontEmbedder.for(StandardFonts.Helvetica);
+  const [xmin,ymin,xmax,ymax]=fallbackHelvetica.font.FontBBox;
+  const lines=ink.text.split(/\n/);
+  let right=left;
+  try {
+    for (const line of lines) {
+      let x=left;
+      for (const character of line.replaceAll('\r','')) {
+        right=Math.max(right,x+xmax*size/1000);
+        x+=fallbackHelvetica.widthOfTextAtSize(character,size);
+      }
+    }
+  } catch {
+    // Let the PDF renderer report unsupported text with the page and object.
+    return null;
+  }
+  const bounds=[left+xmin*size/1000,top+size*(1-ymax/1000),right,
+    top+size*(1+1.2*(lines.length-1)-ymin/1000)];
+  const angle=(ink.rotation??0)*Math.PI/180;
+  const dx=(bounds[0]+bounds[2]-left-frameRight)/2;
+  const dy=(bounds[1]+bounds[3]-top-frameBottom)/2;
+  const shiftX=(Math.cos(angle)-1)*dx-Math.sin(angle)*dy;
+  const shiftY=Math.sin(angle)*dx+(Math.cos(angle)-1)*dy;
+  const rotated=paintBounds({...ink,glyphBounds:bounds.map((value,index)=>value+(index%2?shiftY:shiftX))});
+  return rotated && rotated.map((value,index)=>index<2 ? Math.min(frame[index],value) : Math.max(frame[index],value));
+}
+
 function notabilityPaintBounds(ink,scale,lift,nativeText=false) {
   if(ink.shadow) return [null];
   if(ink.notabilityShape) return [paintBounds(ink),ink.notabilityShape.bounds];
@@ -870,7 +908,7 @@ function notabilityPaintBounds(ink,scale,lift,nativeText=false) {
     if(!ink.rect) return [null];
     // Canvas PDF text is clipped to its raster rectangle. Native media and
     // the direct PDF text fallback can paint beyond that rectangle.
-    if (!nativeText && typeof OffscreenCanvas !== 'undefined') return [paintBounds(ink)];
+    if (!nativeText) return [pdfTextBounds(ink)];
     // Cover both the original layout box and Notability's padded container.
     // Reflow on save can also grow the box by a line.
     const [x,y,right,bottom]=ink.rect;
@@ -1476,5 +1514,6 @@ export async function exportNotability(model, {editableText = false, includeReco
     page:index+1,resource,resourcePage:index+1,method,
     flattenedObjects:base.pages[sourcePage-1].annotations.length,
   }));
-  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, approximateObjects:liftedStarMarkers || undefined, nativeShapes:shapeTable.shapes.length+groupedShapes, nativeCurves:lengths.length+groupedCurves, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, pathPlans, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,warnings};
+  return {pdfInkWidthPlans:pdfInkWidths.widthPlans,
+    bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, approximateObjects:liftedStarMarkers || undefined, nativeShapes:shapeTable.shapes.length+groupedShapes, nativeCurves:lengths.length+groupedCurves, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, pathPlans, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,warnings};
 }

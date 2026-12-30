@@ -940,10 +940,15 @@ test('Goodnotes → StarNote maps a fine pen and pencil without widening the fin
   assert.ok(Math.abs(actual[0].widthFactors.at(-1)-.5)<1e-4);
   assert.ok(Math.abs(actual[1].width-.2)<1e-6);
   assert.equal(result.report.adjustedStrokeObjects,0);
-  assert.equal(result.report.approximateObjects,1);
-  assert.equal(result.report.brushMappingObjects,1);
-  assert.deepEqual(result.report.brushChanges.map(({page,object,from,to})=>({page,object,from,to})),
-    [{page:1,object:2,from:'fine-pen',to:'ballpoint'}]);
+  assert.equal(result.report.approximateObjects,3);
+  assert.equal(result.report.brushMappingObjects,3);
+  assert.deepEqual(result.report.brushChanges.map(change=>
+    [change.page,change.object,change.sourceBrushCode,change.from,change.to,change.targetBrushCode]),[
+    [1,1,1,'goodnotes-brush-1','ballpoint',2],
+    [1,2,1,'fine-pen','ballpoint',2],
+    [1,3,5,'pencil','pencil',46],
+  ]);
+  assert.deepEqual(result.report.brushChanges.map(change=>change.targetObjectIds),actual.map(item=>[item.sourceId]));
   const attributeDifferences=result.report.readbackVerification.strokeComparison.attributeDifferences;
   assert.deepEqual(attributeDifferences.map(({property,before,after})=>({property,before,after})),
     [{property:'brush',before:'fine-pen',after:'standard-ink'}]);

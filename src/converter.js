@@ -246,6 +246,7 @@ function compareEffectiveTextStyles(before,after) {
 
 export function readbackDifferenceDetails(readback) {
   const details=[];
+  if (readback.verifiedOriginalInkWidths) details.push('回读核对 '+readback.verifiedOriginalInkWidths+' 条笔迹的原始逐点线宽');
   const stroke=readback.strokeComparison;
   if (stroke?.attributeDifferences.length) {
     const plannedColors=stroke.attributeDifferences.filter(change=>change.property==='color' && change.planned===change.after).length;
@@ -322,7 +323,7 @@ function verifyBackgroundDocumentAttachments(restored,expected,type) {
   });
 }
 
-export async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds,attachments=[],recordingEncoding=[],widthChanges=[],pdfResources,pdfExportModel=model,pdfPageRecords,pathPlans,companionAttachments=[],pdfBackgroundAttachments=[],companionDocumentAttachments,backgroundDocumentAttachments=[],companionRender) {
+export async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds,attachments=[],recordingEncoding=[],widthChanges=[],pdfResources,pdfExportModel=model,pdfPageRecords,pathPlans,companionAttachments=[],pdfBackgroundAttachments=[],companionDocumentAttachments,backgroundDocumentAttachments=[],companionRender,pdfInkWidthPlans) {
   const cardRecords=target==='marginpkg' ? new Map() : undefined;
   const reuseErasure=target==='freenotes' && objectEncoding?.some(trace=>trace.targetObjects.some(item=>item.nativeErasureReused));
   const reuseRecordingFiles=target==='freenotes' && Boolean(model.freeNotesRecordingFiles?.size);
@@ -830,6 +831,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   const convertedPathComparison={matchedRecords:0,comparedPoints:0,comparedColorRecords:0,maxPositionDeltaPt:0,maxWidthDeltaPt:0};
   const reportedSplitObjects=new Set(), verifiedNotabilityGroups=new Map();
   let verifiedNativeCurves=0;
+  const checkedOriginalWidths=new Set();
   let notabilityDocumentHeight=0;
   const notabilityControlTolerance=target==='note' ? restored.pages.map(page=>{
     notabilityDocumentHeight+=page.size[1]/page.size[0];
@@ -907,6 +909,15 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       continue;
     }
     matchedObjects.add(actual);
+    const expectedOriginalWidths=pdfInkWidthPlans?.get(record.targetObjectId);
+    if (expectedOriginalWidths) {
+      checkedOriginalWidths.add(record.targetObjectId);
+      const widths=actual.originalPdfInkWidths;
+      if (!widths || widths.length!==expectedOriginalWidths.length ||
+          expectedOriginalWidths.some((width,index)=>width!==widths[index])) {
+        objectIssues.push({...record,sourcePage,reason:'回读的原始逐点线宽记录缺失或与导出计划不一致'});
+      }
+    }
     if (target==='starnote' && record.nativeBrushReused) {
       const before=original?.starBroadNib, after=actual.starBroadNib;
       if (!before || !after || !sameBytes(before.pointBytes,after.pointBytes) ||
@@ -1153,6 +1164,11 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       }
     }
   }
+  for (const targetObjectId of pdfInkWidthPlans?.keys()??[]) {
+    if (!checkedOriginalWidths.has(targetObjectId)) {
+      objectIssues.push({targetObjectId,type:'笔迹',reason:'原始逐点线宽记录未关联到回读对象'});
+    }
+  }
   for (const components of shapeComponents.values()) for (const trace of components) {
     objectIssues.push({page:trace.page,kind:'shape-component',sourceObjectId:trace.sourceObjectId,
       targetObjectId:trace.partOfTargetObjectId,reason:'StarNote 图形部件关联的原生图形未通过回读'});
@@ -1205,7 +1221,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       try {
         const {unchangedCompanionPages}=await import('./margin-paper-match.js');
         const rendered=target==='pdf' ? bytes : await makePdf(restored);
-        identical=await unchangedCompanionPages(rendered,companionRender,{pixelDifferences});
+        identical=await unchangedCompanionPages(rendered,companionRender,{pixelDifferences,allowGoodNotesScale:target==='goodnotes'});
       } catch {
         // Rendering is supplementary to archive verification.
         pixelDifferences.clear();
@@ -1220,6 +1236,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     ...(verifiedBookmarkPages.length ? {verifiedBookmarkPages} : {}),
     ...(verifiedGoodnotesLayerPages.length ? {verifiedGoodnotesLayerPages} : {}),
     ...(verifiedNativeCurves ? {verifiedNativeCurves} : {}),
+    ...(checkedOriginalWidths.size ? {verifiedOriginalInkWidths:checkedOriginalWidths.size} : {}),
     ...(verifiedNotabilityGroups.size ? {verifiedNotabilityGroups:verifiedNotabilityGroups.size} : {}),
     ...(verifiedNativeBrushRecords ? {verifiedNativeBrushRecords} : {}),
     ...(backgroundPages.length ? {pdfBackgroundReferencePages:backgroundPages} : {}),
@@ -2169,7 +2186,7 @@ async function runConversion(file,target,options,state) {
   if (appearancePages?.length && options?.appearancePdf) {
     const originalBytes=new Uint8Array(await options.appearancePdf.arrayBuffer());
     const reference=await readPdf(originalBytes);
-    if (source==='freenotes' && ['note','pdf'].includes(target)) {
+    if (source==='freenotes' && ['goodnotes','note','pdf'].includes(target) && !output.appearancePages) {
       companionRender=model.pageOrder.flatMap((number,index)=>replacedPages.has(number)
         ? [{number,outputPage:index+1,paper:{originalBytes,index:number-1}}] : []);
     }
@@ -2188,7 +2205,7 @@ async function runConversion(file,target,options,state) {
     }
   }
   const readback=await verifyExportReadback(output.bytes??output,target,name,traceModel,objectEncoding,pdfBackgrounds,
-    output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources??new Map(),model,output.pdfPageRecords,output.pathPlans,companionAttachments,pdfBackgroundAttachments,companionDocumentAttachments,backgroundDocumentAttachments,companionRender);
+    output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources??new Map(),model,output.pdfPageRecords,output.pathPlans,companionAttachments,pdfBackgroundAttachments,companionDocumentAttachments,backgroundDocumentAttachments,companionRender,output.pdfInkWidthPlans);
   if (target==='pdf') {
     const expected=[...(model.pdfDocumentAttachments??[]),...(model.pdfPageAttachments??[]),...(model.pdfNotebookAttachments??[])];
     if (expected.length) {

@@ -24,12 +24,14 @@ export function canvasTextFont(style,size) {
     (family?JSON.stringify(family)+', ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
 }
 
+const graphemeSegmenter=typeof Intl.Segmenter==='function' ? new Intl.Segmenter(undefined,{granularity:'grapheme'}) : null;
+
 function layoutRichText(ctx,item,width,height) {
   const baseSize=Math.min(10000,Math.max(1,item.fontSize||16));
-  const characters=Array.from(item.text), runs=item.runs??[];
+  const runs=item.runs??[];
   const styles=[item], styled=[];
-  let runIndex=0, activeRun, activeStyle=0;
-  for(let i=0;i<characters.length;i++) {
+  let i=0, runIndex=0, activeRun, activeStyle=0;
+  function styleAt(i) {
     while(runIndex<runs.length && runs[runIndex].end<=i) runIndex++;
     const run=runs[runIndex], active=run && run.start<=i && i<run.end ? run : null;
     if(active!==activeRun) {
@@ -44,9 +46,23 @@ function layoutRichText(ctx,item,width,height) {
         }
       } else activeStyle=0;
     }
-    const ch=characters[i];
-    if(ch==='\r' && characters[i+1]==='\n') continue;
-    styled.push({ch:ch==='\r'?'\n':ch,style:activeStyle});
+    return activeStyle;
+  }
+  const graphemes=graphemeSegmenter?.segment(item.text)??Array.from(item.text.matchAll(/\r\n|./gsu),([segment])=>({segment}));
+  for (const {segment} of graphemes) {
+    if (segment==='\r\n' || segment==='\r' || segment==='\n') {
+      styled.push([{ch:'\n',style:styleAt(i+segment.length-1)}]);
+      i+=segment.length;
+      continue;
+    }
+    const parts=[];
+    // Style offsets are code points, but a line may only break between graphemes.
+    for (const ch of segment) {
+      const style=styleAt(i++), last=parts.at(-1);
+      if (last?.style===style) last.ch+=ch;
+      else parts.push({ch,style});
+    }
+    styled.push(parts);
   }
   function layout(ratio) {
     const metrics=styles.map(style=>{
@@ -64,23 +80,34 @@ function layoutRichText(ctx,item,width,height) {
       lines.push(line);
     }
     newLine();
-    for(const glyph of styled) {
-      const m=metrics[glyph.style];
-      if(glyph.ch==='\n') {newLine(glyph.style);continue;}
-      ctx.font=m.font;
-      let segment=line.glyphs.at(-1);
-      const extend=segment?.style===glyph.style && segment.ch.length<256;
-      let content=extend ? segment.ch+glyph.ch : glyph.ch;
-      let advance=ctx.measureText(content).width-(extend ? segment.advance : 0);
-      if(line.glyphs.length && line.width+advance>width) {
-        newLine(glyph.style);segment=null;content=glyph.ch;
-        advance=ctx.measureText(content).width;
+    function measure(parts,last) {
+      const extend=last?.style===parts[0].style && last.ch.length<256;
+      let advance=extend ? -last.advance : 0;
+      const segments=parts.map((part,index)=>{
+        ctx.font=metrics[part.style].font;
+        const ch=extend && index===0 ? last.ch+part.ch : part.ch;
+        const width=ctx.measureText(ch).width;
+        advance+=width;
+        return {ch,style:part.style,advance:width};
+      });
+      return {segments,advance,extend};
+    }
+    for(const parts of styled) {
+      const first=parts[0];
+      if(first.ch==='\n') {newLine(first.style);continue;}
+      let measured=measure(parts,line.glyphs.at(-1));
+      if(line.glyphs.length && line.width+measured.advance>width) {
+        newLine(first.style);
+        measured=measure(parts);
       }
-      if(segment && extend) {segment.ch=content;segment.advance+=advance;}
-      else line.glyphs.push({...glyph,advance});
-      line.width+=advance;
-      line.ascent=Math.max(line.ascent,m.ascent);line.descent=Math.max(line.descent,m.descent);
-      line.size=Math.max(line.size,m.size);
+      if(measured.extend) line.glyphs.pop();
+      for (const segment of measured.segments) line.glyphs.push(segment);
+      line.width+=measured.advance;
+      for(const {style} of parts) {
+        const m=metrics[style];
+        line.ascent=Math.max(line.ascent,m.ascent);line.descent=Math.max(line.descent,m.descent);
+        line.size=Math.max(line.size,m.size);
+      }
     }
     const fixedPitch=Number.isFinite(item.lineHeight) && item.lineHeight>0 ? item.lineHeight*ratio : null;
     for(const line of lines) {

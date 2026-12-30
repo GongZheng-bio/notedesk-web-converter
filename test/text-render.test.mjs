@@ -119,3 +119,11 @@ test('equivalent adjacent styles keep shaping pairs together and fit narrow glyp
   assert.ok(narrow.drawn[0].x>=0);
   assert.ok(narrow.measureText('甲').width<=4);
 });
+
+test('PDF text wraps joined emoji and combining marks as whole graphemes',()=>{
+  const ctx=context();
+  drawRichText(ctx,{...base,text:'甲👩‍🔬é乙',runs:[{start:1,end:4,color:'#123456'}]},32,120);
+  assert.deepEqual(ctx.drawn.map(({text})=>text),['甲','👩‍🔬','é乙']);
+  assert.equal(ctx.drawn[1].color,'#123456');
+  assert.ok(ctx.drawn[0].y<ctx.drawn[1].y && ctx.drawn[1].y<ctx.drawn[2].y);
+});

@@ -411,9 +411,17 @@ export function foldPdfAnnotationAppearances(page, message='PDF 包含无法合�
 
 // Keep dense vector geometry in a single payload instead of allocating PDF
 // objects for the coordinates and operators of every circle and segment.
-const coordinate = value => String(Math.round(value * 1000) / 1000);
 function inkPath(points, transform, radiusAt, color) {
   const commands = ['q', [color.red, color.green, color.blue].join(' ') + ' rg'];
+  // Keep the compact precision for normal ink. A sub-millipoint outline
+  // needs extra decimal places for its caps and sides to remain distinct.
+  let precision=3;
+  for (let i=0;i<points.length;i++) {
+    const radius=radiusAt(i);
+    if (radius>0 && radius<.01) precision=Math.max(precision,Math.min(15,2-Math.floor(Math.log10(radius))));
+  }
+  const coordinate=precision===3 ? value=>String(Math.round(value*1000)/1000) :
+    value=>value.toFixed(precision).replace(/\.?0+$/,'');
   const xy = (x, y) => coordinate(x) + ' ' + coordinate(y);
   let previous;
   let previousRadius;

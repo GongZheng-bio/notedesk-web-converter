@@ -975,15 +975,9 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       if (!canEncodeInk(ink,model.sourceFormat)) {
         throw exportObjectFailure(pageNumber,ink,i,'StarNote 实验导出暂无法保留此对象的外观');
       }
-      const remappedBroadNib=model.sourceFormat==='starnote' && ink.sourceType===47;
-      if (remappedBroadNib) {
-        const to=penType===15 ? 'highlighter' : penType===46 ? 'pencil' : 'ballpoint';
-        brushChanges.push({page:pageNumber,object:i+1,sourceObjectId:ink.sourceId,from:'broad-nib',to,
-          targetBrushCode:penType,reason:'修改后的笔迹按目标笔刷重新编码，宽笔尖效果待实测'});
-      } else if (sourceBrush==='fine-pen') {
-        brushChanges.push({page:pageNumber,object:i+1,from:sourceBrush,to:'ballpoint',
-          reason:'StarNote 使用圆珠笔保留细笔线宽和路径，笔锋待实测'});
-      }
+      const remappedStarBrush=model.sourceFormat==='starnote' && [5,47,49].includes(ink.sourceType);
+      const remappedGoodNotesBrush=model.sourceFormat==='goodnotes' && ink.goodnotesBrushCode>0;
+      const mappedBrush=remappedStarBrush || remappedGoodNotesBrush || sourceBrush==='fine-pen';
       const visiblePaths=displayPaths(ink);
       let paths=visiblePaths;
       if (segmented) {
@@ -1002,10 +996,10 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       } else if (paths.length>1) {
         trace.reason='双线分为两条可独立编辑的原生笔迹';
       }
-      if (segmented || paths.length>1 || sourceBrush==='fine-pen' || remappedBroadNib) approximateObjects++;
+      if (segmented || paths.length>1 || mappedBrush) approximateObjects++;
       for (const path of paths) {
         const targetObjectId=identifier();
-        trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'stroke'});
+        trace.targetObjects.push({page:pageNumber,targetObjectId,kind:'stroke',brushCode:penType});
         if (penType===2 && hasFreeNotesStandardWidth(path)) freeNotesInkIds.push(targetObjectId);
         const width=Math.fround(path.width*units)/units;
         const widthFactors=path.widthFactors?.map(factor=>Math.max(.1,Math.round(factor*32767)/32767));
@@ -1018,6 +1012,15 @@ export async function exportStarNote(model, {appearancePdf}={}) {
         }
         strokes.push(encoded);
         rows.push(field(1,row));
+      }
+      if (mappedBrush) {
+        const to=penType===15 ? 'highlighter' : penType===46 ? 'pencil' : 'ballpoint';
+        const from=remappedStarBrush ? ink.sourceType===47 ? 'broad-nib' : 'starnote-brush-'+ink.sourceType :
+          remappedGoodNotesBrush && !ink.brush ? 'goodnotes-brush-'+ink.goodnotesBrushCode : sourceBrush;
+        brushChanges.push({page:pageNumber,object:i+1,sourceObjectId:ink.sourceId,from,to,targetBrushCode:penType,
+          ...(remappedGoodNotesBrush ? {sourceBrushCode:ink.goodnotesBrushCode} : {}),
+          targetObjectIds:trace.targetObjects.map(target=>target.targetObjectId),
+          reason:'按目标笔刷保留中心线和采样宽度，笔尖与纹理效果待实测'});
       }
       // Capture stored-to-visible width differences once per source stroke.
       recordInkChange(widthChanges,pageNumber,i+1,ink,visiblePaths[0]);
@@ -1062,7 +1065,8 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   for (const trace of recordingEncoding.filter(item=>item.status==='omitted')) {
     warnings.push('第 '+trace.object+' 段录音未导出：'+trace.reason);
   }
-  return {bytes,appearancePages:suppliedAppearancePages,
+  return {pdfInkWidthPlans:pdfInkWidths.widthPlans,
+    bytes,appearancePages:suppliedAppearancePages,
     pdfLinkTargetPagesAdded:model.pdfLinkTargetPagesAdded,nativeStrokes:nativeStrokes-nativeTapes,nativeImages,nativeShapes,nativeText,nativeTags,nativeTapes,objectEncoding,widthQuantization,
     widthChanges,brushChanges,approximateObjects,fontSubstitutions,flattenedObjects,pdfBackgroundPages,pdfBackgrounds,pdfResources:packagedPdfs,omittedLinks,omittedPageLinks,omittedLinkDetails,
     nativeRecordings,recordingEncoding,omittedPdfOutlines,warnings};
