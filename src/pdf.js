@@ -894,7 +894,7 @@ function relinkCopiedPages(copiesByDocument, linkTargetsByDocument, outputContex
           if (linkStats) {
             linkStats.omitted++;
             if (linkStats.byPage) linkStats.byPage[pageNumber-1]++;
-            linkStats.details?.push({annotation:i+1,pdfTargetPage:sourcePageNumbers.get(sourceDest?.ref)??null,
+            linkStats.details?.push({page:pageNumber,annotation:i+1,pdfTargetPage:sourcePageNumbers.get(sourceDest?.ref)??null,
               reason:!sourceDest ? 'unresolved-destination' : !target ? 'destination-outside-exported-pdf' : 'unsupported-destination-transform'});
           }
           // Keep any visible border or appearance stream on the PDF background.
@@ -1085,13 +1085,13 @@ export function pdfPageBookmarkEntries(pdf) {
 }
 
 export async function makePdfWithLinkReport(model, pages = model.pageOrder, {verifyPages=false,writePageBookmarks=false,preserveOutlines=writePageBookmarks,outputScale=1} = {}) {
-  const stats={omitted:0,byPage:pages.map(()=>0)};
+  const stats={omitted:0,byPage:pages.map(()=>0),details:[]};
   const pdfPageRecords=verifyPages ? [] : undefined;
   const bytes=await makePdf(model,pages,outputScale,stats,pdfPageRecords,{writePageBookmarks,preserveOutlines});
   const omittedPageLinks=stats.byPage.flatMap((count,index)=>count ? [{page:index+1,count}] : []);
   const warnings=stats.omitted ? [stats.omitted+' 条页面跳转链接未随笔记导出'] : [];
   if (stats.omittedOutlines) warnings.push(stats.omittedOutlines+' 项 PDF 目录无法保留原跳转');
-  return {bytes,omittedLinks:stats.omitted,omittedPageLinks,warnings,pdfPageRecords,omittedPdfOutlines:stats.omittedOutlines};
+  return {bytes,omittedLinks:stats.omitted,omittedPageLinks,omittedLinkDetails:stats.details,warnings,pdfPageRecords,omittedPdfOutlines:stats.omittedOutlines};
 }
 
 export function reusableOriginalPdf(model, pages = model.pageOrder, {writePageBookmarks=false} = {}) {
@@ -1572,7 +1572,7 @@ export async function makePdf(model, pages = model.pageOrder, outputScale = 1, l
       if (linkStats) {
         linkStats.omitted++;
         if (linkStats.byPage) linkStats.byPage[i]++;
-        linkStats.details?.push({rect:link.rect,notebookTargetPage:Number.isInteger(link.target)?link.target+1:null,
+        linkStats.details?.push({page:i+1,rect:link.rect,notebookTargetPage:Number.isInteger(link.target)?link.target+1:null,
           reason:'no-exportable-destination'});
       }
       continue;

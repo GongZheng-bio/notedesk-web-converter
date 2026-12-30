@@ -1,7 +1,8 @@
 import {hiText} from './hinote-text.js';
 // Format reference: https://github.com/sduoafvuosbfsdad/Huawei-Notes-Exporter
 // Huawei stores gzip JSON inside the ZIP, with big-endian PENCILENGINE attachments.
-import {concat, jsonValue} from './archive.js';
+import {concat, crc32, jsonValue} from './archive.js';
+import {readPdfInkWidths} from './pdf-ink-widths.js';
 import {objectFailure,documentModel, sheet, stroke, hexColor} from './model.js';
 import {pageSize, readPdf, originalPdfForPages} from './pdf.js';
 
@@ -22,7 +23,7 @@ async function metadata(bytes, budget) {
 
 export const hiNotePenWidths = new Map([[1,.8],[2,.8],[3,.5],[4,1],[5,.95],[11,1.3],[12,2.7],[13,1.3]]);
 const clamp = n => Math.max(0,Math.min(1,n));
-function addInk(bytes, page, ratio, warnings, budget) {
+function addInk(bytes, page, ratio, warnings, budget, pdfInkWidths) {
   const data = new DataView(bytes.buffer,bytes.byteOffset,bytes.length);
   const uint = i => data.getUint32(i);
   const real = i => {
@@ -63,10 +64,16 @@ function addInk(bytes, page, ratio, warnings, budget) {
       diameters.push(width*(hiNotePenWidths.get(pen)??1)*weight*(sx+sy)/2);
       darkness += Math.max(.15,clamp(pressure*2.4));
     }
-    pos=end;
     if (!n) throw Error('华为笔迹记录不含采样点');
     const opacity = pen===4 ? 1-(1-alpha)**8 : pen===11 ? alpha*darkness/n : alpha;
     const ink = stroke(points,diameters,color,opacity);
+    const saved=pdfInkWidths.get(sourceId);
+    if (saved?.scale===sx && Math.abs(sx-sy)<=sx*1e-9 && Array.isArray(saved.widths) &&
+        saved.widths.length===n && saved.widths.every(value=>Number.isFinite(value) && value>=0 && value<100000) &&
+        saved.widths.some(value=>value>0) && saved.record===crc32(bytes.subarray(pos,end))) {
+      ink.originalPdfInkWidths=saved.widths;
+    }
+    pos=end;
     ink.hinotePenCode=pen;
     if (sourceId) Object.assign(ink,{sourceId,targetObjectId:sourceId});
     if (pen===4) ink.airbrush=true;
@@ -125,6 +132,7 @@ function addElement(item,page,files,warnings) {
 }
 
 export async function importHiNote(files,name) {
+  const pdfInkWidths=readPdfInkWidths(files,'');
   const budget={metadata:64*1024**2,points:4000000};
   const warnings=new Set(), records=[], pdfs=new Map();
   let note;
@@ -204,7 +212,7 @@ export async function importHiNote(files,name) {
     }
     for (const a of record.attachment??[]) {
       if (a.isDelete || !/\.bin$/i.test(a.filePath)) continue;
-      try { addInk(asset(files,a.filePath),page,ratio,warnings,budget); }
+      try { addInk(asset(files,a.filePath),page,ratio,warnings,budget,pdfInkWidths); }
       catch (error) {
         const failure=objectFailure(pages.length+1,'华为笔迹',error.message);
         failure.objectIssue.sourceObjectId=a.id??null;

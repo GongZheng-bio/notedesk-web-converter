@@ -322,7 +322,7 @@ function verifyBackgroundDocumentAttachments(restored,expected,type) {
   });
 }
 
-export async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds,attachments=[],recordingEncoding=[],widthChanges=[],pdfResources,pdfExportModel=model,pdfPageRecords,pathPlans,companionAttachments=[],pdfBackgroundAttachments=[],companionDocumentAttachments,backgroundDocumentAttachments=[]) {
+export async function verifyExportReadback(bytes,target,name,model,objectEncoding,pdfBackgrounds,attachments=[],recordingEncoding=[],widthChanges=[],pdfResources,pdfExportModel=model,pdfPageRecords,pathPlans,companionAttachments=[],pdfBackgroundAttachments=[],companionDocumentAttachments,backgroundDocumentAttachments=[],companionRender) {
   const cardRecords=target==='marginpkg' ? new Map() : undefined;
   const reuseErasure=target==='freenotes' && objectEncoding?.some(trace=>trace.targetObjects.some(item=>item.nativeErasureReused));
   const reuseRecordingFiles=target==='freenotes' && Boolean(model.freeNotesRecordingFiles?.size);
@@ -1197,7 +1197,26 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   for (const page of restored.pages) for (const item of page.annotations) {
     if (Object.hasOwn(readbackObjectKinds,item.kind)) readbackObjectKinds[item.kind]++;
   }
+  let companionPageRendering;
+  if (companionRender) {
+    const pixelDifferences=new Map();
+    let identical=new Set();
+    if (typeof OffscreenCanvas!=='undefined') {
+      try {
+        const {unchangedCompanionPages}=await import('./margin-paper-match.js');
+        const rendered=target==='pdf' ? bytes : await makePdf(restored);
+        identical=await unchangedCompanionPages(rendered,companionRender,{pixelDifferences});
+      } catch {
+        // Rendering is supplementary to archive verification.
+        pixelDifferences.clear();
+      }
+    }
+    companionPageRendering=companionRender.map(({number,outputPage})=>({sourcePage:number,page:outputPage,
+      result:!pixelDifferences.has(number) ? 'not-compared' : identical.has(number) ? 'pixel-match' : 'pixel-difference',
+      ...pixelDifferences.get(number)}));
+  }
   return {status:'passed',format:target,pages:pages.length,pageSizes:pages,matchedStrokeRecords:trackedStrokes.length,
+    ...(companionPageRendering ? {companionPageRendering} : {}),
     ...(verifiedBookmarkPages.length ? {verifiedBookmarkPages} : {}),
     ...(verifiedGoodnotesLayerPages.length ? {verifiedGoodnotesLayerPages} : {}),
     ...(verifiedNativeCurves ? {verifiedNativeCurves} : {}),
@@ -1648,7 +1667,7 @@ async function runConversion(file,target,options,state) {
     } else if (source==='starnote') {
       model=await importStarNote(archive,name,{collectObjectFailures:true,collectPaperFailures:!!options?.appearancePdf});
     } else if (source==='note') {
-      model=await importNotability(archive,name,{collectGroupFailures:!!options?.appearancePdf});
+      model=await importNotability(archive,name,{collectGroupFailures:!!options?.appearancePdf,keepCurveControls:sameFormat});
     } else if (source==='marginpkg') {
       model=await importMarginNote(archive,name,{linkedPdf:true,retainFlattenedCards:sameFormat,
         editable:options?.editablePdf===true && supportsPdfObjectExtraction(source,target),
@@ -2146,8 +2165,14 @@ async function runConversion(file,target,options,state) {
   state.readbackVerification='failed';
   const companionAttachments=[];
   let companionDocumentAttachments;
+  let companionRender;
   if (appearancePages?.length && options?.appearancePdf) {
-    const reference=await readPdf(new Uint8Array(await options.appearancePdf.arrayBuffer()));
+    const originalBytes=new Uint8Array(await options.appearancePdf.arrayBuffer());
+    const reference=await readPdf(originalBytes);
+    if (source==='freenotes' && ['note','pdf'].includes(target)) {
+      companionRender=model.pageOrder.flatMap((number,index)=>replacedPages.has(number)
+        ? [{number,outputPage:index+1,paper:{originalBytes,index:number-1}}] : []);
+    }
     const files=readPdfDocumentAttachments(reference,{pageAnnotations:true});
     const documentFiles=readPdfDocumentAttachments(reference);
     for (const [index,sourcePage] of model.pageOrder.entries()) {
@@ -2163,7 +2188,7 @@ async function runConversion(file,target,options,state) {
     }
   }
   const readback=await verifyExportReadback(output.bytes??output,target,name,traceModel,objectEncoding,pdfBackgrounds,
-    output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources??new Map(),model,output.pdfPageRecords,output.pathPlans,companionAttachments,pdfBackgroundAttachments,companionDocumentAttachments,backgroundDocumentAttachments);
+    output.embeddedFileEncoding,output.recordingEncoding,widthChanges,output.pdfResources??new Map(),model,output.pdfPageRecords,output.pathPlans,companionAttachments,pdfBackgroundAttachments,companionDocumentAttachments,backgroundDocumentAttachments,companionRender);
   if (target==='pdf') {
     const expected=[...(model.pdfDocumentAttachments??[]),...(model.pdfPageAttachments??[]),...(model.pdfNotebookAttachments??[])];
     if (expected.length) {
@@ -2435,6 +2460,9 @@ async function runConversion(file,target,options,state) {
     else details.unshift('请对照原笔记核实配套 PDF 的页序及批注。输出回读无法确认两者一致'+
       (uncheckedPageOrder.length ? '。第 '+uncheckedPageOrder.join('、')+' 页无法通过底图区分或确认页序' : ''));
   }
+  const differentCompanionPages=readback.companionPageRendering?.filter(row=>row.result==='pixel-difference');
+  if (differentCompanionPages?.length) details.push('导出回读的 PDF 预览与配套 PDF 存在像素差异，输出页码 '+
+    differentCompanionPages.map(row=>row.page).join('、'));
   if (readback.pdfPageRecordVerifiedPages) details.push('回读核对 '+readback.pdfPageRecordVerifiedPages.length+' 页的输出 PDF 页序与内容流引用');
   if (readback.pdfPageGeometryVerifiedPages) details.push('回读核对 '+readback.pdfPageGeometryVerifiedPages.length+' 页的 PDF 底图裁切框、旋转和页面单位');
   if (readback.readbackObjectKinds) details.push('回读对象分类：笔迹 '+readback.readbackObjectKinds.stroke+'、文本 '+readback.readbackObjectKinds.text+'、图片 '+readback.readbackObjectKinds.image+'、图形 '+readback.readbackObjectKinds.shape);
@@ -2490,7 +2518,8 @@ async function runConversion(file,target,options,state) {
     if (rebuilt) details.push(rebuilt+' 页使用重建的 PDF 底图');
   }
   if (output.flattenedShapes) details.push(output.flattenedShapes+' 个图形合入页面');
-  if (retainedCompanionInk.size) details.push(retainedCompanionInk.size+
+  const obscuredCompanionInk=[...retainedCompanionInk.values()].filter(reason=>reason==='foreground-overlap').length;
+  if (obscuredCompanionInk) details.push(obscuredCompanionInk+
     ' 个笔迹对象因前景遮挡保留在 PDF 底图，无法单独编辑');
   if (report.approximateObjects) details.push(report.approximateObjects+' 个对象采用近似转换');
   if (report.brushMappingObjects) details.push(report.brushMappingObjects+' 个对象的笔刷发生映射，详见报告');

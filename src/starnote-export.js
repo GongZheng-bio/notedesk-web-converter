@@ -1,5 +1,6 @@
+import {writePdfInkWidths} from './pdf-ink-widths.js';
 import {starGeometryAppearance} from './starnote-geometry.js';
-import {concat,jsonBytes,zipCompact,zipStore} from './archive.js';
+import {concat,crc32,jsonBytes,zipCompact,zipStore} from './archive.js';
 import {field,uuid} from './wire.js';
 import {freeNotesInkIndexPath,hasFreeNotesStandardWidth,styledSpans,dashRuns,displayPaths,mayOverlap,objectFailure,paintBounds,recordInkChange,sampledEllipse,sheet} from './model.js';
 import {hasCompletePictureData,imageSize,jpeg2000Size} from './image-size.js';
@@ -286,7 +287,7 @@ function recordingRecord({recording,trace},page,key,doc,revision,time,files,reso
     json(21,[]),field(23,nativeArgb(-16777216)),json(24,{repo:{}}),field(27,0xffffffffffffffffn));
 }
 
-function pointFile(page,key,strokes) {
+function pointFile(page,key,strokes,pdfInkWidths) {
   const pointSize=({ink,pointBytes})=>pointBytes?.length??4+16*ink.points.length;
   const directory=76+strokes.reduce((n,record)=>n+pointSize(record),0);
   const bytes=new Uint8Array(directory+44*strokes.length+4);
@@ -311,6 +312,10 @@ function pointFile(page,key,strokes) {
         view.setUint16(pos+10,Math.round(32767*(ink.widthFactors?.[j]??1)));
       }
     }
+    if (record.originalWidths) {
+      const checksum=crc32(bytes.subarray(offset,offset+size),crc32(record.row));
+      pdfInkWidths.add(id,{record:checksum,widths:record.originalWidths});
+    }
     offset+=size;
   }
   view.setUint32(bytes.length-4,directory);
@@ -332,13 +337,13 @@ function inkRow({ink,id,penType},page,key,time) {
   }
   const radius=ink.width/2;
   const rect={left:(left-radius)*units,top:(top-radius)*units,right:(right+radius)*units,bottom:(bottom+radius)*units};
-  return message(1,field(1,id),field(2,time),field(3,time),field(4,color),field(5,ink.width*units,5),
+  return concat([field(1,id),field(2,time),field(3,time),field(4,color),field(5,ink.width*units,5),
     json(7,rect),json(8,{values:identity}),json(11,{brushShape:1,maxPressure:32767,dpi:254,displayScale:1,
       directionEnabled:true,pressureSensitivity:.25,velocitySensitivity:0,alphaFactor:1,smoothLevel:.2}),
     field(12,penType),field(16,key),
     json(17,solidLine),
     field(18,page),json(19,[]),json(21,[]),field(23,color),json(24,{repo:{KEY_SHAPE_VERSION:2,
-      ...(penType===15 && ink.behindContent ? {KEY_UNDER_CONTENT:true} : {})}}),field(27,0xffffffffffffffffn));
+      ...(penType===15 && ink.behindContent ? {KEY_UNDER_CONTENT:true} : {})}}),field(27,0xffffffffffffffffn)]);
 }
 
 // A retained PDF contains every source page. Only reuse its bytes when
@@ -399,14 +404,19 @@ function reusableBroadNib(item,sourceFormat) {
       x===native.points[index][0] && y===native.points[index][1] && item.widthFactors?.[index]===native.widthFactors[index]);
 }
 
+function belowPressureRange(item) {
+  // Allow rounding at the 10% endpoint when diameters were normalized.
+  return item.widthFactors?.some(factor=>factor>=0 && factor<.1-Number.EPSILON);
+}
+
 function canEncodeInk(item, sourceFormat) {
   if (reusableBroadNib(item,sourceFormat)) return true;
   const nativeUnderlay=sourceFormat==='starnote' && item.sourceType===15 && item.highlighter===true && item.blend===true;
   return item.kind==='stroke' && (!item.blend || item.highlighter===true) && !item.tapePattern && (!item.behindContent || nativeUnderlay) &&
     !item.texture && !item.closed && !item.shadow && !item.airbrush &&
     (!item.line || ['solid','dashed','dotted'].includes(item.line)) &&
-    // Normalizing diameters can round a 10% sample just below the pressure floor.
-    penTypes.has(item.brush??'standard-ink') && !item.widthFactors?.some(f=>!Number.isFinite(f) || f<.1-Number.EPSILON || f>1);
+    penTypes.has(item.brush??'standard-ink') && !belowPressureRange(item) &&
+    !item.widthFactors?.some(f=>!Number.isFinite(f) || f<0 || f>1);
 }
 
 function starPaintBounds(item) {
@@ -433,11 +443,25 @@ function starPaintBounds(item) {
   return displayPaths(item).map(path=>{
     // Include the full stroke width and extra clearance for joins and caps.
     const factor=path.widthFactors?.reduce((peak,width)=>Math.max(peak,width),1)??1;
-    const width=(path.width??0)*factor;
+    const nativeWidth=(path.width??0)*factor;
+    const width=path.originalPdfInkWidths?.reduce((peak,diameter)=>Math.max(peak,diameter),nativeWidth)??nativeWidth;
     // PDF airbrush rings extend by at most half the largest diameter.
     if (path.airbrush) return paintBounds({...path,width:width/2+1});
     return paintBounds({...path,width:Math.max(width,item.width??0)*2+1});
   });
+}
+
+function starPdfPaintBounds(item) {
+  // The PDF outline renderer joins samples with quads and round disks. Both
+  // stay within the union of the endpoint disks' axis-aligned bounds.
+  if (item.kind!=='stroke' || item.line!=='solid' || item.airbrush || item.shadow || item.highlighter ||
+      item.texture || item.tapePattern || item.parallelSpacing || item.pdfButtStroke || item.pdfRoundStroke) {
+    return starPaintBounds(item);
+  }
+  const [path]=displayPaths(item);
+  const nativeWidth=path.width*(path.widthFactors?.reduce((peak,factor)=>Math.max(peak,factor),1)??1);
+  const width=path.originalPdfInkWidths?.reduce((peak,diameter)=>Math.max(peak,diameter),nativeWidth)??nativeWidth;
+  return [paintBounds({...path,width:width/2+1})];
 }
 
 function exportObjectFailure(page, item, index, reason, type=item.kind) {
@@ -508,7 +532,7 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
     let later;
     for (let i=last;i>=first;i--) {
       const bounds=starPaintBounds(page.annotations[i]);
-      members.push({index:i,bounds});
+      members.push({index:i});
       if (!requiresPdf.has(last) && !later) {
         later=pdfBounds.find(entry=>
           ++comparisons>100000 || bounds.some(box=>entry.bounds.some(other=>mayOverlap(box,other))));
@@ -524,7 +548,7 @@ function planPdfObjects(page,pageNumber,sourceFormat) {
         throw failure;
       }
       pdfIndices.add(i);
-      pdfBounds.push(member);
+      pdfBounds.push({...member,bounds:starPdfPaintBounds(item)});
     }
   }
   return {order:[...pdfIndices].reverse(), indices:pdfIndices, required:requiresPdf,layerFallbacks,geometryGroups};
@@ -646,7 +670,8 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   const outputPages=model.outputPages??model.pageOrder.map(physical=>model.pages[physical-1]);
   const doc=identifier(), revision=identifier(), time=Date.now(), pageInfoMap={}, pageNameList=[], files=[];
   files.push([doc+'/'+doc+'.png',coverPng]);
-  const objectEncoding=[], widthQuantization=[], widthChanges=[], brushChanges=[], resources=[], omittedPageLinks=[];
+  const pdfInkWidths=writePdfInkWidths((path,bytes)=>files.push([doc+'/'+path,bytes]));
+  const objectEncoding=[], widthQuantization=[], widthChanges=[], brushChanges=[], resources=[], omittedPageLinks=[], omittedLinkDetails=[];
   let approximateObjects=0, fontSubstitutions=0;
   const freeNotesInkIds=[];
   const virtualPages=[], pdfResources=new Map(), reusablePdfs=reusablePdfResources(outputPages);
@@ -704,12 +729,44 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   const linkedCompanion=page=>companionTargets.get(page.linkSource?.pdf)?.has(page.linkSource.index)
     ? page.linkSource.pdf : undefined;
   const groupPdf=page=>linkedCompanion(page)??linkedPdfs.get(page.paper?.pdf)??page.paper?.pdf;
+  const outputIndexBySource=new Map();
+  for (const [index,physical] of model.pageOrder.entries()) {
+    if (!outputIndexBySource.has(physical-1)) outputIndexBySource.set(physical-1,index);
+  }
+  const linkPages=new Set(), linkPdfs=new Set();
+  const linkReports=outputPages.map(()=>({omitted:0,details:[]}));
+  const validBox=box=>Array.isArray(box) && box.length===4 && box.every(Number.isFinite);
+  const notebookLinks=outputPages.map((page,index)=>(page.links??[]).flatMap((link,annotation)=>{
+    const uri=typeof link.url==='string' && /^https?:[/][/]/i.test(link.url);
+    const target=link.target===model.pageOrder[index]-1 ? index : outputIndexBySource.get(link.target);
+    const validGeometry=validBox(link.rect) && (uri || target===undefined || validBox(link.area));
+    if (validGeometry && (uri || target!==undefined)) {
+      linkPages.add(index);
+      if (!uri) linkPages.add(target);
+      return [{...link,target:uri?undefined:target}];
+    }
+    const report=linkReports[index];
+    report.omitted++;
+    report.details.push({annotation:annotation+1,rect:link.rect,
+      notebookTargetPage:Number.isInteger(link.target)?link.target+1:null,
+      reason:validGeometry?'no-exportable-destination':'invalid-notebook-link-geometry'});
+    return [];
+  }));
+  // Keep the endpoints and their original PDF siblings in one resource so
+  // both notebook links and existing PDF destinations can be remapped.
+  for (const index of linkPages) {
+    const pdf=groupPdf(outputPages[index]);
+    if (pdf) linkPdfs.add(pdf);
+  }
+  const notebookLinkGroup=Symbol('notebook links');
+  const groupKey=(page,index)=>linkPages.has(index) || linkPdfs.has(groupPdf(page))
+    ? notebookLinkGroup : groupPdf(page);
   const groups=new Map(), groupSlots=new Map();
   for (const [index,page] of outputPages.entries()) {
-    const pdf=groupPdf(page);
-    if (!rebuiltPdfs.has(pdf)) continue;
-    if (!groups.has(pdf)) groups.set(pdf,[]);
-    const group=groups.get(pdf);
+    const key=groupKey(page,index);
+    if (key!==notebookLinkGroup && !rebuiltPdfs.has(key)) continue;
+    if (!groups.has(key)) groups.set(key,[]);
+    const group=groups.get(key);
     groupSlots.set(index,group.length);
     group.push({page,index});
   }
@@ -727,7 +784,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     const id=identifier().replaceAll('-',''), key=identifier();
     const {order:pdfOrder,indices:pdfIndices,required:requiredPdf}=pdfPlans[index];
     const pdfObjects=pdfOrder.map(i=>page.annotations[i]);
-    const linkStats={omitted:page.links?.length??0};
+    const linkStats=linkReports[index];
     pageNameList.push(id);
     pageInfoMap[id]={width:page.size[0]*units,height:page.size[1]*units,lastModifyTime:0,title:'',colorTheme:0,
       currentLayerId:0,layerList:[{opacity:1,updatedAt:time,show:true,removed:false,lock:false,status:0,id:0}]};
@@ -735,23 +792,27 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     const templatePath='template/json/'+id+'.template_json';
     let contentType='geo_layout', contentPath='/document/'+doc+'/'+templatePath, contentPageId=id;
     // Preserve the original alpha in PDF when the native template would use an opaque fill.
-    if (page.paperTemplate || page.paper || pdfObjects.length || linkedCompanion(page) ||
+    const group=groups.get(groupKey(page,index));
+    if (page.paperTemplate || page.paper || pdfObjects.length || group || linkedCompanion(page) ||
         (page.paperBackgroundColor && backgroundOpacity!==1)) {
-      const group=groups.get(groupPdf(page));
       try {
-        const original=pdfObjects.length || linkedCompanion(page) ? null : reusablePdfs.get(page);
+        const original=group || pdfObjects.length || linkedCompanion(page) ? null : reusablePdfs.get(page);
         const resourceKey=original ?? group ?? page;
         let filename=pdfResources.get(resourceKey);
         if (!filename) {
           filename='background-'+(pdfResources.size+1)+'.pdf';
           let bytes=original;
           if (group) {
-            const stats={omitted:0,byPage:group.map(()=>0)};
-            const pages=group.map(({page,index})=>({...page,links:[],
+            const stats={omitted:0,byPage:group.map(()=>0),details:[]};
+            const pages=group.map(({page,index})=>({...page,links:notebookLinks[index].map(link=>({
+              ...link,target:groupSlots.get(link.target),
+            })),
               annotations:pdfPlans[index].order.map(i=>page.annotations[i])}));
             bytes=await makePdf({...model,originalPdf:null,pages},pages.map((_,i)=>i+1),1,stats,
               undefined,{preserveOutlines:true});
-            groupedLinkStats.set(group,stats.byPage);
+            const details=group.map(()=>[]);
+            for (const link of stats.details) details[link.page-1].push(link);
+            groupedLinkStats.set(group,{counts:stats.byPage,details});
             omittedPdfOutlines+=stats.omittedOutlines??0;
           } else if (!bytes) {
             bytes=await makePdf({...model,originalPdf:null,
@@ -764,7 +825,11 @@ export async function exportStarNote(model, {appearancePdf}={}) {
           packagedPdfs.set(filename,bytes);
         }
         const pageIndex=original ? page.paper.index : groupSlots.get(index)??0;
-        if (group) linkStats.omitted+=groupedLinkStats.get(group)[pageIndex];
+        if (group) {
+          const {counts,details}=groupedLinkStats.get(group);
+          linkStats.omitted+=counts[pageIndex];
+          for (const link of details[pageIndex]) linkStats.details.push(link);
+        }
         contentType='import_pdf';
         contentPath='/document/'+doc+'/resource/content/'+filename;
         contentPageId=JSON.stringify({pageReferenceId:'pdf-'+doc+'-'+filename+'-'+pageIndex,pageIndex,pageUUID:''});
@@ -789,6 +854,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
         drawOrigin:'LEFT_TOP',resourceAttr:{resName:'template_empty'},fillAttr:{enableColor:true,color:paperColor}}})]);
     }
     if (linkStats.omitted) omittedPageLinks.push({page:pageNumber,count:linkStats.omitted});
+    for (const link of linkStats.details) omittedLinkDetails.push({...link,page:pageNumber});
     virtualPages.push(message(1,field(1,id),field(2,time),field(3,time),field(4,pageNumber,5),
       json(6,rect),json(7,rect),json(8,rect),field(9,contentType),field(10,contentPath),field(11,contentPageId),
       ...(contentType==='geo_layout' ? [field(12,id)] : []),field(15,0xffffffffffffffffn)));
@@ -807,6 +873,9 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       if (pdfIndices.has(i)) {
         trace.method='pdf-layer';
         trace.reason=requiredPdf.has(i)?'目标缺少能保留此对象外观的原生编码':'随其他 PDF 对象保留原有叠放顺序';
+        if (requiredPdf.has(i) && ink.kind==='stroke' && belowPressureRange(ink)) {
+          trace.reason='逐点宽度低于 StarNote 当前可回读的压感范围，随 PDF 保留原始外观';
+        }
         Object.assign(trace,pdfPlans[index].layerFallbacks.get(i));
         if (ink.kind==='text') {
           trace.reason+=ink.lineHeight>0 ? '，使用固定行高参数重新绘制，字体和排版待实测' :
@@ -942,8 +1011,13 @@ export async function exportStarNote(model, {appearancePdf}={}) {
         const widthFactors=path.widthFactors?.map(factor=>Math.max(.1,Math.round(factor*32767)/32767));
         recordInkChange(widthQuantization,pageNumber,i+1,path,{...path,width,widthFactors});
         const encoded={ink:path,id:targetObjectId,penType};
+        const row=inkRow(encoded,id,key,time+rows.length);
+        const originalWidths=ink.originalPdfInkWidths;
+        if (penType===2 && path===ink && !segmented && originalWidths?.length===path.points.length) {
+          Object.assign(encoded,{row,originalWidths});
+        }
         strokes.push(encoded);
-        rows.push(inkRow(encoded,id,key,time+rows.length));
+        rows.push(field(1,row));
       }
       // Capture stored-to-visible width differences once per source stroke.
       recordInkChange(widthChanges,pageNumber,i+1,ink,visiblePaths[0]);
@@ -955,7 +1029,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
     if (!rows.length) continue;
     const entry=id+'#'+key+'#'+time;
     files.push([doc+'/shape/'+entry+'.zip',zipStore([[entry,concat(rows)]])]);
-    if (strokes.length) files.push([doc+'/point/'+id+'/'+id+'#'+key+'#points',pointFile(id,key,strokes)]);
+    if (strokes.length) files.push([doc+'/point/'+id+'/'+id+'#'+key+'#points',pointFile(id,key,strokes,pdfInkWidths)]);
     nativeStrokes+=strokes.length;
   }
   const documentRecordings=recordingsByPage.get(null)??[];
@@ -977,6 +1051,7 @@ export async function exportStarNote(model, {appearancePdf}={}) {
       contentPageSize:{left:0,top:0,right:first.width,bottom:first.height}})])]);
   files.push([doc+'/extra/pb/extra',concat([field(1,1),field(4,doc)])]);
   if (freeNotesInkIds.length) files.push([doc+'/'+freeNotesInkIndexPath,jsonBytes(freeNotesInkIds)]);
+  pdfInkWidths.flush();
   const bytes=await zipCompact(files);
   const omittedLinks=omittedPageLinks.reduce((sum,{count})=>sum+count,0);
   const warnings=['请在支持本地笔记导入的 StarNote 客户端中导入此文件。macOS StarNote 1.0.0 未提供本地导入入口'];
@@ -989,6 +1064,6 @@ export async function exportStarNote(model, {appearancePdf}={}) {
   }
   return {bytes,appearancePages:suppliedAppearancePages,
     pdfLinkTargetPagesAdded:model.pdfLinkTargetPagesAdded,nativeStrokes:nativeStrokes-nativeTapes,nativeImages,nativeShapes,nativeText,nativeTags,nativeTapes,objectEncoding,widthQuantization,
-    widthChanges,brushChanges,approximateObjects,fontSubstitutions,flattenedObjects,pdfBackgroundPages,pdfBackgrounds,pdfResources:packagedPdfs,omittedLinks,omittedPageLinks,
+    widthChanges,brushChanges,approximateObjects,fontSubstitutions,flattenedObjects,pdfBackgroundPages,pdfBackgrounds,pdfResources:packagedPdfs,omittedLinks,omittedPageLinks,omittedLinkDetails,
     nativeRecordings,recordingEncoding,omittedPdfOutlines,warnings};
 }

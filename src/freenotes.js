@@ -1362,6 +1362,8 @@ export async function importFreeNotes(files, name, {appearancePdf,appearanceByte
             // A clipped centerline cannot reproduce the compositing or texture
             // of a masked highlighter or tape as another native stroke.
             if (tool===2 || tool===4) throw unsupportedMask('暂无法可靠保留此笔刷的擦除外观，工具码 '+tool);
+            // Source PDF exports show dash lengths and spacing that differ from the archive geometry.
+            if (pen.line!=='solid') throw unsupportedMask('虚线或点线的间距和擦除缺口无法可靠重建');
             if(a!==1 || b!==0 || c!==0 || d!==1 || tx!==0 || ty!==0)
               throw unsupportedMask('暂未验证带变换的原始笔迹');
             const erasers=[];
@@ -2444,7 +2446,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     offset+=height;
   }
   const state=join([f(1,asset),...ids,...(customGrid ? [f(3,join([f(1,0),f(2,join(ids))]))] : mapping)]);
-  const {bytes:paperPdf,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings}=customGrid
+  const {bytes:paperPdf,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,warnings}=customGrid
     ? await makePdfWithLinkReport({...model,originalPdf:null,pages:background},[1])
     : await makePdfWithLinkReport({...model,pages:background},model.pageOrder,{preserveOutlines:true});
   const resource='PDFs/'+asset+'.pdf';
@@ -2481,5 +2483,5 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
   if (outlineShapes) warnings.push(outlineShapes + ' 个轮廓图形已转为笔迹');
   if (inkFillShapes) warnings.push(inkFillShapes + ' 个填色已转为独立笔迹，轮廓与透明叠色可能有差异');
   if (imageShapes) warnings.push(imageShapes + ' 个复杂图形已转为独立图片，图形节点无法编辑');
-  return {...audio,embeddedFileEncoding,bytes:await zipCompact(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources:new Map([[resource,paperPdf]]),pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,omittedPdfOutlines,widthChanges,brushChanges,objectEncoding,pathPlans,approximateObjects:liftedMarkers+splitStrokes+outlineShapes+inkFillShapes+imageShapes};
+  return {...audio,embeddedFileEncoding,bytes:await zipCompact(files),nativeTapes,nativeShapes,nativeStrokes:nativeStrokes-nativeShapes,nativeText,nativeImages,flattenedShapes,flattenedObjects,pdfBackgrounds,pdfResources:new Map([[resource,paperPdf]]),pdfBackgroundPages:pdfBackgrounds.length,adjustedStrokes,calibratedMarginStrokes,customGrid,warnings,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,widthChanges,brushChanges,objectEncoding,pathPlans,approximateObjects:liftedMarkers+splitStrokes+outlineShapes+inkFillShapes+imageShapes};
 }

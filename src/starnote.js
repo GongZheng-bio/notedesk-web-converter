@@ -1,7 +1,8 @@
+import {readPdfInkWidths} from './pdf-ink-widths.js';
 import {nibFactors,flatMarker,isKnownStarNoteTapePattern} from './starnote-ink.js';
 import {backplate,ruledPaper,sealCover} from './starnote-art.js';
 import {vectorImage} from './starnote-svg.js';
-import {unzip,jsonValue} from './archive.js';
+import {unzip,jsonValue,crc32} from './archive.js';
 import {Wire} from './wire.js';
 import {freeNotesInkIndexPath,restoreFreeNotesStandardWidths,documentModel,sheet,stroke,hexColor,objectFailure} from './model.js';
 import {drawFeatures,starGeometryAppearance} from './starnote-geometry.js';
@@ -14,7 +15,6 @@ const scale=72/254;
 const decode=new TextDecoder();
 const json=(row,k)=>JSON.parse(row.text(k)||'{}');
 const alpha=color=>(color>>>24)/255;
-const rows=bytes=>new Wire(bytes).all(1).map(b=>new Wire(b));
 
 // Read known font spans without interpreting arbitrary HTML.
 function readTextSpans(html,item,textScale) {
@@ -219,7 +219,7 @@ async function table(info,[x,y,u,v],emit,target) {
   grid(xs,ys,false);
 }
 
-async function addObject(row,page,files,root,points,warnings) {
+async function addObject(row,page,files,root,points,warnings,savedWidths,rowBytes) {
   const type=row.num(12), color=row.num(4,-16777216), box=json(row,7);
   const rect=[box.left,box.top,box.right,box.bottom];
   if (!rect.every(x=>Number.isFinite(x)&&Math.abs(x)<1e7)) throw Error('StarNote 坐标无效');
@@ -317,6 +317,11 @@ async function addObject(row,page,files,root,points,warnings) {
     if(type===15) Object.assign(target.at(-1),{blend:true,highlighter:true});
     if(type===15 && options.KEY_UNDER_CONTENT) target.at(-1).behindContent=true;
     if(type===46) target.at(-1).brush='pencil';
+    if (type===2 && Array.isArray(savedWidths?.widths) && savedWidths.widths.length===samples.length &&
+        savedWidths.widths.every(width=>Number.isFinite(width) && width>=0 && width<100000) &&
+        savedWidths.widths.some(width=>width>0) && savedWidths.record===crc32(pointBytes,crc32(rowBytes))) {
+      target.at(-1).originalPdfInkWidths=savedWidths.widths;
+    }
     const nibMetadata=type===47 ? json(row,20) : null;
     if(type===47 && !row.text(13) && !row.data(14).length &&
         ['audioMarkList','audioDataSetList','audioInfoList','textContent'].every(key=>!nibMetadata?.[key]?.length)) {
@@ -413,6 +418,7 @@ export async function importStarNote(outer,name,{collectObjectFailures=false,col
   if (docs.length!==1) throw Error('StarNote 文档索引无效');
   const root=docs[0].slice(0,-'note/pb/note_info'.length);
   const {ids,sizes,virtualPages}=starPages(files,root);
+  const pdfInkWidths=readPdfInkWidths(files,root);
   const pdfs=new Map();
   const info=new Wire(files.get(docs[0])).sub(1);
   const pdfScene=json(info,7).activeScene===3;
@@ -453,7 +459,8 @@ export async function importStarNote(outer,name,{collectObjectFailures=false,col
     const pageNumber=page ? order.get(id)+1 : null;
     for (const raw of (await unzip(bytes)).values()) {
       if ((budget-=raw.length)<0) throw Error('StarNote 对象数据过大');
-      for (const row of rows(raw)) {
+      for (const rowBytes of new Wire(raw).all(1)) {
+        const row=new Wire(rowBytes);
         if (row.num(15)) continue;
 
         const source={sourceId:row.text(1),sourceType:row.num(12),sourceGroup:row.text(13),page:pageNumber,pageId:id};
@@ -487,7 +494,8 @@ export async function importStarNote(outer,name,{collectObjectFailures=false,col
               page.annotations.push(item);
             }
           } else if (page) {
-            reason=await addObject(row,page,files,root,points.get(id)??new Map(),warnings);
+            reason=await addObject(row,page,files,root,points.get(id)??new Map(),warnings,
+              pdfInkWidths.get(source.sourceId),rowBytes);
             if (page.annotations.length===start) {
               status=source.sourceType===16 && reason==='空文本框未保留' ? 'omitted' : 'unrecognized';
               reason??='没有可保留的视觉内容';

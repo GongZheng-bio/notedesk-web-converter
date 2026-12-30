@@ -1,7 +1,8 @@
 import {nativePaths} from './freenotes.js';
 // Experimental hinote_1.0.5 writer. Use one PDF for backgrounds, then
 // native page elements and finally a PENCILENGINE layer in drawing order.
-import {jsonBytes,zipCompact} from './archive.js';
+import {crc32,jsonBytes,zipCompact} from './archive.js';
+import {writePdfInkWidths} from './pdf-ink-widths.js';
 import {makePdfWithLinkReport} from './pdf.js';
 import {styledSpans,displayPaths,mayOverlap,paintBounds} from './model.js';
 import {imageSize} from './image-size.js';
@@ -66,7 +67,7 @@ function sampleHandwriting(ink, budget) {
   return {...ink,points:dense,widthFactors:factors};
 }
 
-function pencil(paths,width,now) {
+function pencil(paths,width,now,pdfInkWidths) {
   const scale=1000/width;
   const length=paths.reduce((n,{ink})=>n+184+36*ink.points.length,176);
   if(length>256*1024**2) throw Error('华为笔迹文件过大');
@@ -78,7 +79,8 @@ function pencil(paths,width,now) {
   u(76,48);u(80,2);u(84,65536);u(88,length-124);uid(92);
   u(108,12);u(112,paths.length);u(116,length-164);u(120,1);u(128,1000);u(132,1000);
   let p=136;
-  for(const {ink,targetObjectId,pen} of paths) {
+  for(const {ink,targetObjectId,pen,originalWidths} of paths) {
+    const start=p;
     const n=ink.points.length, size=n*36;
     const widthFactor=hiNotePenWidths.get(pen);
     const encodedWidth=Math.fround(ink.width*scale/widthFactor);
@@ -98,6 +100,8 @@ function pencil(paths,width,now) {
       u(p+28,j===0?4:j===n-1?5:6);
       f(p+32,j); // Native v65538 uses a float sample index ending at the header's n-1.
     }
+    if (originalWidths) pdfInkWidths.add(targetObjectId,{record:crc32(bytes.subarray(start,p)),
+      scale:width/1000,widths:originalWidths});
   }
   u(p,40);u(p+4,3);u(p+8,65536);uid(p+16);
   return bytes;
@@ -188,9 +192,10 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
   const backgrounds=model.pages.slice();
   for (const [index,sourcePage] of model.pageOrder.entries()) backgrounds[sourcePage-1]=pages[index].background;
   // The PDF renderer checks order and geometry after native objects are separated.
-  const {bytes:pdf,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings}=await makePdfWithLinkReport(
+  const {bytes:pdf,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,warnings}=await makePdfWithLinkReport(
     {...model,pages:backgrounds},model.pageOrder,{preserveOutlines:true});
   const now=Date.now(), notesId=id(), files=[], customMdContents=[];
+  const pdfInkWidths=writePdfInkWidths((path,bytes)=>files.push([path,bytes]));
   const base={createTime:now,modifiedTime:now,cloudSyncState:1,isDelete:0,playbackProgress:0};
   async function asset(list,folder,name,bytes) {
     const digest=await hash(bytes);
@@ -270,10 +275,13 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
           }
           pathPlans.set(targetObjectId,{samples});
         }
-        return {ink,targetObjectId,pen};
+        const originalWidths=source.originalPdfInkWidths;
+        const keepWidths=source.kind==='stroke' && source.line==='solid' && ink.points===source.points &&
+          originalWidths?.length===ink.points.length;
+        return {ink,targetObjectId,pen,originalWidths:keepWidths ? originalWidths : undefined};
       });
       page.attachment.push({...base,id:id(),notesId,notePageId,attachType:0,data1:'{"synDataTpye":"memopage"}',
-        filePath:await asset(list,'hwFile',notePageId+'_'+now+'.bin',pencil(records,w,now))});
+        filePath:await asset(list,'hwFile',notePageId+'_'+now+'.bin',pencil(records,w,now,pdfInkWidths))});
       nativeStrokes+=strokeCount;
     }
     for(const e of elements) {
@@ -317,6 +325,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
     files.push(['pages/'+notePageId+'.jhinote',await gzip({customNotePageContent:page,fileList:list})]);
   }
   files.push(['custom_md.jhinote',await gzip({customMdContents})]);
+  pdfInkWidths.flush();
   const editableMarkers=pages.reduce((n,p)=>n+p.paths.filter(a=>a.source.behindContent).length,0);
   const underCount=pages.reduce((n,p)=>n+p.background.annotations.filter(a=>a.kind==='stroke' && a.behindContent).length,0);
   const fixedCount=pages.reduce((n,p)=>n+p.background.annotations.filter(a=>a.starFixedText).length,0);
@@ -328,7 +337,7 @@ export async function exportHiNote(model,{thumbnails,editableHiNote=model.source
     page:index+1,resource:'files/'+pdfName,resourcePage:index+1,method,
     flattenedObjects:background.annotations.length,
   }));
-  return {bytes:await zipCompact(files),pdfBackgrounds,pdfResources:new Map([['files/'+pdfName,pdf]]),pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,pathPlans,omittedLinks,omittedPageLinks,omittedPdfOutlines,
+  return {bytes:await zipCompact(files),pdfBackgrounds,pdfResources:new Map([['files/'+pdfName,pdf]]),pdfBackgroundPages:pdfBackgrounds.length,nativeText,nativeImages,nativeStrokes,objectEncoding,brushChanges,pathPlans,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,
     fontSubstitutions,approximateObjects:objectEncoding.filter(t=>t.approximate).length,flattenedObjects:pages.reduce((n,p)=>n+p.background.annotations.length,0),
     warnings:[...warnings,...(editableHiNote?['手写位于文字与图片上方，虚线拆分为短笔画']:[]),
       ...(editableMarkers?[editableMarkers+' 条底层荧光笔以华为原生笔画写入，宽度可能变化，可能覆盖文字和图片']:[]),

@@ -1345,7 +1345,7 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
       pdfBackgrounds.push({page:i+1,resource,resourcePage:1,method:originalPaper?'original-bytes':'rebuilt',flattenedObjects:backgroundObjects});
     }
     if(linkStats.omitted) omittedPageLinks.push({page:i+1,count:linkStats.omitted});
-    for (const link of linkStats.details) omittedLinkDetails.push({page:i+1,sourcePage:n,...link});
+    for (const link of linkStats.details) omittedLinkDetails.push({...link,page:i+1,sourcePage:n});
     const traces=page.annotations.map((item,index)=>({
       page:i+1,sourcePage:n,modelObject:index+1,sourceObjectId:item.sourceId,
       ...(item.goodnotesBrushCode===undefined ? {} : {sourceBrushCode:item.goodnotesBrushCode}),

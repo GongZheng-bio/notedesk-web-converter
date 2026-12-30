@@ -369,7 +369,7 @@ export async function matchCompanionVisualPages(sourcePages,bytes,indices) {
   },true);
 }
 
-export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScale=false}={}) {
+export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScale=false, pixelDifferences}={}) {
   if (typeof OffscreenCanvas==='undefined' || !papers.length) return new Set();
   const unchanged=new Set();
   const groups=new Map();
@@ -381,9 +381,9 @@ export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScal
   return withPdf(bytes,async reference=>{
     for (const [originalBytes,entries] of groups) {
       await withPdf(originalBytes,async original=>{
-        for (const {number,paper} of entries) {
+        for (const {number,paper,outputPage=number} of entries) {
           const source=await original.getPage(paper.index+1);
-          const target=await reference.getPage(number);
+          const target=await reference.getPage(outputPage);
           const sourceView=source.getViewport({scale:inkRenderScale});
           const targetView=target.getViewport({scale:inkRenderScale});
           const sameSize=Math.abs(sourceView.width-targetView.width)<=0.01 &&
@@ -403,7 +403,22 @@ export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScal
               sourceView.height/targetView.height,0,0] : undefined;
             await target.render({canvas,canvasContext:context,viewport:targetView,transform,annotationMode:0}).promise;
             const after=context.getImageData(0,0,width,height).data;
-            if (before.every((value,index)=>value===after[index])) unchanged.add(number);
+            if (!pixelDifferences) {
+              if (before.every((value,index)=>value===after[index])) unchanged.add(number);
+              continue;
+            }
+            let changedPixels=0,left=width,top=height,right=0,bottom=0;
+            for (let i=0;i<before.length;i+=4) {
+              if (before[i]===after[i] && before[i+1]===after[i+1] &&
+                  before[i+2]===after[i+2] && before[i+3]===after[i+3]) continue;
+              const x=i/4%width,y=Math.floor(i/4/width);
+              changedPixels++;
+              left=Math.min(left,x); top=Math.min(top,y);
+              right=Math.max(right,x+1); bottom=Math.max(bottom,y+1);
+            }
+            if (!changedPixels) unchanged.add(number);
+            pixelDifferences.set(number,{renderDpi:inkRenderScale*72,changedPixels,
+              ...(changedPixels ? {differenceBoundsPx:[left,top,right,bottom]} : {})});
           } finally {
             canvas.width=canvas.height=0;
             source.cleanup();
@@ -509,7 +524,9 @@ export async function compareCompanionInk(source, index, paper, recomposed, inkO
     const width=Math.ceil((right+1)*scale)-x,height=Math.ceil((bottom+1)*scale)-y;
     return width*height<=4_000_000 ? {x,y,width,height,scale} : null;
   });
-  if (regions.reduce((sum,region)=>sum+(region?.width*region?.height||0),0)>8_000_000) return [];
+  if (regions.reduce((sum,region)=>sum+(region?.width*region?.height||0),0)>8_000_000) {
+    return candidates.map(()=>({rejection:'comparison-batch-too-large'}));
+  }
   const render=(bytes,pageIndex,background)=>withPdf(bytes,async pdf=>{
     const page=await pdf.getPage(pageIndex+1);
     try {
@@ -535,7 +552,7 @@ export async function compareCompanionInk(source, index, paper, recomposed, inkO
   const restored=await render(recomposed,0);
   const mask=await render(inkOnly,0,'rgba(0,0,0,0)');
   return regions.map((region,index)=>{
-    if (!region) return null;
+    if (!region) return {rejection:'comparison-region-too-large'};
     const {scale}=region;
     const a=original[index], b=removed[index], c=restored[index];
     const {ink}=candidates[index];
@@ -569,7 +586,7 @@ export async function compareCompanionInk(source, index, paper, recomposed, inkO
     if (strands.some(strand=>strand.coveredByForeground>=4)) return {rejection:'foreground-overlap'};
     if (!strands.every(({significant,covered,residual,removal,introduced,stillPainted,outsideInk})=>
       significant>=16 && covered>=16 && residual<=removal*.10 && introduced<=significant*.025 &&
-      stillPainted<=covered*.025 && outsideInk<=significant*.025)) return null;
+      stillPainted<=covered*.025 && outsideInk<=significant*.025)) return {rejection:'render-mismatch'};
     const sum=key=>strands.reduce((total,strand)=>total+strand[key],0);
     return {
       renderScale:scale,removedInkPixelDifference:sum('removal'),recomposedPixelDifference:sum('residual'),

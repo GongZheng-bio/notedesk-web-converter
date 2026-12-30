@@ -1261,11 +1261,11 @@ export async function exportNotability(model, {editableText = false, includeReco
           if (samples) samples.set([x,y,peak*fraction*scale],i*3);
         });
         const widthsDiffer=originalWidths?.length===path.points.length && originalWidths.some((value,i)=>{
-          const encoded=peak*pressures[pressureStart+i]*scale;
+          const encoded=widths.at(-1)*pressures[pressureStart+i]*scale;
           return Math.abs(value-encoded)>1e-8*Math.max(1,value,encoded);
         });
         const sourceWidth=ink.freeNotesCompanionSourceWidth;
-        const pdfPaintMetadata=!reuseCurve && (widthsDiffer || ink.pdfRoundStroke || ink.pdfButtStroke);
+        const pdfPaintMetadata=widthsDiffer || ink.pdfRoundStroke || ink.pdfButtStroke;
         if ((pdfPaintMetadata || sourceWidth) && (path.points===ink.points || parallel && sourceWidth) &&
             curveStyle===3 && path.line==='solid' && !nativeDash && !ink.tapePattern) {
           const record=crc32(words(points.slice(pointStart),true));
@@ -1273,9 +1273,9 @@ export async function exportNotability(model, {editableText = false, includeReco
           const checksum=crc32(words(pressures.slice(pressureStart),true),widthRecord);
           pdfInkWidths.add(trace.targetObjects.at(-1).targetObjectId,{scale,record:checksum,
             ...(sourceWidth ? {freeNotesSourceWidth:sourceWidth} : {}),
-            ...(!reuseCurve && widthsDiffer ? {widths:originalWidths} : {}),
-            ...(!reuseCurve && ink.pdfRoundStroke ? {roundStroke:true} : {}),
-            ...(!reuseCurve && ink.pdfButtStroke ? {buttStroke:true} : {})});
+            ...(widthsDiffer ? {widths:originalWidths} : {}),
+            ...(ink.pdfRoundStroke ? {roundStroke:true} : {}),
+            ...(ink.pdfButtStroke ? {buttStroke:true} : {})});
         }
         if (samples) pathPlans.set(trace.targetObjects.at(-1).targetObjectId,{samples,color,opacity:alpha/255,tape:!!ink.tapePattern});
       }
@@ -1449,7 +1449,7 @@ export async function exportNotability(model, {editableText = false, includeReco
     }
     throw error;
   }
-  const {bytes:backgroundPdf,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings:linkWarnings}=background;
+  const {bytes:backgroundPdf,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,warnings:linkWarnings}=background;
   const resource=root+'PDFs/'+pdfName;
   const files=[[root+'PDFs/',empty],[root+'Images/',empty],[root+'metadata.plist',metadata],[root+'Session.plist',session],[resource,backgroundPdf]];
   if(markerIds.length && markerIds.length<=125_000) {
@@ -1476,5 +1476,5 @@ export async function exportNotability(model, {editableText = false, includeReco
     page:index+1,resource,resourcePage:index+1,method,
     flattenedObjects:base.pages[sourcePage-1].annotations.length,
   }));
-  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, approximateObjects:liftedStarMarkers || undefined, nativeShapes:shapeTable.shapes.length+groupedShapes, nativeCurves:lengths.length+groupedCurves, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, pathPlans, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,omittedPdfOutlines,warnings};
+  return {bytes:await zipCompact(files,{unix:true}), pdfBackgrounds, pdfResources:new Map([[resource,backgroundPdf]]), pdfBackgroundPages:pdfBackgrounds.length, nativeImages:pictures.length, nativeText, nativeStrokes, approximateObjects:liftedStarMarkers || undefined, nativeShapes:shapeTable.shapes.length+groupedShapes, nativeCurves:lengths.length+groupedCurves, nativeTapes:Object.keys(reviewPattern).length, nativeRecordings:recordings.length, recordingEncoding,embeddedFileEncoding, objectEncoding, pathPlans, flattenedObjects, widthChanges,brushChanges,omittedLinks,omittedPageLinks,omittedLinkDetails,omittedPdfOutlines,warnings};
 }

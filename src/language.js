@@ -102,6 +102,9 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  const companionDifferences=value.match(/^导出回读的 PDF 预览与配套 PDF 存在像素差异，输出页码 ([\d、]+)$/);
+  if (companionDifferences) return 'The PDF preview reconstructed from the export differs from the companion PDF on output pages '+
+    companionDifferences[1].replaceAll('、',', ')+'.';
   const textFrames=value.match(/^([0-9]+) 个 FreeNotes 文本框的边界变化与导出计划一致，实际换行尚未验证$/);
   if (textFrames) return 'Readback matched the planned frame changes for '+textFrames[1]+
     ' FreeNotes text boxes. App line wrapping has yet to be verified.';

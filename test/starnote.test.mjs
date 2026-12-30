@@ -1816,7 +1816,7 @@ test('StarNote rejects truncated or checksum-invalid PNGs before writing native 
   }
 });
 
-test('StarNote reports unsupported note links and still exports the page appearance', async () => {
+test('StarNote reports an omitted PDF destination while preserving notebook links', async () => {
   const {exportStarNote}=await import('../src/starnote-export.js');
   const {stroke}=await import('../src/model.js');
   const {PDFDocument,PDFName}=await import('../src/vendor/pdf-lib.mjs');
@@ -1834,15 +1834,16 @@ test('StarNote reports unsupported note links and still exports the page appeara
   const model=documentModel('Linked pages QA',[first,second]);
   model.pageOrder=[2,1];
   const out=await exportStarNote(model);
-  assert.equal(out.omittedLinks,4);
-  assert.deepEqual(out.omittedPageLinks,[{page:1,count:3},{page:2,count:1}]);
-  assert.ok(out.warnings.includes('4 条页面跳转链接未随笔记导出'));
+  assert.equal(out.omittedLinks,1);
+  assert.deepEqual(out.omittedPageLinks,[{page:1,count:1}]);
+  assert.ok(out.warnings.includes('1 条页面跳转链接未随笔记导出'));
   const {pages}=await importStarNote(await unzip(out.bytes),'Linked pages QA');
   assert.equal(pages.length,2);
   assert.ok(pages[0].paper);
   const rebuilt=pages[0].paper.pdf;
   const annotations=rebuilt.getPage(0).node.Annots();
-  assert.equal(annotations.size(),1);
+  assert.equal(annotations.size(),3);
+  assert.equal(annotations.lookup(1).lookup(PDFName.of('Dest')).get(0),rebuilt.getPage(1).ref);
   const annotation=rebuilt.context.lookup(annotations.get(0));
   assert.equal(annotation.has(PDFName.of('Dest')),false);
   assert.deepEqual(annotation.lookup(PDFName.of('Rect')).asArray().map(n=>n.asNumber()),[10,20,40,50]);
