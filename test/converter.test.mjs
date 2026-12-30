@@ -5583,6 +5583,42 @@ test('Goodnotes keeps native pencil separated from later PDF shapes when bounds 
   assert.ok(read.pages[0].paper);
 });
 
+test('Notability to Goodnotes keeps disjoint opaque ink native without lifting overlapping ink',async()=>{
+  const pen=(y,widths,color)=>stroke([[20,y],[35,y],[60,y]],widths,color,1);
+  const independent={...pen(20,[.2,.3,.25],'#123456'),originalPdfInkWidths:[.05,.09,.15]};
+  const overlapping={...pen(49,[.15,.2,.15],'#345678'),originalPdfInkWidths:[5,6,5]};
+  const translucent={...pen(30,[.2,.2,.2],'#456789'),opacity:.5};
+  const fill={kind:'shape',shapeType:'polygon',closed:true,width:0,color:'#da4321',opacity:0,
+    fill:'#da4321',fillOpacity:.2,points:[[30,51],[65,51],[65,65],[30,65]]};
+  const last=pen(55,[.7,1,.7],'#56789a');
+  const model=documentModel('Ink and fill',[sheet([200,200],null,[independent,overlapping,translucent,fill,last])]);
+  const note=await exportNotability(model);
+  const input=new File([note.bytes],'Ink and fill.note');
+  const source=await importNotability(await unzip(input),'Ink and fill');
+  const original=source.pages[0].annotations;
+  assert.deepEqual(original.map(item=>item.kind),['stroke','stroke','stroke','shape','stroke']);
+  assert.deepEqual(original[1].originalPdfInkWidths,overlapping.originalPdfInkWidths);
+  const {bytes,report}=await convert(input,'goodnotes');
+  assert.equal(report.readbackVerification.status,'passed');
+  assert.deepEqual(report.objectEncoding.map(trace=>trace.method),
+    ['native-layer','pdf-background','pdf-background','pdf-background','native-layer']);
+  assert.match(report.objectEncoding[1].reason,/遮挡顺序/);
+  const reopened=await importGoodNotes(await unzip(bytes),'Ink and fill');
+  const [first,final]=reopened.pages[0].annotations;
+  assert.equal(reopened.pages[0].annotations.length,2);
+  assert.deepEqual([first,final].map(item=>item.targetObjectId),
+    [0,4].map(index=>report.objectEncoding[index].targetObjects[0].targetObjectId));
+  assert.ok(original[0].originalPdfInkWidths?.length);
+  assert.deepEqual(first.originalPdfInkWidths,original[0].originalPdfInkWidths);
+  for (const [index,point] of first.points.entries()) {
+    assert.ok(Math.hypot(point[0]-original[0].points[index][0],point[1]-original[0].points[index][1])<1e-4);
+    assert.ok(Math.abs(first.width*first.widthFactors[index]-original[0].width*original[0].widthFactors[index])<1e-6);
+  }
+  const expectedPaper={...source.pages[0],annotations:original.slice(1,4)};
+  const expected=await readPdf(await makePdf({...source,pages:[expectedPaper]},[1],6/11,undefined,undefined,{preserveOutlines:true}));
+  assert.ok(await samePdfPage(reopened.pages[0].paper,expected,0));
+});
+
 test('FreeNotes keeps thin StarNote ink visible and avoids unrelated tape stickers',async()=>{
   const fine={...stroke([[10,20],[40,20]],[.1,.1],'#000000',1),sourceId:'fine'};
   const tape={...stroke([[30,30],[40,40],[30,60]],[8,8,8],'#90dedd',1),tapePattern:'TAPE_FILL_STYLE_BIAS',sourceId:'tape'};

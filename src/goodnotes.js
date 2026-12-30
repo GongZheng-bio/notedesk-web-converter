@@ -1100,14 +1100,25 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
   const boundedStroke=item=>item.kind==='stroke' && item.line==='solid' &&
     !item.parallelSpacing && !item.tapePattern && !item.airbrush;
   const starNoteSource=model.sourceFormat==='starnote';
+  const notabilitySource=model.sourceFormat==='note';
   const boundsCache=new WeakMap();
   let comparisons=0;
+  const strokeBounds=item=>{
+    const [path]=displayPaths(item);
+    // The PDF can use original widths that differ from the native record.
+    const width=path.originalPdfInkWidths?.reduce((peak,val)=>Math.max(peak,val),path.width) ?? path.width;
+    const box=paintBounds(width===path.width ? path : {...path,width});
+    if (!notabilitySource || !box) return box;
+    // Include rounding to Goodnotes' float coordinates and dot extension.
+    const margin=Math.max(...box.map(Math.abs))*2**-23+.001;
+    return box.map((edge,index)=>edge+(index<2 ? -margin : margin));
+  };
   const bounds=item=>{
     if (!boundsCache.has(item)) {
       const box=item.goodnotesPencil?.bounds ?? (item.kind==='shape'
         ? paintBounds({...item,width:5*(item.width??0)})
         : boundedStroke(item) || item.airbrush && item.kind==='stroke' && !item.parallelSpacing
-          ? paintBounds(displayPaths(item)[0])
+          ? strokeBounds(item)
           : starNoteSource && (item.kind==='image' || item.kind==='text' && typeof OffscreenCanvas!=='undefined')
             ? paintBounds(item) : null);
       boundsCache.set(item,box);
@@ -1141,7 +1152,11 @@ export async function exportGoodNotes(model, {nativeGeometry=model.sourceFormat=
     // render differently after crossing the PDF boundary.
     const independentStarInk=starNoteSource && item.sourceType!==40 && boundedStroke(item) &&
       !item.behindContent && !item.blend && item.opacity===1;
-    if (!independentStarInk && !nativePencil && !airbrushPage && !nativeTape && !reusableOutline(item) && !reusableFill(item)) return false;
+    const independentNotabilityInk=notabilitySource && item.notabilityCurveStyle===3 && boundedStroke(item) &&
+      item.reviewPattern===undefined && !item.notabilityUnknownDashStyle && !item.highlighter &&
+      !item.behindContent && !item.blend && item.opacity===1;
+    if (!independentStarInk && !independentNotabilityInk && !nativePencil && !airbrushPage && !nativeTape &&
+        !reusableOutline(item) && !reusableFill(item)) return false;
     return !flattened.some(later=>++comparisons>100000 || mayOverlap(bounds(item),bounds(later)));
   });
   const flattenedShapes = background.reduce((n,p)=>n+p.annotations.filter(a=>a.kind==='shape').length,0);
