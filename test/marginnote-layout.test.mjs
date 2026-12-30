@@ -512,6 +512,23 @@ test('MarginNote uses a companion PDF for source markings while retaining the ca
     offPageCompanion.getPage(0).drawRectangle({x:500,y:500,width:20,height:20});
     await assert.rejects(convert(coordinateFile,'goodnotes',{appearancePdf:new Blob([await offPageCompanion.save()])}),error=>
       error.objectIssue?.page===1 && /渲染后与原底图相同/.test(error.message));
+
+    const annotated=await PDFDocument.load(originalBytes);
+    const {context}=annotated;
+    const form=context.register(context.flateStream('1 0 0 rg 0 0 100 12 re f',{
+      Type:'XObject',Subtype:'Form',BBox:[0,0,100,12],Resources:{},
+    }));
+    const page=annotated.getPage(0);
+    const setAnnotation=rect=>page.node.set(PDFName.of('Annots'),context.obj([
+      context.register(context.obj({Type:'Annot',Subtype:'Highlight',Rect:rect,AP:{N:form}})),
+    ]));
+    setAnnotation([500,500,600,512]);
+    await assert.rejects(convert(coordinateFile,'goodnotes',{appearancePdf:new Blob([await annotated.save()])}),error=>
+      error.objectIssue?.page===1 && /渲染后与原底图相同/.test(error.message));
+    setAnnotation([10,20,110,32]);
+    const visible=await convert(coordinateFile,'goodnotes',{appearancePdf:new Blob([await annotated.save()])});
+    assert.equal(visible.report.appearancePages[0].foldedAnnotationCount,1);
+    assert.equal(visible.report.readbackVerification.status,'passed');
   }
   const companion=await PDFDocument.load(originalBytes);
   const context=companion.context;

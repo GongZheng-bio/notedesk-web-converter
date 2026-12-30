@@ -3,16 +3,16 @@ import {importHiNote} from './hinote.js';
 import {liftPdfObjects} from './pdf-objects.js';
 import {unzip, zipParts} from './archive.js';
 import {foldPdfAnnotationAppearances, isBlankPdfContent, matchesGoodNotesAppearanceSize, makePdf, makePdfWithLinkReport, matchesPdfPaperGeometry, readPdf, pageSize, pdfPageRecord, createCompanionPaperOrderCheck, reusableOriginalPdf, sameBytes, sameNotebookPaper} from './pdf.js';
-import {sheet, documentModel, objectFailure, sampledEllipse} from './model.js';
+import {sheet, documentModel, objectFailure, sampledEllipse, sampledQuadratic} from './model.js';
 import {matchesPdfAttachment,readPdfDocumentAttachments} from './pdf.js';
 import {pdfPageBookmarkEntries} from './pdf.js';
 import {importFreeNotes, exportFreeNotes, matchesFreeFullPageText, restampMaskedInk} from './freenotes.js';
 
-import {importGoodNotes, exportGoodNotes} from './goodnotes.js';
+import {importGoodNotes, exportGoodNotes, goodNotesTextReflows} from './goodnotes.js';
 import {importNotability, exportNotability, notabilityTextFallback, notabilityImageAtPageBoundary, isKnownNotabilityFont, sameNotabilityGroupMember, sameNotabilityGroup} from './notability.js';
 import {importMarginNote, exportMarginNote} from './marginnote.js';
 import {insertBlanks} from './margin-layout.js';
-import {starGeometryAppearance} from './starnote-geometry.js';
+import {starGeometryAppearance, starPrimitive} from './starnote-geometry.js';
 import {importStarNote} from './starnote.js';
 import {exportStarNote,starNoteTextAppearanceIssues} from './starnote-export.js';
 import {importOneNote,importOneNotePackage} from './onenote.js';
@@ -577,6 +577,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       ...(item.starGeometryParts ? {starGeometryParts:item.starGeometryParts} : {}),
       ...(item.nativeRecognitionReused ? {nativeRecognitionReused:true} : {}),
       ...(item.nativeFillReused ? {nativeFillReused:true} : {}),
+      ...(item.rectangularTapeShape ? {rectangularTapeShape:true} : {}),
       ...(item.nativeErasureReused ? {nativeErasureReused:true} : {}),
       ...(item.nativeTapeStyleReused ? {nativeTapeStyleReused:true} : {}),
       ...(item.textContainerPadding ? {textContainerPadding:item.textContainerPadding} : {}),
@@ -608,6 +609,28 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
     return byId;
   }) : [];
   const objectIssues=[];
+  const verifiedGoodnotesLayerPages=[];
+  if (target==='goodnotes') {
+    const layers=new Map();
+    for (const trace of objectEncoding??[]) for (const object of trace.targetObjects) {
+      if (!Number.isInteger(object.paintOrder)) continue;
+      const page=object.page??trace.page;
+      if (!layers.has(page)) layers.set(page,[]);
+      layers.get(page).push(object);
+    }
+    for (const [page,objects] of layers) {
+      if (objects.length<2 || !objects.some(object=>object.kind==='image')) continue;
+      const actual=[...objectsByPage[page-1]?.keys()??[]];
+      const plannedIds=new Set(objects.map(object=>object.targetObjectId));
+      // The per-object checks report missing, extra and duplicate IDs.
+      if (plannedIds.size!==objects.length || actual.length!==objects.length || actual.some(id=>!plannedIds.has(id))) continue;
+      const planned=objects.sort((a,b)=>a.paintOrder-b.paintOrder);
+      const index=planned.findIndex((object,index)=>object.targetObjectId!==actual[index]);
+      if (index===-1) verifiedGoodnotesLayerPages.push(page);
+      else objectIssues.push({page,type:'Goodnotes 图片层级',targetObjectId:planned[index]?.targetObjectId,
+        reason:'Goodnotes 回读的原生对象层级与导出顺序不一致'});
+    }
+  }
   let verifiedNativeErasureRecords=0;
   const checkErasure=(record,original,actual)=>{
     if (!record.nativeErasureReused) return;
@@ -896,6 +919,24 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       verifiedNativeBrushRecords++;
     }
     if (record.kind==='shape') {
+      if (target==='goodnotes' && record.rectangularTapeShape) {
+        shapeComparison.matchedRecords++;
+        shapeComparison.comparedRecords++;
+        const [left,top,right,bottom]=original?.tapeRect??[];
+        const vertices=[[left,top],[right,top],[right,bottom],[left,bottom]];
+        const tolerance=Math.max(1,...vertices.flat().map(Math.abs))*2**-22;
+        const geometryMatched=actual.closed && actual.points?.length===4 &&
+          actual.points.every((point,index)=>point.every((value,axis)=>Math.abs(value-vertices[index][axis])<=tolerance));
+        const attributesMatched=actual.fill===original?.color && Math.abs(actual.fillOpacity-original?.opacity)<1e-6 &&
+          (actual.width===0 || actual.opacity===0);
+        if (!geometryMatched || !attributesMatched) {
+          if (!geometryMatched) shapeComparison.geometryMismatches++;
+          if (!attributesMatched) shapeComparison.attributeMismatches++;
+          objectIssues.push({...record,sourcePage,geometryMatched,attributesMatched,
+            reason:'Goodnotes 回读的胶带填色图形与源矩形边界或填色不一致'});
+        }
+        continue;
+      }
       if (target==='goodnotes' && record.nativeFillReused) {
         const before=original?.goodnotesFill?.fields, after=actual.goodnotesFill?.fields;
         if (!before || !after || before.length!==after.length || !before.every((bytes,index)=>sameBytes(bytes,after[index]))) {
@@ -905,6 +946,8 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       }
       shapeComparison.matchedRecords++;
       const numericClose=(left,right)=>typeof left==='number' && typeof right==='number' && Math.abs(left-right)<1e-5;
+      const samePoints=(left,right)=>left && right && left.length===right.length && left.every((point,index)=>
+        point.length===right[index].length && point.every((value,axis)=>numericClose(value,right[index][axis])));
       const normalizedPoints=points=>{
         if (!Array.isArray(points)) return null;
         const normalized=points.map(point=>point.map(Number));
@@ -914,26 +957,33 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
       };
       const sourcePoints=normalizedPoints(original?.points);
       const targetPoints=normalizedPoints(actual.points);
-      const sameVertices=sourcePoints && targetPoints && sourcePoints.length===targetPoints.length &&
-        sourcePoints.every((point,index)=>point.length===targetPoints[index].length &&
-          point.every((value,axis)=>numericClose(value,targetPoints[index][axis])));
+      const sameVertices=samePoints(sourcePoints,targetPoints);
+      const nativeStarShape=target==='note' && model.sourceFormat==='starnote' && original?.kind==='stroke'
+        ? starPrimitive(original,p=>p) : undefined;
+      const quadratic=nativeStarShape?.geometry.controlPoint1;
+      const sameCurve=quadratic && Array.isArray(actual.points) && samePoints([
+        nativeStarShape.geometry.startPt,quadratic,nativeStarShape.geometry.endPt,
+      ],sampledQuadratic(actual.points));
       const starEllipse=target==='starnote' && actual.sourceType===40 && ['circle','oval'].includes(actual.starGeometry);
       const ellipseType=snappedShape ? {2002:'ellipse',2003:'circle'}[actual.freeNotesCurveType] :
-        starEllipse ? (actual.starGeometry==='oval'?'ellipse':'circle') : undefined;
+        starEllipse ? (actual.starGeometry==='oval'?'ellipse':'circle') :
+          ['circle','ellipse'].includes(nativeStarShape?.kind) ? nativeStarShape.kind : undefined;
       const sourceEllipse=ellipseType && sourcePoints ? sampledEllipse(sourcePoints) : null;
       const targetEllipse=ellipseType && targetPoints ? sampledEllipse(targetPoints) : null;
       const sameEllipse=sourceEllipse && targetEllipse &&
         sourceEllipse.center.every((value,i)=>numericClose(value,targetEllipse.center[i])) &&
         sourceEllipse.axes.every((value,i)=>Math.abs(value-targetEllipse.axes[i])<1e-8*Math.max(1,Math.abs(value)));
-      const unpaintedFill=(starShapePath || snappedShape) &&
+      const unpaintedFill=(starShapePath || snappedShape || nativeStarShape) &&
         (original?.fillOpacity??(original?.fill?1:0))===0 && (actual.fillOpacity??(actual.fill?1:0))===0;
-      const shapeProperties=[['closed',original?.closed??Boolean(original?.starGeometry && original.starGeometry!=='line'),actual.closed??false],
+      const expectedClosed=nativeStarShape ? nativeStarShape.kind!=='line' :
+        original?.closed??Boolean(original?.starGeometry && original.starGeometry!=='line');
+      const shapeProperties=[['closed',expectedClosed,actual.closed??false],
         ['color',original?.color??'#000000',actual.color??'#000000'],['opacity',original?.opacity??1,actual.opacity??1],
         ...(!unpaintedFill ? [['fill',original?.fill,actual.fill],['fillOpacity',original?.fillOpacity,actual.fillOpacity]] : []),
         ['line',original?.line??'solid',actual.line??'solid'],['blend',!!original?.blend,!!actual.blend],
         ['shadow',original?.shadow,actual.shadow],['behindContent',!!original?.behindContent,!!actual.behindContent],
         ['width',original?.width,actual.width]];
-      const mappedShapeType=original?.shapeType??original?.starGeometry;
+      const mappedShapeType=nativeStarShape?.kind??original?.shapeType??original?.starGeometry;
       if (mappedShapeType!==undefined && !original?.oneNoteNativePolygon)
         shapeProperties.push(['shapeType',mappedShapeType,starEllipse && sameEllipse && mappedShapeType==='ellipse' ? 'ellipse' :
           actual.shapeType??ellipseType??actual.starGeometry??actual.freeNotesPolygon??(actual.freeNotesStraightGeometry ? 'line' : undefined)]);
@@ -941,16 +991,21 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
         const equal=typeof before==='number' && typeof after==='number'?numericClose(before,after):before===after;
         return equal?[]:[{property,before,after}];
       });
-      const geometryCompared=(original?.kind==='shape' || (starShapePath && original?.starGeometry)) &&
+      const geometryCompared=(original?.kind==='shape' || (starShapePath && original?.starGeometry) || nativeStarShape) &&
         (actual.kind==='shape' || starShapePath || snappedShape && Boolean(actual.freeNotesPolygon || actual.freeNotesStraightGeometry || sourceEllipse && targetEllipse)) &&
         Array.isArray(original.points) && Array.isArray(actual.points);
       if (geometryCompared) {
         shapeComparison.comparedRecords++;
-        if (!sameVertices && !sameEllipse) shapeComparison.geometryMismatches++;
+        const sameGeometry=Boolean(quadratic ? sameCurve : ellipseType ? sameEllipse || sameVertices : sameVertices);
+        if (!sameGeometry) shapeComparison.geometryMismatches++;
         if (differences.length) {
           shapeComparison.attributeMismatches+=differences.length;
           shapeComparison.attributeDifferences.push({page:record.page,sourcePage,sourceObjectId:record.sourceObjectId,
             targetObjectId:record.targetObjectId,modelObject:record.modelObject,differences});
+        }
+        if (nativeStarShape && (!sameGeometry || differences.length)) {
+          objectIssues.push({...record,sourcePage,geometryMatched:sameGeometry,attributeDifferences:differences,
+            reason:'Notability 回读的原生图形路径或绘制属性与源图形不一致'});
         }
       } else {
         shapeComparison.uncomparedRecords++;
@@ -1144,6 +1199,7 @@ export async function verifyExportReadback(bytes,target,name,model,objectEncodin
   }
   return {status:'passed',format:target,pages:pages.length,pageSizes:pages,matchedStrokeRecords:trackedStrokes.length,
     ...(verifiedBookmarkPages.length ? {verifiedBookmarkPages} : {}),
+    ...(verifiedGoodnotesLayerPages.length ? {verifiedGoodnotesLayerPages} : {}),
     ...(verifiedNativeCurves ? {verifiedNativeCurves} : {}),
     ...(verifiedNotabilityGroups.size ? {verifiedNotabilityGroups:verifiedNotabilityGroups.size} : {}),
     ...(verifiedNativeBrushRecords ? {verifiedNativeBrushRecords} : {}),
@@ -1425,15 +1481,15 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
         throw error;
       }
       const foldedAnnotationCount=foldPdfAnnotationAppearances(reference,undefined,{preserveInteractiveAnnotations:true});
-      if (original && !foldedAnnotationCount &&
+      if (original &&
           (await sameNotebookPaper(comparisonPage,pdf,index,{ignoreAnnotations:true}) ||
            (comparisonPage!==originalPage && await sameNotebookPaper(originalPage,pdf,index,{ignoreAnnotations:true})))) {
         throw Error('提供的 PDF 对应页与原底图相同');
       }
       if (isBlankPdfContent(reference)) throw Error('提供的 PDF 对应页没有绘制内容');
       const renderPaper=original??(model.sourceFormat==='goodnotes' ? page.paper : null);
-      if (renderPaper?.originalBytes && !foldedAnnotationCount && (expand || !page.marginNoteGaps?.length)) {
-        renderChecks.push({number,paper:renderPaper});
+      if (renderPaper?.originalBytes && (original || !foldedAnnotationCount) && (expand || !page.marginNoteGaps?.length)) {
+        renderChecks.push({number,paper:renderPaper,foldedAnnotationCount});
       }
       let retained=0;
       const labels=originalPapers ? page.annotations.filter(item=>item.marginNoteCardLabel) : [];
@@ -1486,7 +1542,11 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
     let unchanged;
     try {
       const {unchangedCompanionPages}=await import('./margin-paper-match.js');
-      unchanged=await unchangedCompanionPages(referenceBytes,renderChecks,{allowGoodNotesScale:model.sourceFormat==='goodnotes'});
+      // PDF.js ignores annotation objects in this comparison. Render the
+      // folded pages from the same PDF that the exporter will actually use.
+      const renderedBytes=renderChecks.some(entry=>entry.foldedAnnotationCount)
+        ? await pdf.save() : referenceBytes;
+      unchanged=await unchangedCompanionPages(renderedBytes,renderChecks,{allowGoodNotesScale:model.sourceFormat==='goodnotes'});
     } catch {
       // Structural checks still apply when a PDF cannot be rendered for comparison.
     }
@@ -1696,6 +1756,8 @@ async function runConversion(file,target,options,state) {
         ? {page:item.page,type:'StarNote 纸张底图',reason:item.reason,alreadyCounted:true}
         : {page:item.page,type:'StarNote 对象 '+item.sourceType,sourceObjectId:item.sourceId,reason:item.reason});
     if (source==='starnote' && ['freenotes','note','goodnotes'].includes(target) && options?.appearancePdf) {
+      const context=target==='goodnotes' && typeof OffscreenCanvas!=='undefined'
+        ? new OffscreenCanvas(1,1).getContext('2d') : null;
       for (const [index,page] of model.pages.entries()) {
         for (const item of page.annotations) {
           if (item.kind!=='text') continue;
@@ -1704,8 +1766,10 @@ async function runConversion(file,target,options,state) {
             issues.push({...issue,reason:'按设置使用配套 PDF 保留文字所在页的排版'});
           } else if (item.starFixedText) {
             issues.push({...issue,detail:'text-fixed-layout',reason:'使用配套 PDF 保留 StarNote 固定文本框的原页排版'});
+          } else if (target==='goodnotes' && goodNotesTextReflows(item,context)) {
+            issues.push({...issue,detail:'text-reflow',reason:'Goodnotes 原生字号或文本框精度改变换行，使用配套 PDF 保留原页排版'});
           } else if (target==='note' && !(item.sourceType===48 && Array.from(item.text??'').length===1) &&
-              [item.fontKey,...(item.runs??[]).map(run=>run.fontKey)].some(font=>font && !isKnownNotabilityFont(font))) {
+              notabilityTextFallback(item,page.size,{sourceFormat:'starnote'})==='font-unverified') {
             issues.push({...issue,detail:'font-unverified',reason:'Notability 字体未验证，使用配套 PDF 保留原页排版'});
           }
         }

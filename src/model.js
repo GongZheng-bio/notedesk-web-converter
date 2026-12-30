@@ -65,7 +65,8 @@ export function sampledEllipse(points) {
   const u=points[0].map((value,axis)=>value-center[axis]);
   const v=points[quarter].map((value,axis)=>value-center[axis]);
   const rx=Math.hypot(...u), ry=Math.hypot(...v);
-  if (!(rx>0 && ry>0) || Math.abs(u[0]*v[0]+u[1]*v[1])>1e-8*rx*ry) return;
+  // Imported affine transforms can round either axis to Float32.
+  if (!(rx>0 && ry>0) || Math.abs(u[0]*v[0]+u[1]*v[1])>2**-22*rx*ry) return;
   if (!points.every(([x,y],index)=>{
     const t=2*Math.PI*index/points.length, c=Math.cos(t), s=Math.sin(t);
     return Math.hypot(x-center[0]-u[0]*c-v[0]*s,y-center[1]-u[1]*c-v[1]*s)<1e-6;
@@ -75,20 +76,40 @@ export function sampledEllipse(points) {
   return {center,rx,ry,angle:Math.atan2(u[1],u[0])*180/Math.PI,axes};
 }
 
+// Exact native curves are sampled uniformly, but each reader can use a
+// different number of samples. Recover and validate the quadratic handle.
+export function sampledQuadratic(points) {
+  if (points.length<3) return;
+  const last=points.length-1, middle=Math.floor(last/2), t=middle/last;
+  const start=points[0], end=points[last];
+  const control=points[middle].map((value,axis)=>
+    (value-start[axis]*(1-t)**2-end[axis]*t**2)/(2*t*(1-t)));
+  if (points.every((point,index)=>{
+    const t=index/last;
+    return point.every((value,axis)=>Math.abs(value-(
+      start[axis]*(1-t)**2+2*control[axis]*t*(1-t)+end[axis]*t**2
+    ))<1e-6);
+  })) return [start,control,end];
+}
+
 
 // The native layer renders above its PDF background. Earlier items can cross
 // the boundary only when the exporter can rule out a visual conflict.
-export function partitionNative(pages, canLift = ink => ink.kind === 'stroke' && ink.line === 'solid', canCrossPdf) {
+export function partitionNative(pages, canLift, {canCrossPdf, bounds}) {
   const native = [];
   const background = pages.map(page => {
     let first = page.annotations.length;
     while (first > 0 && canLift(page.annotations[first-1], page)) first--;
     if (canCrossPdf && first > 0) {
       const lifted=[], flattened=[];
+      const pdfBounds=paintBoundsIndex(page.size);
       for (let i=first-1;i>=0;i--) {
         const item=page.annotations[i];
-        if (canLift(item,page) && canCrossPdf(item,flattened)) lifted.push(item);
-        else flattened.push(item);
+        if (canLift(item,page) && canCrossPdf(item) && !pdfBounds.overlaps(bounds(item))) lifted.push(item);
+        else {
+          flattened.push(item);
+          pdfBounds.add(bounds(item));
+        }
       }
       native.push(lifted.reverse().concat(page.annotations.slice(first)));
       return {...page,annotations:flattened.reverse()};

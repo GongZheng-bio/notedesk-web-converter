@@ -863,11 +863,14 @@ function notabilityBrushChange(ink, trace, format) {
     reason:'使用最接近的已知 Notability 曲线样式，笔尖或纹理未按源笔刷编码'};
 }
 
-function notabilityPaintBounds(ink,scale,lift) {
+function notabilityPaintBounds(ink,scale,lift,nativeText=false) {
   if(ink.shadow) return [null];
   if(ink.notabilityShape) return [paintBounds(ink),ink.notabilityShape.bounds];
   if(ink.kind==='text') {
     if(!ink.rect) return [null];
+    // Canvas PDF text is clipped to its raster rectangle. Native media and
+    // the direct PDF text fallback can paint beyond that rectangle.
+    if (!nativeText && typeof OffscreenCanvas !== 'undefined') return [paintBounds(ink)];
     // Cover both the original layout box and Notability's padded container.
     // Reflow on save can also grow the box by a line.
     const [x,y,right,bottom]=ink.rect;
@@ -923,6 +926,7 @@ export function notabilityTextFallback(item,size,{pageWidth=defaultPageWidth,all
   if (sourceFormat==='freenotes' && !hasNotabilitySafeFont(item)) return 'font-unverified';
   if (sourceFormat==='starnote' && item.starFixedText) return 'text-fixed-layout';
   if (!editableText) return;
+  if (sourceFormat==='starnote' && !hasNotabilitySafeFont(item)) return 'font-unverified';
   if (item.backgroundColor) return 'text-background';
   if (sourceFormat==='freenotes' && item.lineHeight>0 && item.text?.includes('\n')) return 'text-line-height';
   if (!allowHighlight && (item.highlightColor || item.runs?.some(run=>run.highlightColor))) return 'character-highlight';
@@ -997,18 +1001,22 @@ export async function exportNotability(model, {editableText = false, includeReco
     const planned=page.annotations.map((ink,objectIndex)=>{
       const recognitionGlyph=model.sourceFormat==='starnote' && ink.kind==='text' && ink.sourceType===48 &&
         Array.from(ink.text??'').length===1;
-      const text=Boolean(editableText && !recognitionGlyph && ink.kind==='text' && ink.text &&
-        !notabilityTextFallback(ink,page.size,{pageWidth:width,allowHighlight:model.sourceFormat==='onenote',sourceFormat:model.sourceFormat==='starnote' ? 'starnote' : undefined}));
+      const textFallback=ink.kind==='text' && ink.text && notabilityTextFallback(ink,page.size,{pageWidth:width,
+        allowHighlight:model.sourceFormat==='onenote',sourceFormat:model.sourceFormat==='starnote' ? 'starnote' : undefined,editableText});
+      const text=Boolean(editableText && !recognitionGlyph && ink.kind==='text' && ink.text && !textFallback);
       const pixels=ink.kind==='image' && (ink.opacity??1)===1 &&
         ink.rect[1]>=0 && ink.rect[1]<page.size[1] &&
         !notabilityImageAtPageBoundary(ink,page.size,pageIndex,width) && imageSize(ink.bytes);
       const outsidePage=([x,y])=>x<0 || x>page.size[0] || y<0 || y>=page.size[1];
       const nativeDash=model.sourceFormat==='note' && !ink.dashPattern && !ink.dashPhase && !ink.parallelSpacing && !ink.tapePattern &&
         ((ink.line==='dashed' && ink.notabilityDashPattern===1) || (ink.line==='dotted' && ink.notabilityDashPattern===2));
+      const patternedTapePdf=!nativeTape && model.sourceFormat==='starnote' && ink.kind==='stroke' &&
+        ink.tapePattern && ink.tapePattern!=='TAPE_FILL_STYLE_PURE_COLOR';
       const nativeInk=ink.kind==='stroke' && (ink.line==='solid' || nativeDash) && !ink.airbrush &&
         (!ink.behindContent || starUnderlay(ink)) &&
         ink.notabilityUnknownStyle===undefined &&
         (!ink.blend || ink.notabilityBlendedCurve===true || ink.highlighter===true) &&
+        !patternedTapePdf &&
         (nativeTape || !ink.tapeRect || ink.tapePattern!=='TAPE_FILL_STYLE_PURE_COLOR') &&
         !ink.points.some(outsidePage) &&
         (!ink.parallelSpacing || !displayPaths(ink).some(path=>path.points.some(outsidePage)));
@@ -1020,7 +1028,7 @@ export async function exportNotability(model, {editableText = false, includeReco
       const filledShape=ink.kind==='shape' &&
         ink.points.every(([x,y])=>x>=0 && x<=page.size[0] && y>=0 && y<page.size[1]) &&
         nativeDrawingShape(ink,scale,top,width);
-      return {ink,objectIndex,text,pixels,nativeInk,nativeDash,nativeShape,filledShape,lift,recognitionGlyph,
+      return {ink,objectIndex,text,textFallback,pixels,nativeInk,nativeDash,nativeShape,filledShape,lift,recognitionGlyph,patternedTapePdf,
         canLift:text||pixels||nativeInk||!!nativeShape||!!filledShape};
     });
     if (model.sourceFormat==='note') for (const [i,entry] of planned.entries()) {
@@ -1062,13 +1070,15 @@ export async function exportNotability(model, {editableText = false, includeReco
         i-=members.length-1;
         continue;
       }
-      const bounds=notabilityPaintBounds(ink,scale,entry.lift);
+      const bounds=entry.patternedTapePdf
+        ? [paintBounds(ink), ...tapePaths(ink).slice(1).map(mark=>paintBounds({...mark,tapeRect:undefined}))]
+        : notabilityPaintBounds(ink,scale,entry.lift,entry.text);
       // Notability displays native ink above canvas media.
       if (foreground && !ink.behindContent) foreground.add(bounds);
       entry.pdf=!entry.canLift || pdfBounds.overlaps(bounds) || (starUnderlay(ink) && foreground.overlaps(bounds)) ||
         ((entry.nativeInk||entry.nativeShape||entry.filledShape) && mediaBounds.overlaps(bounds));
       if(entry.pdf) {
-        pdfBounds.add(entry.lift ? notabilityPaintBounds(ink,scale,false) : bounds);
+        pdfBounds.add(entry.lift || entry.text ? notabilityPaintBounds(ink,scale,false) : bounds);
         // PDF's default miter limit allows sharp joins to extend up to five
         // stroke widths past the path. Native shape bounds alone miss them.
         if(ink.kind==='shape' && ink.width>0 && (ink.path || ink.points.length>2)) {
@@ -1082,7 +1092,8 @@ export async function exportNotability(model, {editableText = false, includeReco
       base.pages[n-1].annotations=planned.filter(entry=>entry.pdf).map(entry=>entry.ink);
       preparedBackgrounds.add(n);
     }
-    for(const {ink,objectIndex,text,pixels,pdf,canLift,lift,nativeDash,filledShape,recognitionGlyph,nativeShape:originalShape,group} of planned) {
+    for(const {ink,objectIndex,text,textFallback,pixels,pdf,canLift,lift,nativeDash,filledShape,recognitionGlyph,patternedTapePdf,
+      nativeShape:originalShape,group} of planned) {
       const trace={page:pageIndex+1,sourcePage:n,modelObject:objectIndex+1,sourceObjectId:ink.sourceId,
         modelKind:ink.kind,method:pdf?'pdf-background':'native-layer',targetObjects:[],appVerification:'not-tested'};
       objectEncoding.push(trace);
@@ -1092,6 +1103,7 @@ export async function exportNotability(model, {editableText = false, includeReco
         else if(ink.airbrush) trace.reason='喷枪渐变边缘保留在 PDF 底图中';
         else if(ink.behindContent) trace.reason='底层笔迹保留在 PDF 底图中，避免覆盖正文';
         else if(ink.notabilityUnknownStyle!==undefined) trace.reason='Notability 曲线样式 '+ink.notabilityUnknownStyle+' 尚无可靠语义映射，保留原视觉在 PDF 底图中';
+        else if(patternedTapePdf) trace.reason='图案胶带按原页面位置绘入 PDF 底图，避免拆成轮廓和多条装饰笔迹，无法单独揭开或擦除';
         else if(ink.blend && !ink.notabilityBlendedCurve) trace.reason='源笔迹的混合方式未有对应的原生编码，外观保留在 PDF 底图中';
         else if(!nativeTape && ink.tapeRect && ink.tapePattern==='TAPE_FILL_STYLE_PURE_COLOR') trace.reason='以 PDF 保留纯色胶带的矩形边界，无法单独揭开或擦除';
         else if(model.sourceFormat==='note' && ink.notabilityShape) trace.reason='图形数据或页面坐标已变化，原生记录无法安全复用';
@@ -1106,6 +1118,7 @@ export async function exportNotability(model, {editableText = false, includeReco
           if (recognitionGlyph) trace.reason='StarNote 手写识别单字的字形边界无法由普通文本框保留，已按原位置绘入 PDF 底图';
           else if (!editableText) trace.reason='未启用可编辑文字，文字保留在 PDF 底图中';
           else if (model.sourceFormat==='starnote' && ink.starFixedText) trace.reason='StarNote 固定布局文字按原文本框绘入 PDF 底图，无法单独编辑';
+          else if (textFallback==='font-unverified') trace.reason='Notability 字体未验证，已按源文本框绘入 PDF 底图';
           else if (ink.backgroundColor) trace.reason='原生文本框无法保留源文字底色，已合入 PDF 底图';
           else if (ink.highlightColor || ink.runs?.some(run=>run.highlightColor))
             trace.reason='原生文本框无法保留源字符高亮，已合入 PDF 底图';

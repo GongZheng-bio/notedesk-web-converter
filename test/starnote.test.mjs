@@ -2035,7 +2035,7 @@ test('StarNote recognition uses glyph color and strips device paths from font na
   assert.deepEqual(output.report.recognitionText.items.map(item=>item.method),Array(3).fill('native-recognition'));
   assert.ok(!output.report.warnings.some(message=>message.includes('转为普通文本')));
   if (typeof OffscreenCanvas!=='undefined') {
-    for (const target of ['note','freenotes']) {
+    for (const target of ['note','freenotes','goodnotes']) {
       const {report}=await convert(source,target,{editableText:true});
       assert.equal(report.readbackVerification.status,'passed');
       assert.equal(report.nativeObjects.text,0);
@@ -2043,10 +2043,11 @@ test('StarNote recognition uses glyph color and strips device paths from font na
       assert.deepEqual(report.recognitionText.items.map(item=>item.method),Array(3).fill('pdf-appearance'));
       assert.ok(report.objectEncoding.every(item=>/字形边界/.test(item.reason)));
     }
+  } else {
+    const notes=await convert(source,'goodnotes');
+    assert.equal(notes.report.recognitionText.ordinaryText,3);
+    assert.ok(notes.report.warnings.some(message=>message.includes('3 个手写识别文字对象转为普通文本')));
   }
-  const notes=await convert(source,'goodnotes');
-  assert.equal(notes.report.recognitionText.ordinaryText,3);
-  assert.ok(notes.report.warnings.some(message=>message.includes('3 个手写识别文字对象转为普通文本')));
 });
 
 test('StarNote scaled text decodes spaces and uses the local font scale only once',async()=>{
@@ -2319,10 +2320,15 @@ test('StarNote companion PDF preserves pages with unverified Notability fonts ev
       await assert.rejects(convert(source,target,{appearancePdf:new Blob([await swapped.save()]),editableText:true}),
         error=>error.report.failureObjects.some(issue=>issue.page===1 && issue.matchedSourcePage===2));
       const withoutPdf=await convert(source,target,{editableText:true});
-      assert.equal(withoutPdf.report.fontVerification.nativeTextWithUnverifiedFonts,1);
-      assert.deepEqual(withoutPdf.report.fontVerification.objects.find(o=>o.sourceObjectId==='caption').unverifiedEncodedFonts,
-        ['CustomFont-Regular']);
-      assert.equal(withoutPdf.report.nativeObjects.text,2);
+      const fonts=withoutPdf.report.fontVerification;
+      assert.equal(fonts.nativeTextWithUnverifiedFonts,0);
+      assert.equal(fonts.renderedPdfTextObjects,1);
+      assert.equal(fonts.companionPdfTextObjects,0);
+      assert.deepEqual(fonts.fallbackReasons,[{reason:'font-unverified',objects:1,fonts:['CustomFont-Regular']}]);
+      const captionRecord=fonts.objects.find(o=>o.sourceObjectId==='caption');
+      assert.equal(captionRecord.output,'pdf-background');
+      assert.deepEqual(captionRecord.encodedFonts,[]);
+      assert.equal(withoutPdf.report.nativeObjects.text,1);
     } else {
       assert.equal(enabled.report.nativeObjects.text,2);
     }

@@ -2131,6 +2131,17 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     }
     const underlay = customGrid ? isUnderlay : item => item.behindContent === true;
     const annotations = [...page.annotations.filter(underlay), ...page.annotations.filter(item => !underlay(item))];
+    const sourceTextFrames=paintBoundsIndex(page.size);
+    if (model.sourceFormat==='starnote' && editableText) {
+      for (const item of annotations) {
+        if (item.kind==='text' && item.text) sourceTextFrames.add([paintBounds({...item,glyphBounds:undefined})]);
+      }
+    }
+    function starCaption(item) {
+      const [left,top,right,bottom]=item.rect;
+      return {...item,wrappingWidth:right-left+(item.sourceType===45 ? 0 : item.fontSize*(item.sourceGroup ? .36 : .75)),
+        minFreeNotesHeight:item.sourceGroup ? bottom-top+item.fontSize*.65 : item.fontSize*1.5};
+    }
     const planned = annotations.map(item => {
       const dimensions = item.kind === 'image' ? imageSize(item.bytes) : null;
       // Native FreeNotes highlighter can paint over content regardless of archive order.
@@ -2141,8 +2152,23 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       const recognitionGlyph = model.sourceFormat==='starnote' && item.kind==='text' && item.sourceType===48 &&
         Array.from(item.text??'').length===1;
       const starTextAppearance = model.sourceFormat==='starnote' && item.kind==='text' && (!editableText || item.starFixedText);
+      const caption = model.sourceFormat==='starnote' && item.kind==='text' && item.text && starCaption(item);
+      let captionOverlaps=false;
+      if (caption && !starTextAppearance && !recognitionGlyph && !item.rotation && !item.backgroundColor &&
+          (!item.align || item.align==='left') && !/[\r\n]/.test(item.text) && !item.lineHeight) {
+        const [left,top,right,bottom]=item.rect;
+        const tallest=(item.runs??[]).reduce((max,run)=>Math.max(max,run.fontSize??0),item.fontSize);
+        const expandedRight=left+caption.wrappingWidth;
+        const expandedBottom=top+Math.max(caption.minFreeNotesHeight,tallest*1.35);
+        // Query the added bands only. The original frame is also in the index.
+        const tolerance=1e-7;
+        captionOverlaps=sourceTextFrames.overlaps([
+          ...(expandedRight>right+tolerance ? [[right+tolerance,top,expandedRight,Math.max(bottom,expandedBottom)]] : []),
+          ...(expandedBottom>bottom+tolerance ? [[left,bottom+tolerance,right,expandedBottom]] : []),
+        ]);
+      }
       const forcePdf = item.airbrush || (underlayInk && !markerCandidate(item)) || translucentStarInk || recognitionGlyph || starTextAppearance || flatMarkerLine(item) || translucentShape(item) ||
-        (vectorShapes && !customGrid && item.kind === 'shape');
+        captionOverlaps || (vectorShapes && !customGrid && item.kind === 'shape');
       let partial = null;
       if (!forcePdf && item.kind === 'shape') {
         const thinNotabilityLine = model.sourceFormat==='note' && !customGrid &&
@@ -2179,7 +2205,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       }
       const canLift = !forcePdf && (partial?.length || dimensions && (item.opacity??1)===1 ||
         (item.kind === 'text' && item.text?.length) || (item.kind === 'stroke' && (item.line === 'solid' || item.freeNotesMaskedInk)));
-      return {item,dimensions,partial,canLift,underlayInk,translucentStarInk,recognitionGlyph,starTextAppearance,fillAsInk};
+      return {item,dimensions,partial,canLift,underlayInk,translucentStarInk,recognitionGlyph,starTextAppearance,caption,captionOverlaps,fillAsInk};
     });
     // Keep editable objects unless moving them above a later PDF object
     // could change what is visible. Use the planned native width and keep
@@ -2221,7 +2247,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
     const columns=model.sourceFormat==='goodnotes' ? planned.filter(({item,pdf})=>
       !pdf && item.kind==='text' && !item.positionedLine && !item.rotation).map(({item})=>item.rect) : [];
     let previousRow;
-    for (const {item,dimensions,partial,canLift,pdf,underlayInk,translucentStarInk,recognitionGlyph,starTextAppearance,fillAsInk} of planned) {
+    for (const {item,dimensions,partial,canLift,pdf,underlayInk,translucentStarInk,recognitionGlyph,starTextAppearance,
+      caption:preparedCaption,captionOverlaps,fillAsInk} of planned) {
       sourceItem=item;
       const order = entries.length;
       trace={page:i+1,modelObject:objectIndex.get(item),sourceObjectId:item.sourceId,
@@ -2269,6 +2296,8 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
           trace.reason='StarNote 手写识别单字的字形边界无法由普通文本框保留，已按原位置绘入 PDF 底图';
         } else if (starTextAppearance) {
           trace.reason='按 StarNote 文本框的排版绘入 PDF 底图，文字无法单独编辑';
+        } else if (captionOverlaps) {
+          trace.reason='FreeNotes 扩展文本框会侵入相邻文字，已按原文本框绘入 PDF 底图';
         } else if (flatMarkerLine(item)) {
           trace.reason='半透明直线合入 PDF 底图，保留平端、线宽及叠色顺序';
         } else if (translucentShape(item)) {
@@ -2298,9 +2327,7 @@ export async function exportFreeNotes(model, {vectorShapes=false,nativeTape=fals
       }
       if (item.kind === 'text' && item.text?.length) {
         // Allow space for fallback glyphs without moving the label anchor.
-        let caption=model.sourceFormat==='starnote' ? {...item,
-          wrappingWidth:item.rect[2]-item.rect[0]+(item.sourceType===45 ? 0 : item.fontSize*(item.sourceGroup ? .36 : .75)),
-          minFreeNotesHeight:item.sourceGroup ? item.rect[3]-item.rect[1]+item.fontSize*.65 : item.fontSize*1.5} : item.pdfCid ? {...item,wrappingWidth:item.rect[2]-item.rect[0]+item.fontSize+6/scale} : item;
+        let caption=preparedCaption || (item.pdfCid ? {...item,wrappingWidth:item.rect[2]-item.rect[0]+item.fontSize+6/scale} : item);
         if(model.sourceFormat==='goodnotes' && item.positionedLine){
           // A tall heading can occupy the blank leading above the next row.
           // Reduce the single-line leading and its upward offset together:

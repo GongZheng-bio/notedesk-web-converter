@@ -118,8 +118,8 @@ function labelRow(row) {
     ? (en ? 'Optional PDF from this FreeNotes notebook with all pages in order and original text, ink, highlights and tape visible. Pages taken from the PDF keep their appearance, and their objects cannot be edited individually. Separate font assets are used only for FreeNotes to Goodnotes.'
       : '可选：同一本自由笔记导出的 PDF。请按原页序导出全部页面，保留原文字、笔迹、荧光笔和胶带。使用 PDF 保留外观的页面，页内对象不可单独编辑。单独的字体素材只用于自由笔记转 Goodnotes。')
     : row.kind==='marginpkg'
-    ? (en ? 'Optional PDF from the same MarginNote study set. Include all document pages and their annotations in order.'
-      : '可选：同一 MarginNote 学习集导出的批注 PDF，须包含全部原文页面及批注，并保持原页序和尺寸')
+    ? (en ? 'If the backup contains source markings the converter cannot restore, add the annotated PDF from the same MarginNote study set. Include every original document page with its annotations in document order. Affected pages use the PDF appearance and their markings cannot be edited individually.'
+      : '如果备份含有无法直接恢复的原文标记，请添加同一 MarginNote 学习集导出的批注 PDF，按原文档顺序包含全部原文页面及批注。受影响页面使用 PDF 外观，标记无法单独编辑。')
     : en
     ? 'Optional PDF from the same FreeNotes notebook. Export all pages in order with page backgrounds, annotations, and tape enabled.'
     : '可选：同一本自由笔记导出的 PDF。请按原页序导出全部页面，并开启包含页面背景、包含注解和保留胶带。';

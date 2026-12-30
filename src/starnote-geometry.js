@@ -1,3 +1,5 @@
+import {sampledEllipse, sampledQuadratic} from './model.js';
+
 // Source feature bytes are reusable only while every painted member is
 // unchanged. Keep the comparison independent of archive IDs and page order.
 export function starGeometryAppearance(item) {
@@ -175,10 +177,10 @@ const starPolygons=new Set(['square','rectangle','triangle','isosceles_triangle'
   'pentagon','hexagon','octagon','star']);
 export function starPrimitive(ink,transform) {
   const type=ink.sourceType===406657105?'line':ink.starGeometry;
-  if(!type || ink.opacity!==1 || ink.tapePattern || ink.widthFactors?.some(n=>n!==1)) return;
+  if(!type || ink.opacity!==1 || ink.tapePattern || ink.widthFactors?.some(n=>n!==1) ||
+      (ink.line??'solid')!=='solid' || ink.blend || ink.behindContent || ink.shadow || ink.airbrush || ink.parallelSpacing || ink.path) return;
   const p=ink.points.map(transform);
   const dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
-  const midpoint=(a,b)=>a.map((v,i)=>(v+b[i])/2);
   const orthogonal=(a,b,c)=>Math.abs((a[0]-b[0])*(c[0]-b[0])+(a[1]-b[1])*(c[1]-b[1]))<1e-5*dist(a,b)*dist(b,c);
   let kind,geometry,bounds=p;
   if((type==='line' && p.length===2) || (type==='curve' && p.length===65)) {
@@ -186,8 +188,9 @@ export function starPrimitive(ink,transform) {
     const a=p[0],b=p.at(-1);
     geometry={startPt:a,endPt:b};
     if(type==='curve') {
-      // Recover the exact quadratic handle from the t=1/2 sample.
-      const control=midpoint(a,b).map((v,i)=>2*p[32][i]-v);
+      const quadratic=sampledQuadratic(p);
+      if (!quadratic) return;
+      const [,control]=quadratic;
       geometry.controlPoint1=control;
       bounds=[a,b];
       for(const i of [0,1]) {
@@ -196,11 +199,12 @@ export function starPrimitive(ink,transform) {
       }
     }
   } else if((type==='circle'||type==='oval') && p.length===73 && dist(p[0],p[72])<1e-5) {
-    const center=midpoint(p[0],p[36]);
-    if(!orthogonal(p[0],center,p[18])) return;
+    const ellipse=sampledEllipse(p.slice(0,-1));
+    if(!ellipse) return;
+    const {center,rx,ry}=ellipse;
     const corner=(a,b)=>p[a].map((v,i)=>v+p[b][i]-center[i]);
     const corners=[corner(36,18),corner(0,18),corner(0,54),corner(36,54)];
-    kind=Math.abs(dist(center,p[0])-dist(center,p[18]))<1e-5?'circle':'ellipse';
+    kind=Math.abs(rx-ry)<1e-5?'circle':'ellipse';
     geometry={rotatedRect:{corners}};
     const radius=center.map((v,i)=>Math.hypot(p[0][i]-v,p[18][i]-v));
     bounds=[-1,1].map(sign=>center.map((v,i)=>v+sign*radius[i]));

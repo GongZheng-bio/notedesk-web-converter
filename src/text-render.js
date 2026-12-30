@@ -24,7 +24,7 @@ export function canvasTextFont(style,size) {
     (family?JSON.stringify(family)+', ':'')+'Arial, "PingFang SC", "Hiragino Sans GB", "Heiti TC", "Apple Color Emoji", sans-serif';
 }
 
-export function drawRichText(ctx,item,width,height) {
+function layoutRichText(ctx,item,width,height) {
   const baseSize=Math.min(10000,Math.max(1,item.fontSize||16));
   const characters=Array.from(item.text), runs=item.runs??[];
   const styles=[item], styled=[];
@@ -95,13 +95,24 @@ export function drawRichText(ctx,item,width,height) {
     // Even an isolated glyph may exceed the width of a narrow text box.
     ratio*=Math.max(.5,Math.min(.95,height/result.height,width/result.width));result=layout(ratio);
   }
+  return {...result,styles};
+}
+
+export function richTextLineBreaksChange(ctx,before,after,width,height,encodedWidth,encodedHeight) {
+  const lines=(item,w,h)=>layoutRichText(ctx,item,w,h).lines.map(line=>line.glyphs.map(glyph=>glyph.ch).join(''));
+  const source=lines(before,width,height), encoded=lines(after,encodedWidth,encodedHeight);
+  return source.length!==encoded.length || source.some((line,index)=>line!==encoded[index]);
+}
+
+export function drawRichText(ctx,item,width,height) {
+  const {lines,metrics,styles}=layoutRichText(ctx,item,width,height);
   ctx.textBaseline='alphabetic';ctx.textAlign='left';
   let y=0;
-  for(const line of result.lines) {
+  for(const line of lines) {
     let x=item.align==='center'?(width-line.width)/2:item.align==='right'?width-line.width:0;
     const baseline=y+(line.height-line.ascent-line.descent)/2+line.ascent;
     for(const glyph of line.glyphs) {
-      const style=styles[glyph.style], m=result.metrics[glyph.style];
+      const style=styles[glyph.style], m=metrics[glyph.style];
       if (style.highlightColor) {
         ctx.globalAlpha=1;
         ctx.fillStyle=style.highlightColor;
