@@ -608,6 +608,9 @@ export async function importNotability(files, name) {
           }
           if (saved.roundStroke===true) item.pdfRoundStroke=true;
           if (saved.buttStroke===true) item.pdfButtStroke=true;
+          if (Number.isFinite(saved.freeNotesSourceWidth) && saved.freeNotesSourceWidth>0 && saved.freeNotesSourceWidth<100000) {
+            item.freeNotesCompanionSourceWidth=saved.freeNotesSourceWidth;
+          }
         }
       }
       // Width is already in target units. Only restore PDF compositing provenance.
@@ -1089,14 +1092,18 @@ export async function exportNotability(model, {editableText = false, includeReco
           const encoded=peak*pressures[pressureStart+i]*scale;
           return Math.abs(value-encoded)>1e-8*Math.max(1,value,encoded);
         });
-        if ((widthsDiffer || ink.pdfRoundStroke || ink.pdfButtStroke) && path.points===ink.points && !reuseCurve &&
+        const sourceWidth=ink.freeNotesCompanionSourceWidth;
+        const pdfPaintMetadata=!reuseCurve && (widthsDiffer || ink.pdfRoundStroke || ink.pdfButtStroke);
+        if ((pdfPaintMetadata || sourceWidth) && path.points===ink.points &&
             curveStyle===3 && path.line==='solid' && !nativeDash && !ink.tapePattern) {
           const record=crc32(words(points.slice(pointStart),true));
           const widthRecord=crc32(words([widths.at(-1)],true),record);
           const checksum=crc32(words(pressures.slice(pressureStart),true),widthRecord);
           pdfInkWidths.add(trace.targetObjects.at(-1).targetObjectId,{scale,record:checksum,
-            ...(widthsDiffer ? {widths:originalWidths} : {}),...(ink.pdfRoundStroke ? {roundStroke:true} : {}),
-            ...(ink.pdfButtStroke ? {buttStroke:true} : {})});
+            ...(sourceWidth ? {freeNotesSourceWidth:sourceWidth} : {}),
+            ...(!reuseCurve && widthsDiffer ? {widths:originalWidths} : {}),
+            ...(!reuseCurve && ink.pdfRoundStroke ? {roundStroke:true} : {}),
+            ...(!reuseCurve && ink.pdfButtStroke ? {buttStroke:true} : {})});
         }
         if (samples) pathPlans.set(trace.targetObjects.at(-1).targetObjectId,{samples,color,opacity:alpha/255});
       }

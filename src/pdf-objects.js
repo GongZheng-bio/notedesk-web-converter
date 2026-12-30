@@ -163,7 +163,7 @@ function flattenCurve(path,a,b,c,d,depth=0) {
   flattenCurve(path,a,ab,left,center,depth+1);
   flattenCurve(path,center,right,cd,d,depth+1);
 }
-async function unpack(stream,limit) {
+export async function unpackPdfContent(stream,limit) {
   check(stream instanceof PDFRawStream && !get(stream.dict,'DecodeParms'));
   const filter=get(stream.dict,'Filter')?.toString();
   if(!filter) { check(stream.contents.length<=limit); return stream.contents; }
@@ -197,7 +197,7 @@ async function picture(obj) {
     check(size?.[0]===w && size[1]===h);
     return obj.contents;
   }
-  const rgb=await unpack(obj,3*w*h);
+  const rgb=await unpackPdfContent(obj,3*w*h);
   check(rgb.length===3*w*h);
   const rows=new Uint8Array((3*w+1)*h);
   for(let y=0;y<h;y++) rows.set(rgb.subarray(y*w*3,(y+1)*w*3),y*(3*w+1)+1);
@@ -209,7 +209,7 @@ async function picture(obj) {
 
 // Only accept a small graphics language. Any unknown command aborts the page
 // before replacing Contents. Each token's byte offset maps to the original stream.
-function* tokens(s) {
+export function* pdfContentTokens(s) {
   const token=/%[^\r\n]*|[\x00\t\n\f\r ]+|<<\s*(?:\/MCID\s+\d{1,10}|\/ActualText\s*(?:<[0-9a-fA-F\s]{0,8192}>|\((?:[^()\\]|\\[\s\S]){0,8192}\)))\s*>>|<([0-9a-fA-F\s]*)>|\((?:[^()\\]|\\[()\\])*\)|\[(?:<[0-9a-fA-F\s]{0,8192}>|\((?:[^()\\]|\\[\s\S]){0,8192}\)|[\s0-9.+-]){0,16384}\]|\/?[a-zA-Z0-9_.+*-]+/y;
   let pos=0,count=0;
   while(pos<s.length) {
@@ -265,7 +265,7 @@ async function pdfFontName(font,descendant) {
   const descriptor=get(descendant,'FontDescriptor');
   const stream=get(descriptor,'FontFile2');
   if(stream) {
-    const embedded=await unpack(stream,16*1024*1024);
+    const embedded=await unpackPdfContent(stream,16*1024*1024);
     const actual=sfntPostScriptName(embedded);
     if(actual) return actual;
   }
@@ -274,7 +274,7 @@ async function pdfFontName(font,descendant) {
 }
 async function cidMetrics(font) {
   check(String(get(font,'Encoding'))==='/Identity-H');
-  const cmap=new TextDecoder().decode(await unpack(get(font,'ToUnicode'),2**20));
+  const cmap=new TextDecoder().decode(await unpackPdfContent(get(font,'ToUnicode'),2**20));
   const chars=new Map(), charFonts=new Map(), widths=new Map(), cidFonts=new Map();
   let budget=65536;
   for(const [,kind,body] of cmap.matchAll(/beginbf(char|range)([\s\S]*?)endbf\1/g)) {
@@ -318,7 +318,7 @@ async function lift(pdf,page,cache,contentInk) {
   const contents=page.node.Contents(),parts=[];
   let limit=8*1024*1024;
   for(const ref of contents?.asArray?.()??[contents]) {
-    const bytes=await unpack(pdf.context.lookup(ref),limit);
+    const bytes=await unpackPdfContent(pdf.context.lookup(ref),limit);
     limit-=bytes.length+1;
     parts.push(bytes,Uint8Array.of(10));
   }
@@ -413,7 +413,7 @@ async function lift(pdf,page,cache,contentInk) {
       pathBounds[3]=Math.max(pathBounds[3],y);
     }
   };
-  for(const {value:op,start:at,end} of tokens(commands)) {
+  for(const {value:op,start:at,end} of pdfContentTokens(commands)) {
     if(typeof op!=='string'||op.startsWith('/')||op.startsWith('[')) {
       if(!args.length) start=at;
       check(args.length<6); args.push(op); continue;

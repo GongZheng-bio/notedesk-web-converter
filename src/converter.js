@@ -1529,6 +1529,10 @@ async function runConversion(file,target,options,state) {
   }
   if(source==='onenote' && model.sections) state.sections=model.sections;
   model.sourceFormat ??= source;
+  if (source==='freenotes' && target==='note' && model.appearancePages?.length) {
+    const {restoreFreeNotesCompanionInk}=await import('./freenotes-companion-ink.js');
+    await restoreFreeNotesCompanionInk(model);
+  }
   if (source==='onenote') {
     state.oneNoteExportAnalysis=analyzeOneNoteExport(model);
     // Notebook exporters already preserve PDF paper separately from editable objects.
@@ -1862,7 +1866,16 @@ async function runConversion(file,target,options,state) {
   for (const entry of model.pdfInkFallbacks??[]) warnings.push('第 '+entry.page+' 页 · '+entry.paths+' 条：'+entry.reason);
   if (omittedRecordings) warnings.push(omittedRecordings+' 段录音未随笔记导出');
   if (pendingAttachments.length) warnings.push(pendingAttachments.length+' 项附件未随笔记导出');
-  const widthChanges=output.widthChanges??[];
+  const sourceObjectFor=(page,object)=>{
+    const sourcePage=model.pageOrder[page-1];
+    const item=model.pages[sourcePage-1]?.annotations[object-1];
+    const sourceItems=sourceAnnotations.get(sourcePage);
+    const original=model.appearanceRetainedSources?.get(item)??item;
+    const index=sourceItems?.indexOf(original)??-1;
+    return index<0 ? object : index+1;
+  };
+  const remapChange=change=>({...change,object:sourceObjectFor(change.page,change.object)});
+  const widthChanges=(output.widthChanges??[]).map(remapChange);
   const restoredPdfInkWidths=target==='pdf' ?
     model.pageOrder.flatMap((sourcePage,index)=>model.pages[sourcePage-1].annotations.flatMap((ink,object)=>
       ink.originalPdfInkWidths ? [{page:index+1,sourcePage,object:object+1,sourceObjectId:ink.sourceId,
@@ -1870,15 +1883,15 @@ async function runConversion(file,target,options,state) {
         after:ink.originalPdfInkWidths}] : [])) : [];
   state.widthChanges=widthChanges;
   state.adjustedStrokeObjects=new Set(widthChanges.map(({page,object})=>page+'/'+object)).size;
-  state.brushChanges=output.brushChanges??[];
+  state.brushChanges=(output.brushChanges??[]).map(remapChange);
   state.brushMappingObjects=output.brushChanges
     ? new Set(state.brushChanges.map(({page,object})=>page+'/'+object)).size : null;
   state.fontSubstitutions=output.fontSubstitutions??null;
   const countWidthObjects=changes=>new Set(changes.map(({page,object})=>page+'/'+object)).size;
   const visibilityChanges=widthChanges.filter(change=>change.visibilityAdjustedSamples?.length);
   state.visibilityAdjustedStrokeObjects=countWidthObjects(visibilityChanges);
-  const widthQuantization=output.widthQuantization??[];
-  const brushChanges=output.brushChanges??[];
+  const widthQuantization=(output.widthQuantization??[]).map(remapChange);
+  const brushChanges=state.brushChanges;
   const backgroundTrace=(page,sourcePage)=>traceModel.pages[sourcePage-1].annotations.map((item,object)=>({
     page,sourcePage,modelObject:object+1,sourceObjectId:item.sourceId,
     modelKind:item.kind,targetObjects:[],method:'pdf-background',appVerification:'not-tested',
@@ -1946,7 +1959,10 @@ async function runConversion(file,target,options,state) {
   state.encodedObjects=encodedObjects;
   state.partlyFlattenedObjects=partlyFlattenedObjects;
   state.pdfBackgroundObjects=flattened;
-  state.approximateObjects=output.approximateObjects??null;
+  const restoredCompanionInk=new Map((appearancePages??[]).flatMap(({page,restoredInk})=>
+    (restoredInk??[]).map(item=>[page+'/'+item.modelObject,item])));
+  state.approximateObjects=restoredCompanionInk.size
+    ? (output.approximateObjects??0)+restoredCompanionInk.size : output.approximateObjects??null;
   state.modelObjects={...modelObjects,total};
   state.objectEncoding=objectEncoding;
   state.widthQuantization=widthQuantization;
@@ -2024,19 +2040,22 @@ async function runConversion(file,target,options,state) {
   },{sourceObjectsWithNativeRecords:0,sourceObjectsSplitIntoNativeRecords:0,sourceObjectsWithChangedRecordType:0});
   const documentedObjectEncoding=objectEncoding?.map(trace=>{
     const fidelityGrade='U';
+    const sourcePage=trace.sourcePage??model.pageOrder[trace.page-1];
+    const visualEvidence=restoredCompanionInk.get(sourcePage+'/'+trace.modelObject);
     const conversionMethod=isInPdfBackground(trace) ? 'pdf-visual-background' :
       isPartlyInPdfBackground(trace) ? 'native-card-with-pdf-background' : 'native-archive-object';
     const archiveReadback=trace.targetObjects?.length ? 'native-records-matched' :
       trace.method==='native-shape-component' ? 'native-parent-record-matched' :
       isInPdfBackground(trace) && target!=='pdf' ? 'pdf-background-reference-matched' :
         target==='pdf' && isInPdfBackground(trace) ? 'pdf-page-structure-only' : 'not-individually-checked';
-    const annotation=traceModel.pages[(trace.sourcePage??model.pageOrder[trace.page-1])-1]?.annotations[(trace.modelObject??trace.object)-1];
+    const annotation=traceModel.pages[sourcePage-1]?.annotations[(trace.modelObject??trace.object)-1];
     const erasureFragment=annotation?.erasureFragment && {
       sourceObjectId:annotation.erasedFromSourceObjectId??null,
       index:annotation.erasureFragment,count:annotation.erasureFragmentCount,
     };
     return {...trace,...(erasureFragment ? {erasureFragment} : {}),
-      fidelityGrade,conversionMethod,archiveReadback,visualComparison:'not-compared',
+      fidelityGrade,conversionMethod,archiveReadback,
+      visualComparison:visualEvidence ? 'companion-pdf-render-compared' : 'not-compared',
       targetAppVerification:'not-tested',editing:{select:'not-tested',move:'not-tested',erase:'not-tested',continueEditing:'not-tested'}};
   })??null;
   if (state.erasureRecovery && documentedObjectEncoding) {
@@ -2136,7 +2155,8 @@ async function runConversion(file,target,options,state) {
     ...(appearancePages ? {appearancePages,companionPdfVerification:{
       sourcePageOrder:pageOrderEvidence.length
         ? (uncheckedPageOrder.length ? 'partially-matched' : 'all-replacement-pages-matched') : 'not-confirmed',
-      sourceObjectAppearance:'not-compared',
+      sourceObjectAppearance:restoredCompanionInk.size ? 'partial-render-comparison' : 'not-compared',
+      ...(restoredCompanionInk.size ? {comparedObjects:restoredCompanionInk.size} : {}),
       replacementPages:appearancePages.map(({page})=>page),
       ...(['marginpkg','freenotes','goodnotes'].includes(source) ? {
         pageOrderEvidence,uncheckedPageOrder,

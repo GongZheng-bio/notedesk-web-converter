@@ -7259,3 +7259,53 @@ test('unrecognized Notability dash records require source appearance and keep ot
     if (record) assert.equal(pages[1].annotations[0].color,pen.color);
   }
 });
+
+test('FreeNotes companion restores only independently removable solid geometry to Notability',async t=>{
+  if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+  const size=[300,400];
+  const caption={kind:'text',text:'Keep this text',fontKey:'Unknown FreeNotes font',fontSize:14,rect:[20,20,160,48]};
+  const lines=[70,110,150].map(y=>({...stroke([[30,y],[130,y]],[2.5,2.5],'#000000',1),
+    freeNotesStraightGeometry:true}));
+  const source=await exportFreeNotes({...documentModel('Separate PDF ink',[sheet(size,null,[caption,...lines])]),sourceFormat:'freenotes'});
+  const input=new File([source.bytes],'Separate PDF ink.freenotes');
+  const pdf=await PDFDocument.create(), page=pdf.addPage(size);
+  page.drawText(caption.text,{x:20,y:365,size:14});
+  // Each capsule is a single fill. The second is duplicated and a later
+  // opaque mark hides the middle of the third.
+  const capsule=y=>{
+    const top=y+.5,bottom=y-.5;
+    return '30 '+top+' m 80 '+top+' l 130 '+top+' l 130.276 '+top+' 130.5 '+(y+.276)+' 130.5 '+y+
+      ' c 130.5 '+(y-.276)+' 130.276 '+bottom+' 130 '+bottom+' c 80 '+bottom+' l 30 '+bottom+
+      ' l 29.724 '+bottom+' 29.5 '+(y-.276)+' 29.5 '+y+' c 29.5 '+(y+.276)+' 29.724 '+top+' 30 '+top+' c h f';
+  };
+  const context=pdf.context;
+  const form=context.register(context.flateStream('0 g '+[330,290,290,250].map(capsule).join('\n')+
+    '\n1 g 60 247 45 6 re f',{Type:'XObject',Subtype:'Form',BBox:[0,0,...size],Resources:{}}));
+  const xObjectName=page.node.newXObject('Artwork',form);
+  const contents=context.register(context.flateStream('q '+xObjectName+' Do Q'));
+  page.node.addContentStream(contents);
+  const reference=await pdf.save();
+  const {bytes,report}=await convert(input,'note',{appearancePdf:new Blob([reference])});
+  const back=await importNotability(await unzip(bytes),'Separate PDF ink');
+  assert.equal(back.pages.length,1);
+  assert.deepEqual(back.pages[0].size,size);
+  const [ink]=back.pages[0].annotations;
+  assert.equal(back.pages[0].annotations.length,1);
+  assert.ok(Math.abs(ink.width-1)<1e-6);
+  assert.ok(Math.abs(ink.freeNotesCompanionSourceWidth-2.5)<1e-6);
+  assert.ok(Math.abs(ink.points[0][1]-70)<1e-5);
+  const [restored]=report.appearancePages[0].restoredInk;
+  assert.equal(restored.geometry,'line');
+  assert.equal(restored.appVerification,'not-tested');
+  assert.equal(restored.inkCorePixelsWithoutVisibleRemoval,0);
+  assert.equal(report.pdfBackgroundObjects,3);
+  assert.equal(report.approximateObjects,1);
+  assert.equal(report.widthChanges[0].object,restored.modelObject);
+  assert.equal(report.widthChanges[0].sourceObjectId,restored.sourceObjectId);
+  assert.ok(Math.abs(report.widthChanges[0].before[0]-2.5)<1e-6);
+  assert.ok(Math.abs(report.widthChanges[0].after[0]-1)<1e-6);
+  assert.equal(report.readbackVerification.matchedStrokeRecords,1);
+  assert.equal(report.objectTraceCoverage.status,'complete');
+  assert.equal(report.objectEncoding.find(item=>item.modelObject===restored.modelObject).visualComparison,
+    'companion-pdf-render-compared');
+});

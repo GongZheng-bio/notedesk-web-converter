@@ -430,3 +430,60 @@ class MarginCanvasFactory {
   reset({canvas},width,height) { canvas.width=width; canvas.height=height; }
   destroy(surface) { this.reset(surface,0,0); surface.canvas=surface.context=null; }
 }
+
+export async function compareCompanionInk(source, index, paper, recomposed, inkOnly, candidates) {
+  const scale=8;
+  const regions=candidates.map(({fill:{bounds}})=>{
+    const [left,top,right,bottom]=bounds;
+    const x=Math.floor((left-1)*scale),y=Math.floor((top-1)*scale);
+    const width=Math.ceil((right+1)*scale)-x,height=Math.ceil((bottom+1)*scale)-y;
+    return width*height<=4_000_000 ? {x,y,width,height} : null;
+  });
+  if (regions.reduce((sum,region)=>sum+(region?.width*region?.height||0),0)>8_000_000) return [];
+  const render=(bytes,pageIndex,background)=>withPdf(bytes,async pdf=>{
+    const page=await pdf.getPage(pageIndex+1),viewport=page.getViewport({scale});
+    try {
+      const pixels=[];
+      for (const region of regions) {
+        if (!region) { pixels.push(null); continue; }
+        const {x,y,width,height}=region;
+        const canvas=new OffscreenCanvas(width,height), context=canvas.getContext('2d');
+        try {
+          await page.render({canvas:context.canvas,canvasContext:context,viewport,background,
+            transform:[1,0,0,1,-x,-y]}).promise;
+          pixels.push(context.getImageData(0,0,width,height).data);
+        } finally {
+          canvas.width=canvas.height=0;
+        }
+      }
+      return pixels;
+    } finally { page.cleanup(); }
+  },true);
+  const original=await render(source,index);
+  const removed=await render(paper,0);
+  const restored=await render(recomposed,0);
+  const mask=await render(inkOnly,0,'rgba(0,0,0,0)');
+  return regions.map((region,index)=>{
+    if (!region) return null;
+    const a=original[index], b=removed[index], c=restored[index];
+    let removal=0, residual=0, significant=0, introduced=0, covered=0, stillPainted=0, outsideInk=0;
+    for (let i=0;i<a.length;i+=4) {
+      const difference=Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2]));
+      const error=Math.max(Math.abs(a[i]-c[i]),Math.abs(a[i+1]-c[i+1]),Math.abs(a[i+2]-c[i+2]));
+      removal+=difference;
+      residual+=error;
+      if (difference>=48) significant++;
+      if (difference<12 && error>=48) introduced++;
+      if (mask[index][i+3]>=224) {
+        covered++;
+        if (difference<48) stillPainted++;
+      }
+      if (mask[index][i+3]===0 && difference>=48) outsideInk++;
+    }
+    return significant>=16 && covered>=16 && residual<=removal*.10 && introduced<=significant*.025 &&
+      stillPainted<=covered*.025 && outsideInk<=significant*.025 ? {
+      renderScale:scale,removedInkPixelDifference:removal,recomposedPixelDifference:residual,
+      inkCorePixels:covered,inkCorePixelsWithoutVisibleRemoval:stillPainted,
+    } : null;
+  });
+}
