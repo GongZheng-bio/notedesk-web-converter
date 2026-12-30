@@ -1522,8 +1522,14 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
         throw Error('提供的 PDF 对应页与原底图相同');
       }
       if (isBlankPdfContent(reference)) throw Error('提供的 PDF 对应页没有绘制内容');
-      const renderPaper=original??(model.sourceFormat==='goodnotes' ? page.paper : null);
-      if (renderPaper?.originalBytes && (original || !foldedAnnotationCount) && (expand || !page.marginNoteGaps?.length)) {
+      const isNotability=model.sourceFormat==='note';
+      let renderPaper=original??(['goodnotes','note'].includes(model.sourceFormat) ? page.paper : null);
+      if (isNotability && !page.paper && typeof OffscreenCanvas!=='undefined' &&
+          !page.paperTemplate && !page.paperBackgroundColor && !page.backgroundImages?.length) {
+        const blankPaper=await makePdf(documentModel('',[sheet(size)]));
+        renderPaper={originalBytes:blankPaper,index:0};
+      }
+      if (renderPaper?.originalBytes && (original || isNotability || !foldedAnnotationCount) && (expand || !page.marginNoteGaps?.length)) {
         renderChecks.push({number,paper:renderPaper,foldedAnnotationCount});
       }
       let retained=0;
@@ -1575,18 +1581,39 @@ async function preserveAppearancePages(model, file, issues, type, {parsedObjects
   }
   if (referenceBytes && renderChecks.length && typeof OffscreenCanvas!=='undefined') {
     let unchanged;
+    const regionDifferences=new Map();
+    for (const check of renderChecks) {
+      check.curveRegions=(byPage.get(check.number)??[]).flatMap(issue=>{
+        if (!issue.curveBoundsPt) return [];
+        const regions=[{curve:issue.curve,bounds:issue.curveBoundsPt,location:'所在区域'}];
+        if (issue.curveAnchorBoundsPt) regions.push({curve:issue.curve,bounds:issue.curveAnchorBoundsPt,location:'已知宽度的采样点附近'});
+        return regions;
+      });
+      check.regions=check.curveRegions.map(region=>region.bounds);
+    }
     try {
       const {unchangedCompanionPages}=await import('./margin-paper-match.js');
       // PDF.js ignores annotation objects in this comparison. Render the
       // folded pages from the same PDF that the exporter will actually use.
       const renderedBytes=renderChecks.some(entry=>entry.foldedAnnotationCount)
         ? await pdf.save() : referenceBytes;
-      unchanged=await unchangedCompanionPages(renderedBytes,renderChecks,{allowGoodNotesScale:model.sourceFormat==='goodnotes'});
+      unchanged=await unchangedCompanionPages(renderedBytes,renderChecks,{allowGoodNotesScale:model.sourceFormat==='goodnotes',regionDifferences});
     } catch {
       // Structural checks still apply when a PDF cannot be rendered for comparison.
     }
     for (const page of unchanged??[]) {
       marginPageErrors.push(objectFailure(page,type,'提供的 PDF 对应页渲染后与原底图相同，未发现可见标记'));
+    }
+    if (unchanged) for (const {number,curveRegions} of renderChecks) {
+      if (unchanged.has(number)) continue;
+      const differences=regionDifferences.get(number);
+      const reported=new Set();
+      for (const [index,{curve,location}] of curveRegions.entries()) {
+        if (differences?.[index]===false && !reported.has(curve)) {
+          reported.add(curve);
+          marginPageErrors.push(objectFailure(number,type,'第 '+curve+' 条笔迹'+location+'渲染后与原底图相同，未发现可见标记'));
+        }
+      }
     }
   }
   if (marginPageErrors.length) {
@@ -1683,7 +1710,15 @@ async function runConversion(file,target,options,state) {
     } else if (source==='starnote') {
       model=await importStarNote(archive,name,{collectObjectFailures:true,collectPaperFailures:!!options?.appearancePdf});
     } else if (source==='note') {
-      model=await importNotability(archive,name,{collectGroupFailures:!!options?.appearancePdf,keepCurveControls:sameFormat});
+      try {
+        model=await importNotability(archive,name,{collectGroupFailures:!!options?.appearancePdf,
+          collectCurveFailures:!!options?.appearancePdf,keepCurveControls:sameFormat});
+      } catch (error) {
+        const issue=error.objectIssue;
+        if (options?.appearancePdf || issue?.type!=='Notability 笔迹宽度') throw error;
+        const recovery='请在该文件下添加同一本 Notability 笔记导出的配套 PDF，包含全部页面和批注，再重试';
+        throw Object.assign(objectFailure(issue.page,issue.type,issue.reason+'。'+recovery),{objectIssues:[issue]});
+      }
     } else if (source==='marginpkg') {
       model=await importMarginNote(archive,name,{linkedPdf:true,retainFlattenedCards:sameFormat,
         editable:options?.editablePdf===true && supportsPdfObjectExtraction(source,target),
@@ -1831,10 +1866,11 @@ async function runConversion(file,target,options,state) {
       }
     }
   }
+  const notabilityCurveFailures=model.notabilityCurveFailures??[];
   if (model.notabilityGroupFailures?.length) {
     // The unreadable child may be on a different page from the rest of its
     // group. Never infer its location from the first successfully read child.
-    const failures=model.notabilityGroupFailures;
+    const failures=[...model.notabilityGroupFailures,...notabilityCurveFailures];
     const issues=model.pages.map((_,index)=>({page:index+1,type:'Notability 笔迹组',
       reason:'笔迹组未能完整解析，使用整本配套 PDF 保留外观',objectCountKnown:false}));
     try {
@@ -1847,8 +1883,8 @@ async function runConversion(file,target,options,state) {
     state.appearancePages=model.appearancePages;
     state.unconvertibleObjects=failures.length;
     model.warnings.push('Notability 笔迹组不完整，已使用整本配套 PDF，页内对象不可单独编辑');
-  } else if(source==='note' && target!=='note') {
-    const unresolvedStyles=model.pages.flatMap((page,index)=>page.annotations.flatMap(item=>{
+  } else if(source==='note') {
+    const unresolvedStyles=target==='note' ? [] : model.pages.flatMap((page,index)=>page.annotations.flatMap(item=>{
       if(item.kind==='stroke' && item.notabilityUnknownStyle!==undefined) return [{
         page:index+1,type:'Notability 笔迹样式 '+item.notabilityUnknownStyle,
         ...(item.sourceId?{sourceObjectId:item.sourceId}:{}),
@@ -1864,17 +1900,18 @@ async function runConversion(file,target,options,state) {
       }];
       return [];
     }));
-    if (unresolvedStyles.length) {
-      state.unconvertibleObjects=unresolvedStyles.length;
-      const {page,type,reason}=unresolvedStyles[0];
+    const issues=[...notabilityCurveFailures,...unresolvedStyles.map(issue=>({...issue,alreadyCounted:true}))];
+    if (issues.length) {
+      state.unconvertibleObjects=issues.length;
+      const {page,type,reason}=issues[0];
       if (!options?.appearancePdf) {
         throw Object.assign(objectFailure(page,type,reason+'。请添加同一本 Notability 笔记导出的配套 PDF'),
-          {objectIssues:unresolvedStyles});
+          {objectIssues:issues});
       }
       try {
-        await preserveAppearancePages(model,options.appearancePdf,unresolvedStyles,'Notability 配套 PDF',{parsedObjects:true});
+        await preserveAppearancePages(model,options.appearancePdf,issues,'Notability 配套 PDF');
       } catch (error) {
-        error.objectIssues=[...unresolvedStyles,...(error.objectIssue ? [error.objectIssue] : [])];
+        error.objectIssues=[...issues,...(error.objectIssue ? [error.objectIssue] : [])];
         throw error;
       }
       state.appearancePages=model.appearancePages;
@@ -2410,7 +2447,7 @@ async function runConversion(file,target,options,state) {
     ...(model.pdfInkFallbacks?.length ? {pdfInkFallbacks:model.pdfInkFallbacks} : {}),
     ...(model.pdfContentFallbacks?.length ? {pdfContentFallbacks:model.pdfContentFallbacks} : {}),
     pdfLayerObjects:flattened,
-    unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:model.notabilityGroupFailures??[],widthUnit:'page-pt',widthChanges:widthChangesWithOutput,widthQuantization,
+    unidentifiedObjects:state.unidentifiedObjects??null,failureObjects:[...(model.notabilityGroupFailures??[]),...notabilityCurveFailures],widthUnit:'page-pt',widthChanges:widthChangesWithOutput,widthQuantization,
     adjustedStrokeObjects:countWidthObjects(widthChanges),
     widthChangeOutput,
     ...(equalizedMinimumWidths.length ? {equalizedMinimumWidths} : {}),

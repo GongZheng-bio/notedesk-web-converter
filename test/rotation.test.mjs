@@ -46,13 +46,22 @@ for(const [paper,size] of [['letter',[792,612]],['a4',[841.89,595.28]],['legal',
     const archive=readPlist(files.get('横向/Session.plist'),{preserveReals:true});
     const ref=id=>archive.$objects[id.index];
     const session=ref(archive.$top.$0), rich=ref(session.richText);
-    const attributes=ref(ref(session.NBNoteTakingSessionDocumentPaperLayoutModelKey).documentPaperAttributes);
+    const paperLayout=ref(session.NBNoteTakingSessionDocumentPaperLayoutModelKey);
+    const attributes=ref(paperLayout.documentPaperAttributes);
     const add=value=>{archive.$objects.push(value);return new UID(archive.$objects.length-1);};
     attributes.paperOrientation=add('landscape');attributes.paperSize=add(paper);
     // Remove PDF layout references to exercise native paper orientation.
-    for(const id of ref(rich.pageLayoutArray)['NS.objects']) {
-      const entry=ref(id); entry['NS.keys']=[];entry['NS.objects']=[];
+    for (const layout of [rich,paperLayout]) {
+      for (const id of ref(layout.pageLayoutArray)['NS.objects']) {
+        const entry=ref(id);
+        const pairs=entry['NS.keys'].map((key,index)=>[key,entry['NS.objects'][index]])
+          .filter(([key])=>!ref(key).startsWith('kPageLayoutPDF'));
+        entry['NS.keys']=pairs.map(([key])=>key);
+        entry['NS.objects']=pairs.map(([,value])=>value);
+      }
     }
+    ref(rich.pdfFiles)['NS.objects']=[];
+    for (const path of files.keys()) if (path.startsWith('横向/PDFs/')) files.delete(path);
     files.set('横向/Session.plist',writePlist(archive));
     const model=await importNotability(files,'横向');
     assert.equal(model.pages.length,2);

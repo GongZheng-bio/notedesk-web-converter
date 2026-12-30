@@ -5,7 +5,7 @@ import {imageSize} from './image-size.js';
 import {frame, keyedValues} from './objects.js';
 import {concat, crc32, zipCompact} from './archive.js';
 import {PlistObjectTable, readPlist, writePlist, PlistReal, UID} from './plist.js';
-import {objectFailure,recordInkChange,displayPaths,documentModel,sheet,stroke,hexColor,starUnderlayMarker,paintBounds,paintBoundsIndex} from './model.js';
+import {objectFailure,recordInkChange,displayPaths,documentModel,sheet,stroke,hexColor,starUnderlayMarker,paintBounds,paintBoundsIndex,mayOverlap} from './model.js';
 import {readNotabilitySession} from './note-kind.js';
 import {makePdfWithLinkReport, readPdf, pageSize, originalPdfForPages, sameBytes} from './pdf.js';
 import {uuid, empty} from './wire.js';
@@ -205,7 +205,7 @@ function appendCurve(samples,diameters,a,b,c,d,leftWidth,rightWidth,depth=0) {
   appendCurve(samples,diameters,center,right,cd,d,diameter,rightWidth,depth+1);
 }
 
-export async function importNotability(files, name, {collectGroupFailures=false,keepCurveControls=false}={}) {
+export async function importNotability(files, name, {collectGroupFailures=false,collectCurveFailures=false,keepCurveControls=false}={}) {
   const keys = [...files.keys()].filter(path => !path.startsWith('__MACOSX/') && /(^|\/)session\.plist$/i.test(path));
   if(keys.length!==1) throw Error('Notability 会话文件缺失或重复');
   const key=keys[0], root=key.slice(0,-'session.plist'.length);
@@ -342,28 +342,40 @@ export async function importNotability(files, name, {collectGroupFailures=false,
   if(!(width>=100&&width<=10000)) throw Error('Notability 页面尺寸无效');
   const richLayout=array(rich.pageLayoutArray);
   const paperLayout=array(paperModel.pageLayoutArray);
-  const pdfName=entry=>get(entry,'kPageLayoutPDFFileNameKey') ||
-    get(get(entry,'kPageLayoutPDFFileKey'),'pdfFileName');
+  const directPdfName=entry=>get(entry,'kPageLayoutPDFFileNameKey');
+  const referencedPdfName=entry=>get(get(entry,'kPageLayoutPDFFileKey'),'pdfFileName');
+  const pdfName=entry=>directPdfName(entry) || referencedPdfName(entry);
+  for (const layout of [richLayout,paperLayout]) {
+    for (const [index,entry] of layout.entries()) {
+      const direct=directPdfName(entry), embedded=referencedPdfName(entry);
+      if (direct && embedded && direct!==embedded) {
+        throw objectFailure(index+1,'Notability PDF 底图','同一页的两条 PDF 底图引用存在文件名冲突');
+      }
+    }
+  }
   const pdfPage=entry=>get(entry,'kPageLayoutPDFPageNumberKey');
+  const pageNumber=entry=>get(entry,'kPageLayoutDocumentPageNumberKey');
   // Native blank pages use NSNotFound (Int64.max) as their PDF page number.
   const refersToPdf=entry=>pdfName(entry) || get(entry,'kPageLayoutPDFFileKey') ||
     (pdfPage(entry)>0 && pdfPage(entry)!==Number(9223372036854775807n));
   let layout=richLayout.length ? richLayout : paperLayout;
-  if (richLayout.length && paperLayout.some(pdfName) &&
-      (richLayout.some(pdfName) || paperLayout.length>richLayout.length)) {
-    const pageNumber=entry=>get(entry,'kPageLayoutDocumentPageNumberKey');
+  let canUsePaperNames=false;
+  if (richLayout.length && paperLayout.length &&
+      (richLayout.some(refersToPdf) || paperLayout.some(refersToPdf))) {
     const mismatch=richLayout.findIndex((entry,index)=>{
       const other=paperLayout[index];
       if (!other) return false;
       const name=pdfName(entry), otherName=pdfName(other);
       return pageNumber(entry)!==index+1 || pageNumber(other)!==index+1 ||
         Boolean(refersToPdf(entry))!==Boolean(refersToPdf(other)) ||
-        (name && otherName && (name!==otherName || pdfPage(entry)!==pdfPage(other)));
+        (refersToPdf(entry) && pdfPage(entry)!==pdfPage(other)) ||
+        (name && otherName && name!==otherName);
     });
     if (mismatch!==-1 || !paperLayout.every((entry,index)=>pageNumber(entry)===index+1)) {
       throw objectFailure(mismatch===-1 ? null : mismatch+1,'Notability 页面布局',
         '笔记的两套 PDF 页面布局不一致，无法确定底图页序');
     }
+    canUsePaperNames=true;
     // The longer layout extends the shared ordered prefix. Keep the richer rows there.
     if (paperLayout.length>richLayout.length) layout=[...richLayout,...paperLayout.slice(richLayout.length)];
   }
@@ -373,10 +385,21 @@ export async function importNotability(files, name, {collectGroupFailures=false,
     throw objectFailure(null,'Notability 页面布局','笔记含有 PDF 底图，但缺少页面布局，无法确定底图页序');
   }
   if(layout.length>3000) throw Error('Notability 页数超过限制');
-  const pdfLayout=layout.some(pdfName);
+  if (layout.some(refersToPdf)) {
+    const mismatch=layout.findIndex((entry,index)=>{
+      const number=pageNumber(entry);
+      return number!=null && number!==index+1;
+    });
+    if (mismatch!==-1) {
+      throw objectFailure(mismatch+1,'Notability 页面布局',
+        '文档页码 '+pageNumber(layout[mismatch])+' 与页面记录顺序不一致，无法确定 PDF 底图页序');
+    }
+  }
+  const resolvedPdfName=(entry,index)=>pdfName(entry) || (canUsePaperNames && pdfName(paperLayout[index]));
+  const pdfLayout=layout.some(resolvedPdfName);
   const makeBlank=()=>sheet(pages.at(-1)?.size??blankSize);
-  for(const entry of layout) {
-    const file=pdfName(entry);
+  for(const [index,entry] of layout.entries()) {
+    const file=resolvedPdfName(entry,index);
     const pdfPageNumber=pdfPage(entry);
     if (!file && refersToPdf(entry)) {
       throw objectFailure(pages.length+1,'Notability PDF 底图','页面引用了 PDF，但缺少可读取的底图文件名');
@@ -440,7 +463,8 @@ export async function importNotability(files, name, {collectGroupFailures=false,
     const y=i*height/36,{page,scale,top}=metrics(y);
     pages[page].annotations.push({...textLayout,text,fontSize:16*scale,rect:frame(24*scale,(y-top)*scale,(width-48)*scale,height/36*scale)});
   }
-  const inkGroups=[], activeGroups=[], groupFailures=[];
+  const inkGroups=[], activeGroups=[], groupFailures=[], curveFailures=[];
+  const curveAnchors=[];
   let inkCount=0;
   function appendInk(page,item) {
     pages[page].annotations.push(item);
@@ -624,6 +648,7 @@ export async function importNotability(files, name, {collectGroupFailures=false,
     const bytes=k=>resolve(ink[k])??empty;
     const data=k=>{const raw=bytes(k);return new DataView(raw.buffer,raw.byteOffset,raw.byteLength);};
     const lengths=data('curvesnumpoints'), points=data('curvespoints'), widths=data('curveswidth'), weights=data('curvesfractionalwidths');
+    const hasPressureSamples=weights.byteLength>0 || resolve(ink.numfractionalwidths)>0;
     const colors=bytes('curvescolors'), styles=bytes('curvesstyles');
     const ids=bytes('curveUUIDs');
     let at=0, pressure=0, order=0;
@@ -637,7 +662,7 @@ export async function importNotability(files, name, {collectGroupFailures=false,
       const base=widths.getFloat32(i*4,true);
       const firstPoint=at, firstPressure=pressure;
       const point=n=>{
-        const p=mapped([points.getFloat32((at+n)*8,true),points.getFloat32((at+n)*8+4,true)]);
+        const p=mapped([points.getFloat32((firstPoint+n)*8,true),points.getFloat32((firstPoint+n)*8+4,true)]);
         if (!p.every(v=>Number.isFinite(v)&&Math.abs(v)<1e9)) throw Error('Notability 笔迹坐标无效');
         return p;
       };
@@ -655,6 +680,47 @@ export async function importNotability(files, name, {collectGroupFailures=false,
       at+=count;
       const y=(low+high)/2;
       const {page,scale,top}=metrics(y);
+      if (hasPressureSamples && pressure*4>weights.byteLength) {
+        const failure=objectFailure(page+1,'Notability 笔迹宽度','第 '+(i+1)+' 条曲线缺少逐点宽度采样，无法恢复原始线宽');
+        if (!collectCurveFailures || depth>0) throw failure;
+        const idsMatch=ids instanceof Uint8Array && ids.length===lengths.byteLength*4;
+        const sourceObjectId=idsMatch ? archiveId(ids.subarray(i*16,i*16+16)).sourceId : undefined;
+        const issue={...failure.objectIssue,curve:i+1,...(sourceObjectId ? {sourceObjectId} : {})};
+        const padding=Math.max(2,base*scale*thickness);
+        if (Number.isFinite(padding) && colors[i*4+3]>0) {
+          const bounds=[Infinity,Infinity,-Infinity,-Infinity];
+          for (let n=0;n<count;n++) {
+            const [x,y]=mapped([points.getFloat32((firstPoint+n)*8,true),points.getFloat32((firstPoint+n)*8+4,true)]);
+            const pageX=(x+width/38.4)*scale, pageY=(y-top)*scale;
+            bounds[0]=Math.min(bounds[0],pageX-padding);
+            bounds[1]=Math.min(bounds[1],pageY-padding);
+            bounds[2]=Math.max(bounds[2],pageX+padding);
+            bounds[3]=Math.max(bounds[3],pageY+padding);
+          }
+          if (bounds.every(Number.isFinite) && bounds[0]>=0 && bounds[1]>=0 &&
+              bounds[2]<=pages[page].size[0] && bounds[3]<=pages[page].size[1]) issue.curveBoundsPt=bounds;
+        }
+        // Only use known visible samples on solid opaque ink as a local check.
+        if (issue.curveBoundsPt && styles[i]===3 && colors[i*4+3]===255 &&
+            !unreadableDashTable && !Object.hasOwn(dashTable,i)) {
+          let anchor, anchorWidth=0.75;
+          const available=Math.min(pressure,Math.floor(weights.byteLength/4))-firstPressure;
+          for (let sample=0;sample<available;sample++) {
+            const sampleWidth=base*scale*thickness*weights.getFloat32((firstPressure+sample)*4,true);
+            if (Number.isFinite(sampleWidth) && sampleWidth>=anchorWidth) {
+              anchor=point(sample*step);
+              anchorWidth=sampleWidth;
+            }
+          }
+          if (anchor) {
+            const x=(anchor[0]+width/38.4)*scale, y=(anchor[1]-top)*scale;
+            const radius=Math.max(2,anchorWidth/2+1);
+            curveAnchors.push({issue,bounds:[x-radius,y-radius,x+radius,y+radius],afterIndex:pages[page].annotations.length});
+          }
+        }
+        curveFailures.push(issue);
+        continue;
+      }
       if(i>=styles.length) throw objectFailure(page+1,'Notability 笔迹样式','曲线样式记录缺失，无法判断原笔刷外观');
       const color=(colors[i*4]<<16)|(colors[i*4+1]<<8)|colors[i*4+2];
       const item=stroke(samples.map(([x,y])=>[(x+width/38.4)*scale,(y-top)*scale]),diameters.map(d=>d*scale*thickness),hexColor(color),colors[i*4+3]/255,styles[i]===4);
@@ -725,8 +791,14 @@ export async function importNotability(files, name, {collectGroupFailures=false,
     if(at*8!==points.byteLength) throw Error('Notability 笔迹数据不完整');
   }
   readInk(ink,value);
+  for (const {issue,bounds,afterIndex} of curveAnchors) {
+    // A later object can legitimately hide this sample in the companion PDF.
+    const foreground=pages[issue.page-1].annotations.slice(afterIndex);
+    if (!foreground.some(item=>mayOverlap(bounds,paintBounds(item)))) issue.curveAnchorBoundsPt=bounds;
+  }
   const model=documentModel(name,pages,originalPdfForPages(pages));
   model.sourceFormat='note';
+  if (curveFailures.length) model.notabilityCurveFailures=curveFailures;
   model.notabilityPageWidth=width;
   model.warnings=[];
   if (inkGroups.length || groupFailures.length) {

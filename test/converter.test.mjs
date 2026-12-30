@@ -2,6 +2,7 @@ import {importHiNote} from '../src/hinote.js';
 import {exportHiNote} from '../src/hinote-export.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {english} from '../src/language.js';
 import {PDFDocument,PDFName,PDFString,PDFHexString,degrees,decodePDFRawStream,rgb} from '../src/vendor/pdf-lib.mjs';
 import {auditObjectTraceCoverage,convert,formats,targets,sourceKind,outputName,zipDownloads,verifyExportReadback} from '../src/converter.js';
 import {directionStatus,supportMatrix,roundTripMatrix,directionReadbackEvidence} from '../src/formats.js';
@@ -5527,10 +5528,30 @@ test('Notability recovers the paper layout when the rich-text layout is missing'
     entry['NS.objects'].splice(index,1);
   }
   files.set(path,writePlist(archive));
+  const firstRichRow=ref(ref(rich.pageLayoutArray)['NS.objects'][0]);
+  const pdfPath=[...files.keys()].find(key=>key.endsWith('.pdf'));
+  const alternatePath=pdfPath.replace(/[^/]+$/, 'different.pdf');
+  const differentPdf=await PDFDocument.create();
+  differentPdf.addPage([300,400]).drawText('wrong page');
+  files.set(alternatePath,await differentPdf.save());
+  const directFilenameKey=new UID(archive.$objects.push('kPageLayoutPDFFileNameKey')-1);
+  const alternateFilename=new UID(archive.$objects.push('different.pdf')-1);
+  firstRichRow['NS.keys'].push(directFilenameKey);
+  firstRichRow['NS.objects'].push(alternateFilename);
+  const paperLayout=ref(session.NBNoteTakingSessionDocumentPaperLayoutModelKey);
+  const savedPaperLayout=paperLayout.pageLayoutArray;
+  delete paperLayout.pageLayoutArray;
+  files.set(path,writePlist(archive));
+  await assert.rejects(convert(new File([zipStore([...files])],'conflicting-pdf-file-reference.note'),'goodnotes'),error=>
+    error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability PDF 底图' && /文件名冲突/.test(issue.reason)));
+  paperLayout.pageLayoutArray=savedPaperLayout;
+  firstRichRow['NS.keys'].pop();
+  firstRichRow['NS.objects'].pop();
+  files.delete(alternatePath);
+  files.set(path,writePlist(archive));
   const referenceOnly=await importNotability(files,'Paper layout');
   assert.deepEqual(referenceOnly.pages.map(page=>page.size),[[300,400],[420,280]]);
   assert.ok(referenceOnly.pages.every(page=>page.paper?.pdf.getPageCount()===2));
-  const pdfPath=[...files.keys()].find(key=>key.endsWith('.pdf'));
   const originalPaper=files.get(pdfPath);
   const suffix=pdfPath.slice(pdfPath.indexOf('/PDFs/'));
   const duplicateFiles=new Map(files);
@@ -5545,8 +5566,39 @@ test('Notability recovers the paper layout when the rich-text layout is missing'
   const originalName=pdfFile.pdfFileName;
   delete pdfFile.pdfFileName;
   files.set(path,writePlist(archive));
+  const recoveredReference=await convert(new File([zipStore([...files])],'missing-rich-pdf-name.note'),'goodnotes');
+  assert.equal(recoveredReference.report.readbackVerification.status,'passed');
+  const recoveredReferencePages=(await importGoodNotes(await unzip(recoveredReference.bytes),'Paper layout')).pages;
+  assert.deepEqual(recoveredReferencePages.map(page=>page.size),[[300,400],[420,280]]);
+  const recoveredSource=await importNotability(files,'Paper layout');
+  assert.deepEqual(recoveredSource.pages.map(page=>page.paper.index),[0,1]);
+  for (const page of recoveredSource.pages) assert.deepEqual(page.paper.originalBytes,originalPaper);
+  for (const [index,page] of recoveredReferencePages.entries()) {
+    const background=page.paper.pdf.getPage(page.paper.index);
+    const commands=background.node.Contents().asArray().map(ref=>
+      Buffer.from(decodePDFRawStream(page.paper.pdf.context.lookup(ref)).decode()).toString()).join(' ');
+    const expected=Buffer.from(index===0?'first page':'second page').toString('hex').toUpperCase();
+    assert.ok(commands.includes('<'+expected+'>'));
+  }
+  assert.deepEqual(recoveredReferencePages.map(page=>page.annotations.length),[0,1]);
+  const recoveredPen=recoveredReferencePages[1].annotations[0];
+  assert.ok(Math.abs(recoveredPen.width-pen.width)<0.001);
+  assert.equal(recoveredPen.widthFactors.length,pen.widthFactors.length);
+  assert.ok(recoveredPen.widthFactors.every((factor,index)=>Math.abs(factor-pen.widthFactors[index])<0.001));
+  assert.ok(recoveredPen.points.every(([x,y],index)=>
+    Math.hypot(x-pen.points[index][0],y-pen.points[index][1])<0.001));
+  const richPdfPageIndex=firstRichRow['NS.keys'].findIndex(key=>ref(key)==='kPageLayoutPDFPageNumberKey');
+  const savedRichPdfPage=firstRichRow['NS.objects'][richPdfPageIndex];
+  firstRichRow['NS.objects'][richPdfPageIndex]=new UID(archive.$objects.push(2)-1);
+  files.set(path,writePlist(archive));
+  await assert.rejects(importNotability(files,'Paper layout'),error=>
+    error.objectIssue?.page===1 && error.objectIssue.type==='Notability 页面布局');
+  firstRichRow['NS.objects'][richPdfPageIndex]=savedRichPdfPage;
+  delete paperLayout.pageLayoutArray;
+  files.set(path,writePlist(archive));
   await assert.rejects(importNotability(files,'Paper layout'),error=>
     error.objectIssue?.page===1 && /缺少可读取的底图文件名/.test(error.message));
+  paperLayout.pageLayoutArray=savedPaperLayout;
   pdfFile.pdfFileName=originalName;
   const rows=ref(rich.pageLayoutArray)['NS.objects'];
   const first=rows[0];
@@ -5570,6 +5622,18 @@ test('Notability recovers the paper layout when the rich-text layout is missing'
   await assert.rejects(convert(new File([zipStore([...files])],'conflicting-equal-length-layout.note'),'pdf'),error=>
     error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 页面布局'));
   firstRich['NS.objects'][pdfPageIndex]=originalPage;
+  const blankRows=rows.map(id=>{
+    const row=ref(id);
+    const pairs=row['NS.keys'].map((key,index)=>[key,row['NS.objects'][index]])
+      .filter(([key])=>!['kPageLayoutPDFFileKey','kPageLayoutPDFFileNameKey',
+        'kPageLayoutPDFPageNumberKey'].includes(ref(key)));
+    return new UID(archive.$objects.push({...row,'NS.keys':pairs.map(([key])=>key),
+      'NS.objects':pairs.map(([,value])=>value)})-1);
+  });
+  rows.splice(0,rows.length,...blankRows);
+  files.set(path,writePlist(archive));
+  await assert.rejects(convert(new File([zipStore([...files])],'blank-rich-layout.note'),'goodnotes'),error=>
+    error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 页面布局'));
   delete rich.pageLayoutArray;
   files.set(path,writePlist(archive));
   const result=await convert(new File([zipStore([...files])],'paper-layout.note'),'goodnotes');
@@ -5581,10 +5645,98 @@ test('Notability recovers the paper layout when the rich-text layout is missing'
   assert.deepEqual(restored.pages.map(page=>page.annotations.length),[0,1]);
   assert.ok(restored.pages[1].annotations[0].points.every(([x,y],i)=>
     Math.hypot(x-pen.points[i][0],y-pen.points[i][1])<0.001));
-  delete ref(session.NBNoteTakingSessionDocumentPaperLayoutModelKey).pageLayoutArray;
+  const paperRows=ref(paperLayout.pageLayoutArray)['NS.objects'];
+  paperRows.reverse();
+  files.set(path,writePlist(archive));
+  await assert.rejects(convert(new File([zipStore([...files])],'reversed-paper-layout.note'),'goodnotes'),error=>
+    error.report.failureObjects.some(issue=>issue.page===1 && issue.type==='Notability 页面布局'));
+  delete paperLayout.pageLayoutArray;
   files.set(path,writePlist(archive));
   await assert.rejects(convert(new File([zipStore([...files])],'missing-layout.note'),'pdf'),error=>
     error.report.failureObjects.some(issue=>issue.type==='Notability 页面布局' && /缺少页面布局/.test(issue.reason)));
+});
+
+test('Notability reports a truncated pressure array instead of thickening a thin stroke',async t=>{
+  const name='Truncated pressure';
+  const pen=stroke([[20,50],[50,55],[95,65]],[1,0.05,0.1],'#123456',1);
+  const control=stroke([[40,70],[105,80]],[2,2],'#876543',1);
+  const model=documentModel(name,[sheet([300,240],null,[control]),sheet([300,200],null,[pen])]);
+  const out=await exportNotability(model);
+  const files=await unzip(out.bytes);
+  const path=name+'/Session.plist';
+  const archive=readPlist(files.get(path));
+  const ink=archive.$objects.find(item=>item?.curvesfractionalwidths?.length===20);
+  ink.curvesfractionalwidths=ink.curvesfractionalwidths.slice(0,16);
+  files.set(path,writePlist(archive));
+  const file=new File([zipStore([...files])],name+'.note');
+  const hasWidthIssue=error=>error.report.failureObjects.some(issue=>
+    issue.page===2 && issue.type==='Notability 笔迹宽度');
+  await assert.rejects(convert(file,'pdf'),error=>{
+    assert.ok(hasWidthIssue(error));
+    assert.match(error.message,/添加同一本 Notability 笔记导出的配套 PDF/);
+    assert.match(english('转换失败 · '+error.message),/Page 2 .*Stroke 2 .*Add a companion PDF/);
+    return true;
+  });
+  const appearancePdf=new Blob([await makePdf(model)]);
+  for (const target of [...targets('note'),'note']) {
+    const output=await convert(file,target,{appearancePdf,roundTrip:target==='note'});
+    assert.equal(output.report.readbackVerification.status,'passed',target);
+    assert.deepEqual(output.report.appearancePages.map(page=>[page.page,page.flattenedObjects]),[[2,1]],target);
+    assert.equal(output.report.failureObjects[0].page,2,target);
+    assert.ok(output.report.failureObjects[0].sourceObjectId,target);
+  }
+  const output=await convert(file,'goodnotes',{appearancePdf});
+  const {pages}=await importGoodNotes(await unzip(output.bytes),name);
+  assert.deepEqual(pages.map(page=>page.size),[[300,240],[300,200]]);
+  assert.deepEqual(pages.map(page=>page.annotations.length),[1,0]);
+  const [inkOnFirstPage]=pages[0].annotations;
+  assert.equal(inkOnFirstPage.color,control.color);
+  assert.ok(Math.abs(inkOnFirstPage.width-control.width)<0.001);
+  const blank=await makePdf(documentModel(name,[model.pages[0],sheet([300,200])]));
+  await assert.rejects(convert(file,'goodnotes',{appearancePdf:new Blob([blank])}),error=>
+    hasWidthIssue(error) && error.report.failureObjects.some(issue=>issue.page===2 && issue.type==='Notability 配套 PDF'));
+  await t.test('rejects a visually blank PDF with drawing commands',async t=>{
+    if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+    const missingInk=await PDFDocument.create();
+    missingInk.addPage([300,240]);
+    missingInk.addPage([300,200]).drawRectangle({x:0,y:0,width:300,height:200,color:rgb(1,1,1)});
+    await assert.rejects(convert(file,'goodnotes',{appearancePdf:new Blob([await missingInk.save()])}),error=>
+      hasWidthIssue(error) && error.report.failureObjects.some(issue=>issue.page===2 && /渲染后与原底图相同/.test(issue.reason)));
+  });
+  await t.test('rejects visible PDF content entirely outside the damaged curve area',async t=>{
+    if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+    const missingInk=await PDFDocument.create();
+    missingInk.addPage([300,240]);
+    const page=missingInk.addPage([300,200]);
+    page.drawRectangle({x:200,y:15,width:35,height:30,color:rgb(0,0,0)});
+    page.drawRectangle({x:5,y:175,width:5,height:10,color:rgb(0,0,0)});
+    await assert.rejects(convert(file,'goodnotes',{appearancePdf:new Blob([await missingInk.save()])}),error=>
+      hasWidthIssue(error) && error.report.failureObjects.some(issue=>issue.page===2 && /笔迹所在区域/.test(issue.reason)));
+  });
+  await t.test('rejects unrelated content inside the curve bounds without ink at the known sample',async t=>{
+    if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+    const missingInk=await PDFDocument.create();
+    missingInk.addPage([300,240]);
+    missingInk.addPage([300,200]).drawRectangle({x:65,y:141,width:8,height:4,color:rgb(0,0,0)});
+    await assert.rejects(convert(file,'goodnotes',{appearancePdf:new Blob([await missingInk.save()])}),error=>
+      hasWidthIssue(error) && error.report.failureObjects.some(issue=>issue.page===2 && /采样点附近/.test(issue.reason)));
+  });
+  await t.test('accepts an appearance PDF when a later native shape covers the known sample',async t=>{
+    if (typeof OffscreenCanvas==='undefined') return t.skip('PDF rendering unavailable');
+    const cover={kind:'shape',shapeType:'rectangle',points:[[10,40],[32,40],[32,62],[10,62]],
+      closed:true,color:'#ffffff',opacity:1,width:0,fill:'#ffffff',fillOpacity:1};
+    const coveredModel=documentModel(name,[model.pages[0],sheet([300,200],null,[pen,cover])]);
+    const coveredArchive=await unzip((await exportNotability(coveredModel)).bytes);
+    const coveredSession=readPlist(coveredArchive.get(path));
+    const coveredInk=coveredSession.$objects.find(item=>item?.curvesfractionalwidths?.length===20);
+    coveredInk.curvesfractionalwidths=coveredInk.curvesfractionalwidths.slice(0,16);
+    coveredArchive.set(path,writePlist(coveredSession));
+    const coveredFile=new File([zipStore([...coveredArchive])],name+'.note');
+    const coveredAppearance=new Blob([await makePdf(coveredModel)]);
+    const result=await convert(coveredFile,'goodnotes',{appearancePdf:coveredAppearance});
+    assert.equal(result.report.readbackVerification.status,'passed');
+    assert.deepEqual(result.report.appearancePages.map(page=>[page.page,page.flattenedObjects]),[[2,2]]);
+  });
 });
 
 test('Notability imports curved control points and interpolates widths between saved samples',async()=>{

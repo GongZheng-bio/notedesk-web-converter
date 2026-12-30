@@ -103,8 +103,8 @@ function labelRow(row) {
     ? (en ? 'Optional PDF from the same Goodnotes notebook. Export all pages in order with annotations, and confirm the PDF shows tape in the cover or reveal state you want to keep.'
       : '可选：同一本 Goodnotes 笔记导出的 PDF。请按原页序导出全部页面及批注，并确认 PDF 中的胶带处于需要保留的遮盖或揭开状态。')
     : row.kind==='note'
-    ? (en ? 'Optional PDF exported from this Notability notebook with all objects visible and all pages in order'
-      : '可选：同一本 Notability 笔记导出的 PDF，须包含全部对象的外观并保持原页序')
+    ? (en ? 'Companion PDF (optional). Export all pages and annotations from the same Notability notebook in their original order. Objects on pages preserved as PDF cannot be edited individually.'
+      : '配套 PDF（可选）。请从同一本 Notability 笔记按原页序导出全部页面及批注。使用 PDF 保留外观的页面，页内对象不可单独编辑。')
     : row.kind==='starnote'
     ? (en ? 'Optional PDF exported from this StarNote notebook with all objects visible and all pages in order'
       : '可选：同一本 StarNote 笔记导出的 PDF，须包含全部对象的外观，并保持原页序') + (['freenotes','note'].includes(row.target) ? (en

@@ -369,7 +369,7 @@ export async function matchCompanionVisualPages(sourcePages,bytes,indices) {
   },true);
 }
 
-export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScale=false, pixelDifferences}={}) {
+export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScale=false, pixelDifferences, regionDifferences}={}) {
   if (typeof OffscreenCanvas==='undefined' || !papers.length) return new Set();
   const unchanged=new Set();
   const groups=new Map();
@@ -381,7 +381,7 @@ export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScal
   return withPdf(bytes,async reference=>{
     for (const [originalBytes,entries] of groups) {
       await withPdf(originalBytes,async original=>{
-        for (const {number,paper,outputPage=number} of entries) {
+        for (const {number,paper,outputPage=number,regions=[]} of entries) {
           const source=await original.getPage(paper.index+1);
           const target=await reference.getPage(outputPage);
           const sourceView=source.getViewport({scale:inkRenderScale});
@@ -403,6 +403,21 @@ export async function unchangedCompanionPages(bytes, papers, {allowGoodNotesScal
               sourceView.height/targetView.height,0,0] : undefined;
             await target.render({canvas,canvasContext:context,viewport:targetView,transform,annotationMode:0}).promise;
             const after=context.getImageData(0,0,width,height).data;
+            if (regionDifferences && regions.length) {
+              regionDifferences.set(number,regions.map(bounds=>{
+                const [x0,y0,x1,y1]=bounds.map(value=>value*inkRenderScale);
+                const startX=Math.max(0,Math.floor(x0)), endX=Math.min(width,Math.ceil(x1));
+                const startY=Math.max(0,Math.floor(y0)), endY=Math.min(height,Math.ceil(y1));
+                if (startX>=endX || startY>=endY) return null;
+                for (let y=startY;y<endY;y++) {
+                  const start=(y*width+startX)*4, end=(y*width+endX)*4;
+                  for (let index=start;index<end;index++) {
+                    if (before[index]!==after[index]) return true;
+                  }
+                }
+                return false;
+              }));
+            }
             if (!pixelDifferences) {
               if (before.every((value,index)=>value===after[index])) unchanged.add(number);
               continue;

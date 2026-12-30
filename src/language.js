@@ -102,6 +102,9 @@ const counts = new Map(Object.entries({
   '个自由笔记专用字形使用苹方并按原字形范围调整，文字仍可编辑':'editable FreeNotes characters mapped to PingFang'
 }));
 function detail(value) {
+  const notabilityWidth=value.match(/^第 (\d+) 页 · Notability 笔迹宽度 · 第 (\d+) 条曲线缺少逐点宽度采样，无法恢复原始线宽。请在该文件下添加同一本 Notability 笔记导出的配套 PDF，包含全部页面和批注，再重试(.*)$/s);
+  if (notabilityWidth) return 'Page '+notabilityWidth[1]+' · Notability stroke width · Stroke '+notabilityWidth[2]+
+    ' has missing width samples. Add a companion PDF exported from the same Notability notebook with all pages and annotations, then retry.'+notabilityWidth[3];
   const companionDifferences=value.match(/^导出回读的 PDF 预览与配套 PDF 存在像素差异，输出页码 ([\d、]+)$/);
   if (companionDifferences) return 'The PDF preview reconstructed from the export differs from the companion PDF on output pages '+
     companionDifferences[1].replaceAll('、',', ')+'.';
@@ -225,6 +228,7 @@ export function english(message) {
   const result = message.match(/^(\d+) 页 · (.*)$/s);
   if (result) return result[1] + (result[1]==='1' ? ' page · ' : ' pages · ') + result[2].split(' · ').map(part =>
     part.split(/，(?=\d+ 条合入 PDF 底图)/).map(detail).join(', ')).join(' · ');
+  if (/^第 \d+ 页 · Notability 笔迹宽度 · /.test(message)) return detail(message);
   return message.replace(/^自由笔记 · 待转换$/, 'FreeNotes · Ready')
     .replace(/ · 待转换$/, ' · Ready').replace(/^正在处理 /, 'Processing ')
     .replace(/^本批完成 (\d+) 个，失败 (\d+) 个。$/, 'Completed: $1 · Failed: $2')
